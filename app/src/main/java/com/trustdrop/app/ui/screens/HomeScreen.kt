@@ -60,7 +60,6 @@ import com.trustdrop.app.ui.components.GroupedCard
 import com.trustdrop.app.ui.components.GroupedDivider
 import com.trustdrop.app.ui.components.LargePageHeader
 import com.trustdrop.app.ui.components.PAGE_GUTTER
-import com.trustdrop.app.ui.components.RefreshIconButton
 import com.trustdrop.app.ui.components.SearchField
 import com.trustdrop.app.ui.components.SectionHeader
 import com.trustdrop.app.ui.components.ShimmerHorizontalTiles
@@ -120,20 +119,12 @@ fun HomeScreen(
 
         item {
             Spacer(Modifier.height(10.dp))
-            Row(
-                modifier = Modifier.padding(horizontal = PAGE_GUTTER),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
+            Box(Modifier.padding(horizontal = PAGE_GUTTER)) {
                 SearchField(
                     query = query,
                     onQueryChange = { query = it },
                     placeholder = "Search devices or @handle",
-                    modifier = Modifier.weight(1f),
-                )
-                Spacer(Modifier.width(8.dp))
-                RefreshIconButton(
-                    isRefreshing = store.isRefreshing,
-                    onClick = { store.manualRefresh() },
+                    modifier = Modifier.fillMaxWidth(),
                 )
             }
         }

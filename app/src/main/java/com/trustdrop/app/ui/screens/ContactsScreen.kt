@@ -77,7 +77,6 @@ import com.trustdrop.app.ui.components.PillSegmentedControl
 import com.trustdrop.app.ui.components.PrimaryCapsuleButton
 import com.trustdrop.app.ui.components.QrCode
 import com.trustdrop.app.ui.components.QrScannerPanel
-import com.trustdrop.app.ui.components.RefreshIconButton
 import com.trustdrop.app.ui.components.SearchField
 import com.trustdrop.app.ui.components.SecondaryCapsuleButton
 import com.trustdrop.app.ui.components.SectionHeader
@@ -142,20 +141,12 @@ fun ContactsScreen(
 
         item {
             Spacer(Modifier.height(10.dp))
-            Row(
-                modifier = Modifier.padding(horizontal = PAGE_GUTTER),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
+            Box(Modifier.padding(horizontal = PAGE_GUTTER)) {
                 SearchField(
                     query = query,
                     onQueryChange = { query = it },
                     placeholder = "Search devices, names or @handle",
-                    modifier = Modifier.weight(1f),
-                )
-                Spacer(Modifier.width(8.dp))
-                RefreshIconButton(
-                    isRefreshing = store.isRefreshing,
-                    onClick = { store.manualRefresh() },
+                    modifier = Modifier.fillMaxWidth(),
                 )
             }
         }

@@ -57,13 +57,13 @@ class MainActivityLaunchTest {
         assertTrue(composeTestRule.onAllNodesWithText("Design Partner").fetchSemanticsNodes().isEmpty())
         assertTrue(composeTestRule.onAllNodesWithContentDescription("Scan QR Code").fetchSemanticsNodes().isEmpty())
         assertTrue(composeTestRule.onAllNodesWithContentDescription("Add Trusted Device").fetchSemanticsNodes().isEmpty())
-        assertTrue(composeTestRule.onAllNodesWithContentDescription("Refresh").fetchSemanticsNodes().isNotEmpty())
+        assertTrue(composeTestRule.onAllNodesWithContentDescription("Refresh").fetchSemanticsNodes().isEmpty())
 
         composeTestRule.onNodeWithText("Devices").performClick()
         repeat(6) { composeTestRule.mainClock.advanceTimeBy(50) }
         assertTrue(composeTestRule.onAllNodesWithContentDescription("Scan QR Code").fetchSemanticsNodes().isEmpty())
         assertTrue(composeTestRule.onAllNodesWithContentDescription("Add Trusted Device").fetchSemanticsNodes().isEmpty())
-        assertTrue(composeTestRule.onAllNodesWithContentDescription("Refresh").fetchSemanticsNodes().isNotEmpty())
+        assertTrue(composeTestRule.onAllNodesWithContentDescription("Refresh").fetchSemanticsNodes().isEmpty())
 
         composeTestRule.onNodeWithText("Groups").performClick()
         repeat(6) { composeTestRule.mainClock.advanceTimeBy(50) }
