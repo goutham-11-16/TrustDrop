@@ -91,43 +91,58 @@ class TrustDropStore(
         private set
 
     var myDevices by mutableStateOf(
-        listOf(
-            UserDevice(
-                deviceId = currentDeviceId,
-                name = Build.MODEL?.takeIf { it.isNotBlank() } ?: "My Android Phone",
-                type = DeviceType.PHONE,
-                isOnline = true,
-                lastSeen = "Active now",
-                registeredAt = "Today",
-                publicKeyFingerprint = keyManager.getFingerprint(),
-                isCurrentDevice = true,
-            ),
-            UserDevice(
-                deviceId = "dev_tv_01",
-                name = "Living Room Android TV",
-                type = DeviceType.ANDROID_TV,
-                isOnline = true,
-                lastSeen = "Online on LAN",
-                registeredAt = "Nov 28",
-                publicKeyFingerprint = "ED25519: 3B:18:C4:09:FA:62:8E:51",
-            ),
-            UserDevice(
-                deviceId = "dev_desk_01",
-                name = "ThinkPad Workstation",
-                type = DeviceType.DESKTOP,
-                isOnline = false,
-                lastSeen = "2h ago",
-                registeredAt = "Nov 14",
-                publicKeyFingerprint = "ED25519: 7E:D1:55:2A:0C:93:1F:88",
-            ),
-        ),
+        if (initialPersisted.hasSession) {
+            listOf(
+                UserDevice(
+                    deviceId = currentDeviceId,
+                    name = Build.MODEL?.takeIf { it.isNotBlank() } ?: "My Android Phone",
+                    type = DeviceType.PHONE,
+                    isOnline = true,
+                    lastSeen = "Active now",
+                    registeredAt = "Today",
+                    publicKeyFingerprint = keyManager.getFingerprint(),
+                    isCurrentDevice = true,
+                ),
+            )
+        } else {
+            listOf(
+                UserDevice(
+                    deviceId = currentDeviceId,
+                    name = Build.MODEL?.takeIf { it.isNotBlank() } ?: "My Android Phone",
+                    type = DeviceType.PHONE,
+                    isOnline = true,
+                    lastSeen = "Active now",
+                    registeredAt = "Today",
+                    publicKeyFingerprint = keyManager.getFingerprint(),
+                    isCurrentDevice = true,
+                ),
+                UserDevice(
+                    deviceId = "dev_tv_01",
+                    name = "Living Room Android TV",
+                    type = DeviceType.ANDROID_TV,
+                    isOnline = true,
+                    lastSeen = "Online on LAN",
+                    registeredAt = "Nov 28",
+                    publicKeyFingerprint = "ED25519: 3B:18:C4:09:FA:62:8E:51",
+                ),
+                UserDevice(
+                    deviceId = "dev_desk_01",
+                    name = "ThinkPad Workstation",
+                    type = DeviceType.DESKTOP,
+                    isOnline = false,
+                    lastSeen = "2h ago",
+                    registeredAt = "Nov 14",
+                    publicKeyFingerprint = "ED25519: 7E:D1:55:2A:0C:93:1F:88",
+                ),
+            )
+        },
     )
         private set
 
-    var contacts by mutableStateOf(initialContacts())
+    var contacts by mutableStateOf(if (initialPersisted.hasSession) emptyList() else initialContacts())
         private set
 
-    var groups by mutableStateOf(initialGroups())
+    var groups by mutableStateOf(if (initialPersisted.hasSession) emptyList() else initialGroups())
         private set
 
     var activeTransfers by mutableStateOf(if (initialPersisted.hasSession) emptyList() else initialActiveTransfers())

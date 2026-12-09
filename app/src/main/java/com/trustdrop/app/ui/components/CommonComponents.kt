@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -50,6 +51,8 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -184,15 +187,20 @@ fun SectionHeader(
             modifier = Modifier.weight(1f),
         )
         if (actionLabel != null && onAction != null) {
-            Text(
-                text = actionLabel,
-                style = MaterialTheme.typography.labelMedium,
-                color = TrustDropColors.AccentSoft,
+            Box(
                 modifier = Modifier
+                    .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                     .clip(RoundedCornerShape(8.dp))
                     .clickable(onClick = onAction)
-                    .padding(horizontal = 6.dp, vertical = 4.dp),
-            )
+                    .padding(horizontal = 8.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = actionLabel,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = TrustDropColors.AccentSoft,
+                )
+            }
         }
     }
 }
@@ -353,7 +361,11 @@ fun GroupedToggleRow(
             }
         }
         Spacer(Modifier.width(10.dp))
-        IosSwitch(checked = checked, onCheckedChange = onCheckedChange)
+        IosSwitch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            modifier = Modifier.semantics { contentDescription = title },
+        )
     }
 }
 
@@ -455,7 +467,7 @@ fun PrimaryCapsuleButton(
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .height(52.dp)
+            .defaultMinSize(minHeight = 52.dp)
             .graphicsLayer {
                 scaleX = scale
                 scaleY = scale
@@ -468,7 +480,8 @@ fun PrimaryCapsuleButton(
                 indication = null,
                 enabled = enabled,
                 onClick = onClick,
-            ),
+            )
+            .padding(horizontal = 16.dp, vertical = 10.dp),
         horizontalArrangement = Arrangement.Center,
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -481,6 +494,9 @@ fun PrimaryCapsuleButton(
             style = MaterialTheme.typography.titleMedium,
             fontWeight = FontWeight.W700,
             color = contentColor,
+            textAlign = TextAlign.Center,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }
@@ -496,9 +512,10 @@ fun SecondaryCapsuleButton(
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .height(52.dp)
+            .defaultMinSize(minHeight = 52.dp)
             .bouncyPress(onClick = onClick)
-            .frostedGlassCard(shape = shape),
+            .frostedGlassCard(shape = shape)
+            .padding(horizontal = 16.dp, vertical = 10.dp),
         horizontalArrangement = Arrangement.Center,
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -511,6 +528,9 @@ fun SecondaryCapsuleButton(
             style = MaterialTheme.typography.titleMedium,
             fontWeight = FontWeight.W600,
             color = MaterialTheme.colorScheme.onBackground,
+            textAlign = TextAlign.Center,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }

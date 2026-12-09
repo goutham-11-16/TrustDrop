@@ -101,9 +101,10 @@ fun HomeScreen(
         contentPadding = contentPadding,
     ) {
         item {
+            val activeDeviceCount = store.myDevices.count { !it.isRevoked }
             LargePageHeader(
                 title = "Home",
-                subtitle = "${store.userProfile.username} · ${store.myDevices.count { !it.isRevoked }} registered devices",
+                subtitle = "${store.userProfile.username} · $activeDeviceCount registered ${if (activeDeviceCount == 1) "device" else "devices"}",
                 showWordmark = true,
             )
         }

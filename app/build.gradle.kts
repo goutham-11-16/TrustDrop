@@ -76,6 +76,7 @@ dependencies {
     implementation(libs.navigation.compose)
     implementation(libs.coroutines.android)
     implementation(libs.okhttp)
+    implementation(libs.tink.android)
     implementation(libs.zxing.core)
 
     testImplementation(libs.junit)

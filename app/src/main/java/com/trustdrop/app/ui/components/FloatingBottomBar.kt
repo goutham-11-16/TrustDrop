@@ -81,8 +81,12 @@ internal val TAB_ICON_LABEL_GAP = 1.dp
 internal val TAB_ICON_SIZE = 26.dp
 
 @Composable
-internal fun tabLabelStyle(): TextStyle =
-    MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp, letterSpacing = 0.5.sp)
+internal fun tabLabelStyle(): TextStyle {
+    val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+    val cappedScale = fontScale.coerceAtMost(1.28f)
+    val spSize = (10f * cappedScale / fontScale).sp
+    return MaterialTheme.typography.labelSmall.copy(fontSize = spSize, letterSpacing = 0.2.sp)
+}
 
 internal val GlassSpring = spring<Float>(dampingRatio = 0.72f, stiffness = 320f)
 private const val STRETCH = 0.16f

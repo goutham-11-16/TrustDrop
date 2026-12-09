@@ -4,14 +4,10 @@ import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import com.google.crypto.tink.subtle.Ed25519Sign
 import java.nio.charset.StandardCharsets
-import java.security.KeyFactory
-import java.security.KeyPairGenerator
 import java.security.KeyStore
 import java.security.MessageDigest
-import java.security.PrivateKey
-import java.security.Signature
-import java.security.spec.PKCS8EncodedKeySpec
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -41,12 +37,16 @@ class DeviceKeyManager(context: Context?) {
 
     fun signChallengeNonce(nonce: String): String {
         val (_, privBytes) = ensureKeypair()
-        val privKey: PrivateKey = KeyFactory.getInstance("Ed25519")
-            .generatePrivate(PKCS8EncodedKeySpec(privBytes))
-        val sig = Signature.getInstance("Ed25519")
-        sig.initSign(privKey)
-        sig.update(nonce.toByteArray(StandardCharsets.UTF_8))
-        return Base64.encodeToString(sig.sign(), Base64.NO_WRAP)
+        val rawSeed = if (privBytes.size == 32) {
+            privBytes
+        } else if (privBytes.size >= 48) {
+            // Backward compatibility with 48-byte PKCS#8 DER Ed25519 private keys
+            privBytes.copyOfRange(privBytes.size - 32, privBytes.size)
+        } else {
+            error("Unsupported Ed25519 private key length: ${privBytes.size}")
+        }
+        val sig = Ed25519Sign(rawSeed).sign(nonce.toByteArray(StandardCharsets.UTF_8))
+        return Base64.encodeToString(sig, Base64.NO_WRAP)
     }
 
     @Synchronized
@@ -61,17 +61,16 @@ class DeviceKeyManager(context: Context?) {
         if (!savedPubB64.isNullOrBlank() && !savedPrivEnc.isNullOrBlank()) {
             val pub = Base64.decode(savedPubB64, Base64.NO_WRAP)
             val priv = unsealBytes(savedPrivEnc, savedPrivIv)
-            if (priv != null) {
+            if (priv != null && (priv.size == 32 || priv.size >= 48)) {
                 inMemoryPub = pub
                 inMemoryPriv = priv
                 return pub to priv
             }
         }
 
-        val kpg = KeyPairGenerator.getInstance("Ed25519")
-        val kp = kpg.generateKeyPair()
-        val pub = kp.public.encoded
-        val priv = kp.private.encoded
+        val kp = Ed25519Sign.KeyPair.newKeyPair()
+        val pub = ED25519_SPKI_PREFIX + kp.publicKey
+        val priv = kp.privateKey
         inMemoryPub = pub
         inMemoryPriv = priv
 
@@ -133,6 +132,9 @@ class DeviceKeyManager(context: Context?) {
     }
 
     private companion object {
+        val ED25519_SPKI_PREFIX = byteArrayOf(
+            0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+        )
         const val KEYSTORE_ALIAS = "trustdrop_ed25519_wrap_v1"
         const val KEY_PUB = "ed25519_pub_spki"
         const val KEY_PRIV_ENC = "ed25519_priv_sealed"

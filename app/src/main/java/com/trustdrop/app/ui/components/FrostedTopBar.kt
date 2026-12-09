@@ -43,7 +43,7 @@ import com.trustdrop.app.ui.theme.TrustDropColors
 
 val TopBarContentHeight = 52.dp
 val TopBarContentGap = 10.dp
-private val TOP_CONTROL_SIZE = 44.dp
+private val TOP_CONTROL_SIZE = 48.dp
 
 @Composable
 fun topBarHeight(): Dp =

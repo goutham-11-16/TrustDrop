@@ -429,11 +429,11 @@ fun TrustDropShell(store: TrustDropStore) {
 
                 AnimatedVisibility(
                     visible = store.statusBanner != null,
-                    enter = fadeIn() + slideInVertically { -it },
-                    exit = fadeOut() + slideOutVertically { -it },
+                    enter = fadeIn() + slideInVertically { it },
+                    exit = fadeOut() + slideOutVertically { it },
                     modifier = Modifier
-                        .align(Alignment.TopCenter)
-                        .padding(top = topPadding + 4.dp, start = PAGE_GUTTER, end = PAGE_GUTTER),
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = bottomPadding + 8.dp, start = PAGE_GUTTER, end = PAGE_GUTTER),
                 ) {
                     store.statusBanner?.let { msg ->
                         Row(
