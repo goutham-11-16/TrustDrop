@@ -65,8 +65,9 @@ export function loadConfig(overrides = {}) {
   const pgCaCert = String(overrides.pgCaCert ?? env.PG_CA_CERT ?? '')
     .replace(/\\n/g, '\n')
     .trim();
-  const rawPoolMax = Number(overrides.pgPoolMax ?? env.PG_POOL_MAX ?? 8);
-  const pgPoolMax = Number.isFinite(rawPoolMax) && rawPoolMax >= 1 && rawPoolMax <= 50 ? Math.floor(rawPoolMax) : 8;
+  const defaultPoolMax = env.VERCEL ? 2 : 6;
+  const rawPoolMax = Number(overrides.pgPoolMax ?? env.PG_POOL_MAX ?? defaultPoolMax);
+  const pgPoolMax = Number.isFinite(rawPoolMax) && rawPoolMax >= 1 && rawPoolMax <= 50 ? Math.floor(rawPoolMax) : defaultPoolMax;
   const disableRateLimit = Boolean(
     overrides.disableRateLimit ?? (String(env.DISABLE_RATE_LIMIT || '').toLowerCase() === 'true'),
   );

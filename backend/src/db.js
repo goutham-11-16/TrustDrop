@@ -85,12 +85,14 @@ export async function createDatabase(config) {
   if (usePostgres) {
     const { connectionString, sslConfig } = buildPgConnectionOptions(config);
 
+    const poolMax = config.pgPoolMax ?? 6;
     const pool = new pg.Pool({
       connectionString,
       ssl: sslConfig,
-      max: config.pgPoolMax ?? 8,
-      idleTimeoutMillis: 30_000,
+      max: poolMax,
+      idleTimeoutMillis: poolMax <= 4 ? 8_000 : 30_000,
       connectionTimeoutMillis: 10_000,
+      allowExitOnIdle: Boolean(process.env.VERCEL),
     });
     pool.on('error', (err) => {
       console.error('[trustdrop-db] Unexpected PostgreSQL pool error:', err);
