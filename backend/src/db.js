@@ -1,0 +1,205 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { DatabaseSync } from 'node:sqlite';
+import pg from 'pg';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const SCHEMA_PATH = path.join(__dirname, 'sql', 'schema.sql');
+
+function toSqliteQuery(sql, params) {
+  const bound = [];
+  const converted = sql.replace(/\$(\d+)/g, (_, idx) => {
+    const val = params[Number(idx) - 1];
+    bound.push(val === undefined ? null : val);
+    return '?';
+  });
+  return { converted, bound };
+}
+
+function isLocalPgUrl(urlStr) {
+  try {
+    const parsed = new URL(urlStr);
+    return ['localhost', '127.0.0.1', 'postgres', '::1'].includes(parsed.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+async function applySafeColumnMigrations(runner, dialect) {
+  const safeStatements =
+    dialect === 'postgres'
+      ? [
+          'ALTER TABLE tv_pair_sessions ADD COLUMN IF NOT EXISTS delivered_at TEXT',
+          'ALTER TABLE contacts ADD COLUMN IF NOT EXISTS pre_block_status TEXT',
+          'ALTER TABLE contacts ADD COLUMN IF NOT EXISTS was_accepted INTEGER NOT NULL DEFAULT 0',
+          'ALTER TABLE contacts ADD COLUMN IF NOT EXISTS expires_at TEXT',
+        ]
+      : [
+          'ALTER TABLE tv_pair_sessions ADD COLUMN delivered_at TEXT',
+          'ALTER TABLE contacts ADD COLUMN pre_block_status TEXT',
+          'ALTER TABLE contacts ADD COLUMN was_accepted INTEGER NOT NULL DEFAULT 0',
+          'ALTER TABLE contacts ADD COLUMN expires_at TEXT',
+        ];
+  for (const stmt of safeStatements) {
+    try {
+      await runner.run(stmt);
+    } catch {
+      // column already exists on older SQLite files
+    }
+  }
+}
+
+/**
+ * Unified database wrapper supporting SQLite (zero-setup local/single-node)
+ * and PostgreSQL (Neon / Supabase / Docker Postgres when DATABASE_URL is set).
+ */
+export async function createDatabase(config) {
+  const schemaSql = fs.readFileSync(SCHEMA_PATH, 'utf8');
+  const usePostgres = Boolean(config.databaseUrl && /^postgres(ql)?:\/\//i.test(config.databaseUrl));
+
+  if (usePostgres) {
+    const requireSsl = !isLocalPgUrl(config.databaseUrl) && !/sslmode=disable/i.test(config.databaseUrl);
+    const sslConfig = requireSsl
+      ? {
+          rejectUnauthorized: true,
+          ...(config.pgCaCert ? { ca: config.pgCaCert } : {}),
+        }
+      : false;
+
+    const pool = new pg.Pool({
+      connectionString: config.databaseUrl,
+      ssl: sslConfig,
+      max: 20,
+      idleTimeoutMillis: 30_000,
+      connectionTimeoutMillis: 10_000,
+    });
+    pool.on('error', (err) => {
+      console.error('[trustdrop-db] Unexpected PostgreSQL pool error:', err);
+    });
+    await pool.query(schemaSql);
+
+    const runner = {
+      dialect: 'postgres',
+      async all(sql, params = []) {
+        const res = await pool.query(sql, params);
+        return res.rows;
+      },
+      async get(sql, params = []) {
+        const res = await pool.query(sql, params);
+        return res.rows[0] || null;
+      },
+      async run(sql, params = []) {
+        const res = await pool.query(sql, params);
+        return { changes: res.rowCount ?? 0 };
+      },
+      async ping() {
+        await pool.query('SELECT 1 AS ok');
+        return true;
+      },
+      async cleanupExpired() {
+        const now = new Date().toISOString();
+        await pool.query('DELETE FROM auth_challenges WHERE expires_at < $1', [now]);
+        await pool.query('DELETE FROM tv_pair_sessions WHERE expires_at < $1', [now]);
+        await pool.query('DELETE FROM refresh_tokens WHERE expires_at < $1', [now]);
+        await pool.query('DELETE FROM revoked_tokens WHERE expires_at < $1', [now]);
+        await pool.query(
+          "DELETE FROM contacts WHERE status IN ('PENDING_INCOMING', 'PENDING_OUTGOING') AND expires_at IS NOT NULL AND expires_at < $1",
+          [now],
+        );
+      },
+      async transaction(fn) {
+        const client = await pool.connect();
+        try {
+          await client.query('BEGIN');
+          const tx = {
+            async all(sql, params = []) {
+              return (await client.query(sql, params)).rows;
+            },
+            async get(sql, params = []) {
+              return (await client.query(sql, params)).rows[0] || null;
+            },
+            async run(sql, params = []) {
+              const res = await client.query(sql, params);
+              return { changes: res.rowCount ?? 0 };
+            },
+          };
+          const out = await fn(tx);
+          await client.query('COMMIT');
+          return out;
+        } catch (err) {
+          await client.query('ROLLBACK');
+          throw err;
+        } finally {
+          client.release();
+        }
+      },
+      async close() {
+        await pool.end();
+      },
+    };
+    await applySafeColumnMigrations(runner, 'postgres');
+    return runner;
+  }
+
+  // SQLite mode via Node 22 built-in node:sqlite
+  if (config.sqlitePath !== ':memory:') {
+    fs.mkdirSync(path.dirname(path.resolve(config.sqlitePath)), { recursive: true });
+  }
+  const db = new DatabaseSync(config.sqlitePath);
+  db.exec('PRAGMA journal_mode = WAL;');
+  db.exec('PRAGMA foreign_keys = ON;');
+  db.exec(schemaSql);
+
+  const txRunner = {
+    async all(sql, params = []) {
+      const { converted, bound } = toSqliteQuery(sql, params);
+      return db.prepare(converted).all(...bound);
+    },
+    async get(sql, params = []) {
+      const { converted, bound } = toSqliteQuery(sql, params);
+      return db.prepare(converted).get(...bound) || null;
+    },
+    async run(sql, params = []) {
+      const { converted, bound } = toSqliteQuery(sql, params);
+      const res = db.prepare(converted).run(...bound);
+      return { changes: Number(res.changes ?? 0) };
+    },
+  };
+
+  const sqliteAdapter = {
+    dialect: 'sqlite',
+    ...txRunner,
+    async ping() {
+      db.prepare('SELECT 1 AS ok').get();
+      return true;
+    },
+    async cleanupExpired() {
+      const now = new Date().toISOString();
+      await txRunner.run('DELETE FROM auth_challenges WHERE expires_at < $1', [now]);
+      await txRunner.run('DELETE FROM tv_pair_sessions WHERE expires_at < $1', [now]);
+      await txRunner.run('DELETE FROM refresh_tokens WHERE expires_at < $1', [now]);
+      await txRunner.run('DELETE FROM revoked_tokens WHERE expires_at < $1', [now]);
+      await txRunner.run(
+        "DELETE FROM contacts WHERE status IN ('PENDING_INCOMING', 'PENDING_OUTGOING') AND expires_at IS NOT NULL AND expires_at < $1",
+        [now],
+      );
+    },
+    async transaction(fn) {
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const out = await fn(txRunner);
+        db.exec('COMMIT');
+        return out;
+      } catch (err) {
+        db.exec('ROLLBACK');
+        throw err;
+      }
+    },
+    async close() {
+      db.close();
+    },
+  };
+  await applySafeColumnMigrations(sqliteAdapter, 'sqlite');
+  return sqliteAdapter;
+}

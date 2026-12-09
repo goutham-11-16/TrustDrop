@@ -1,0 +1,85 @@
+package com.trustdrop.app.data
+
+import android.content.Context
+import com.trustdrop.app.ui.theme.ThemeMode
+
+data class PersistedSession(
+    val serverUrl: String = DEFAULT_BACKEND_URL,
+    val authToken: String? = null,
+    val refreshToken: String? = null,
+    val userId: String? = null,
+    val deviceId: String? = null,
+    val username: String? = null,
+    val displayName: String? = null,
+    val inviteCode: String? = null,
+    val themeMode: ThemeMode = ThemeMode.DARK,
+) {
+    val hasSession: Boolean
+        get() = (!authToken.isNullOrBlank() || !refreshToken.isNullOrBlank()) && !deviceId.isNullOrBlank()
+
+    companion object {
+        const val DEFAULT_BACKEND_URL = "http://127.0.0.1:3000"
+    }
+}
+
+class TrustDropSessionPrefs(context: Context?) {
+    private val prefs = context?.getSharedPreferences("trustdrop_session_v1", Context.MODE_PRIVATE)
+
+    fun load(): PersistedSession {
+        if (prefs == null) return PersistedSession()
+        val themeName = prefs.getString("theme_mode", ThemeMode.DARK.name)
+        val theme = ThemeMode.entries.firstOrNull { it.name == themeName } ?: ThemeMode.DARK
+        return PersistedSession(
+            serverUrl = prefs.getString("server_url", PersistedSession.DEFAULT_BACKEND_URL)
+                ?.trim()
+                ?.ifBlank { PersistedSession.DEFAULT_BACKEND_URL }
+                ?: PersistedSession.DEFAULT_BACKEND_URL,
+            authToken = prefs.getString("auth_token", null),
+            refreshToken = prefs.getString("refresh_token", null),
+            userId = prefs.getString("user_id", null),
+            deviceId = prefs.getString("device_id", null),
+            username = prefs.getString("username", null),
+            displayName = prefs.getString("display_name", null),
+            inviteCode = prefs.getString("invite_code", null),
+            themeMode = theme,
+        )
+    }
+
+    fun saveSession(
+        serverUrl: String,
+        authToken: String?,
+        refreshToken: String? = null,
+        userId: String?,
+        deviceId: String?,
+        username: String?,
+        displayName: String?,
+        inviteCode: String?,
+    ) {
+        prefs?.edit()
+            ?.putString("server_url", serverUrl.trim().trimEnd('/'))
+            ?.putString("auth_token", authToken)
+            ?.putString("refresh_token", refreshToken)
+            ?.putString("user_id", userId)
+            ?.putString("device_id", deviceId)
+            ?.putString("username", username)
+            ?.putString("display_name", displayName)
+            ?.putString("invite_code", inviteCode)
+            ?.apply()
+    }
+
+    fun saveServerUrl(url: String) {
+        prefs?.edit()?.putString("server_url", url.trim().trimEnd('/'))?.apply()
+    }
+
+    fun saveThemeMode(mode: ThemeMode) {
+        prefs?.edit()?.putString("theme_mode", mode.name)?.apply()
+    }
+
+    fun clearAuth() {
+        prefs?.edit()
+            ?.remove("auth_token")
+            ?.remove("refresh_token")
+            ?.remove("device_id")
+            ?.apply()
+    }
+}

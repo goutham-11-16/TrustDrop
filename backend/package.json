@@ -1,0 +1,26 @@
+{
+  "name": "trustdrop-backend",
+  "version": "1.0.0",
+  "description": "TrustDrop identity, trusted-contact policy, group management, and WebSocket/WebRTC signalling backend",
+  "type": "module",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "node --watch src/server.js",
+    "test": "node --test test/**/*.test.js",
+    "smoke": "node scripts/smoke-test.mjs",
+    "test:features": "node scripts/full-feature-test.mjs",
+    "test:all": "npm test && npm run smoke && npm run test:features"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "express": "^4.21.2",
+    "helmet": "^8.0.0",
+    "pg": "^8.13.1",
+    "ws": "^8.18.0",
+    "zod": "^4.6.7"
+  }
+}

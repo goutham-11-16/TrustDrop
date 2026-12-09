@@ -1,0 +1,33 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: trustdrop
+      POSTGRES_PASSWORD: trustdrop_dev_password
+      POSTGRES_DB: trustdrop
+    ports:
+      - "5432:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U trustdrop -d trustdrop"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  backend:
+    build: .
+    environment:
+      PORT: 3000
+      NODE_ENV: production
+      DATABASE_URL: postgres://trustdrop:trustdrop_dev_password@postgres:5432/trustdrop
+      TOKEN_SECRET: ${TOKEN_SECRET:?TOKEN_SECRET env var must be set to a random 32+ char string}
+      STUN_URLS: stun:stun.l.google.com:19302,stun:stun.cloudflare.com:3478
+    ports:
+      - "3000:3000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+volumes:
+  pg_data:

@@ -1,0 +1,545 @@
+package com.trustdrop.app.network
+
+import com.trustdrop.app.data.AppNotification
+import com.trustdrop.app.data.ContactStatus
+import com.trustdrop.app.data.DeviceType
+import com.trustdrop.app.data.GroupMember
+import com.trustdrop.app.data.GroupRole
+import com.trustdrop.app.data.NotificationKind
+import com.trustdrop.app.data.TransferDirection
+import com.trustdrop.app.data.TransferHistoryItem
+import com.trustdrop.app.data.TransferPath
+import com.trustdrop.app.data.TransferPermission
+import com.trustdrop.app.data.TransferState
+import com.trustdrop.app.data.TrustGroup
+import com.trustdrop.app.data.TrustedContact
+import com.trustdrop.app.data.UserDevice
+import com.trustdrop.app.data.UserProfile
+import com.trustdrop.app.ui.theme.TrustDropColors
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.URLEncoder
+import java.util.concurrent.TimeUnit
+
+data class AuthResult(
+    val token: String,
+    val refreshToken: String? = null,
+    val expiresInSeconds: Int = 900,
+    val user: UserProfile,
+    val device: UserDevice,
+)
+
+data class RefreshedTokenPair(
+    val token: String,
+    val refreshToken: String,
+    val expiresInSeconds: Int,
+)
+
+data class UsernameCheckResult(
+    val normalized: String,
+    val valid: Boolean,
+    val available: Boolean,
+    val reason: String? = null,
+)
+
+class ApiException(val statusCode: Int, message: String) : Exception(message)
+
+class TrustDropApiClient {
+    private val jsonMedia = "application/json; charset=utf-8".toMediaType()
+
+    private val client = OkHttpClient.Builder()
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(12, TimeUnit.SECONDS)
+        .writeTimeout(12, TimeUnit.SECONDS)
+        .pingInterval(25, TimeUnit.SECONDS)
+        .build()
+
+    private fun normalizeBase(serverUrl: String): String {
+        return serverUrl.trim().trimEnd('/').ifBlank { "http://127.0.0.1:3000" }
+    }
+
+    private fun apiUrl(serverUrl: String, path: String): String {
+        val base = normalizeBase(serverUrl)
+        return if (base.endsWith("/api/v1")) "$base$path" else "$base/api/v1$path"
+    }
+
+    private fun wsUrl(serverUrl: String): String {
+        val base = normalizeBase(serverUrl).removeSuffix("/api/v1")
+        val schemeBase = when {
+            base.startsWith("https://", ignoreCase = true) -> "wss://" + base.removePrefix("https://")
+            base.startsWith("http://", ignoreCase = true) -> "ws://" + base.removePrefix("http://")
+            else -> "ws://$base"
+        }
+        return "$schemeBase/ws"
+    }
+
+    private suspend fun executeJson(
+        serverUrl: String,
+        path: String,
+        method: String = "GET",
+        token: String? = null,
+        body: JSONObject? = null,
+    ): JSONObject = withContext(Dispatchers.IO) {
+        val builder = Request.Builder().url(apiUrl(serverUrl, path))
+        if (!token.isNullOrBlank()) {
+            builder.addHeader("Authorization", "Bearer $token")
+        }
+        val reqBody = body?.toString()?.toRequestBody(jsonMedia)
+        when (method) {
+            "POST" -> builder.post(reqBody ?: "{}".toRequestBody(jsonMedia))
+            "PATCH" -> builder.patch(reqBody ?: "{}".toRequestBody(jsonMedia))
+            "DELETE" -> if (reqBody != null) builder.delete(reqBody) else builder.delete()
+            else -> builder.get()
+        }
+        client.newCall(builder.build()).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            val obj = runCatching {
+                if (raw.isBlank()) JSONObject() else JSONObject(raw)
+            }.getOrElse { JSONObject() }
+            if (!resp.isSuccessful) {
+                val msg = obj.optString("error").ifBlank { "HTTP ${resp.code}" }
+                throw ApiException(resp.code, msg)
+            }
+            obj
+        }
+    }
+
+    suspend fun checkHealth(serverUrl: String): Boolean {
+        val res = executeJson(serverUrl, "/health")
+        return res.optString("status") == "ok" && res.optBoolean("dbConnected", true)
+    }
+
+    suspend fun suggestUsername(serverUrl: String): String {
+        val res = executeJson(serverUrl, "/usernames/suggest")
+        return res.getString("username")
+    }
+
+    suspend fun checkUsername(serverUrl: String, username: String): UsernameCheckResult {
+        val enc = URLEncoder.encode(username, "UTF-8")
+        val res = executeJson(serverUrl, "/usernames/check?username=$enc")
+        return UsernameCheckResult(
+            normalized = res.optString("normalized", username),
+            valid = res.optBoolean("valid", false),
+            available = res.optBoolean("available", false),
+            reason = res.optString("reason").takeIf { it.isNotBlank() },
+        )
+    }
+
+    suspend fun register(
+        serverUrl: String,
+        username: String,
+        displayName: String,
+        deviceName: String,
+        deviceType: DeviceType = DeviceType.PHONE,
+        publicKeyBase64: String,
+    ): AuthResult {
+        val body = JSONObject()
+            .put("username", username)
+            .put("displayName", displayName)
+            .put("deviceName", deviceName)
+            .put("deviceType", deviceType.name)
+            .put("publicKey", publicKeyBase64)
+        val res = executeJson(serverUrl, "/auth/register", method = "POST", body = body)
+        return AuthResult(
+            token = res.getString("token"),
+            refreshToken = res.optString("refreshToken").takeIf { it.isNotBlank() && it != "null" },
+            expiresInSeconds = res.optInt("expiresInSeconds", 900),
+            user = parseUser(res.getJSONObject("user")),
+            device = parseDevice(res.getJSONObject("device"), isCurrentOverride = true),
+        )
+    }
+
+    suspend fun challengeAndVerify(
+        serverUrl: String,
+        deviceId: String,
+        signer: (String) -> String,
+    ): AuthResult {
+        val chal = executeJson(
+            serverUrl,
+            "/auth/challenge",
+            method = "POST",
+            body = JSONObject().put("deviceId", deviceId),
+        )
+        val challengeId = chal.getString("challengeId")
+        val nonce = chal.getString("nonce")
+        val signature = signer(nonce)
+        val ver = executeJson(
+            serverUrl,
+            "/auth/verify",
+            method = "POST",
+            body = JSONObject().put("challengeId", challengeId).put("signature", signature),
+        )
+        return AuthResult(
+            token = ver.getString("token"),
+            refreshToken = ver.optString("refreshToken").takeIf { it.isNotBlank() && it != "null" },
+            expiresInSeconds = ver.optInt("expiresInSeconds", 900),
+            user = parseUser(ver.getJSONObject("user")),
+            device = parseDevice(ver.getJSONObject("device"), isCurrentOverride = true),
+        )
+    }
+
+    suspend fun refreshTokens(serverUrl: String, refreshToken: String): RefreshedTokenPair {
+        val res = executeJson(
+            serverUrl,
+            "/auth/refresh",
+            method = "POST",
+            body = JSONObject().put("refreshToken", refreshToken),
+        )
+        return RefreshedTokenPair(
+            token = res.getString("token"),
+            refreshToken = res.getString("refreshToken"),
+            expiresInSeconds = res.optInt("expiresInSeconds", 900),
+        )
+    }
+
+    suspend fun logout(serverUrl: String, token: String) {
+        executeJson(serverUrl, "/auth/logout", method = "POST", token = token)
+    }
+
+    suspend fun getMe(serverUrl: String, token: String): Pair<UserProfile, List<UserDevice>> {
+        val res = executeJson(serverUrl, "/auth/me", token = token)
+        val user = parseUser(res.getJSONObject("user"))
+        val devs = parseDevices(res.optJSONArray("devices"))
+        return user to devs
+    }
+
+    suspend fun updateProfile(
+        serverUrl: String,
+        token: String,
+        username: String? = null,
+        displayName: String? = null,
+    ): UserProfile {
+        val body = JSONObject()
+        if (username != null) body.put("username", username)
+        if (displayName != null) body.put("displayName", displayName)
+        val res = executeJson(serverUrl, "/auth/profile", method = "PATCH", token = token, body = body)
+        return parseUser(res.getJSONObject("user"))
+    }
+
+    suspend fun rotateInviteCode(serverUrl: String, token: String): String {
+        val res = executeJson(serverUrl, "/auth/invite-code/rotate", method = "POST", token = token)
+        return res.getString("inviteCode")
+    }
+
+    suspend fun getDevices(serverUrl: String, token: String): List<UserDevice> {
+        val res = executeJson(serverUrl, "/devices", token = token)
+        return parseDevices(res.optJSONArray("devices"))
+    }
+
+    suspend fun renameDevice(serverUrl: String, token: String, deviceId: String, deviceName: String) {
+        executeJson(
+            serverUrl,
+            "/devices/$deviceId",
+            method = "PATCH",
+            token = token,
+            body = JSONObject().put("deviceName", deviceName),
+        )
+    }
+
+    suspend fun revokeDevice(serverUrl: String, token: String, deviceId: String) {
+        executeJson(serverUrl, "/devices/$deviceId/revoke", method = "POST", token = token)
+    }
+
+    suspend fun deleteDevice(serverUrl: String, token: String, deviceId: String) {
+        executeJson(serverUrl, "/devices/$deviceId", method = "DELETE", token = token)
+    }
+
+    suspend fun claimTvPair(
+        serverUrl: String,
+        token: String,
+        pairToken: String,
+        tvName: String?,
+    ): UserDevice {
+        val body = JSONObject().put("pairToken", pairToken)
+        if (!tvName.isNullOrBlank()) body.put("tvName", tvName.trim())
+        val res = executeJson(serverUrl, "/devices/tv-pair/claim", method = "POST", token = token, body = body)
+        return parseDevice(res.getJSONObject("device"))
+    }
+
+    suspend fun getContacts(serverUrl: String, token: String): List<TrustedContact> {
+        val res = executeJson(serverUrl, "/contacts", token = token)
+        val arr = res.optJSONArray("contacts") ?: JSONArray()
+        return List(arr.length()) { idx -> parseContact(arr.getJSONObject(idx)) }
+    }
+
+    suspend fun sendContactRequest(serverUrl: String, token: String, query: String): TrustedContact {
+        val res = executeJson(
+            serverUrl,
+            "/contacts/request",
+            method = "POST",
+            token = token,
+            body = JSONObject().put("query", query),
+        )
+        return parseContact(res.getJSONObject("contact"))
+    }
+
+    suspend fun acceptContact(serverUrl: String, token: String, contactId: String) {
+        executeJson(serverUrl, "/contacts/$contactId/accept", method = "POST", token = token)
+    }
+
+    suspend fun rejectContact(serverUrl: String, token: String, contactId: String) {
+        executeJson(serverUrl, "/contacts/$contactId/reject", method = "POST", token = token)
+    }
+
+    suspend fun patchContact(
+        serverUrl: String,
+        token: String,
+        contactId: String,
+        nickname: String? = null,
+        includeNickname: Boolean = false,
+        isFavourite: Boolean? = null,
+        transferPermission: TransferPermission? = null,
+    ): String {
+        val body = JSONObject()
+        if (includeNickname) {
+            body.put("nickname", nickname ?: JSONObject.NULL)
+        }
+        if (isFavourite != null) body.put("isFavourite", isFavourite)
+        if (transferPermission != null) body.put("transferPermission", transferPermission.name)
+        val res = executeJson(serverUrl, "/contacts/$contactId", method = "PATCH", token = token, body = body)
+        return res.optString("status")
+    }
+
+    suspend fun deleteContact(serverUrl: String, token: String, contactId: String) {
+        executeJson(serverUrl, "/contacts/$contactId", method = "DELETE", token = token)
+    }
+
+    suspend fun getGroups(serverUrl: String, token: String): List<TrustGroup> {
+        val res = executeJson(serverUrl, "/groups", token = token)
+        val arr = res.optJSONArray("groups") ?: JSONArray()
+        return List(arr.length()) { idx -> parseGroup(arr.getJSONObject(idx)) }
+    }
+
+    suspend fun createGroup(
+        serverUrl: String,
+        token: String,
+        name: String,
+        description: String,
+        memberUserIds: List<String>,
+    ): TrustGroup {
+        val body = JSONObject()
+            .put("name", name)
+            .put("description", description)
+            .put("memberUserIds", JSONArray(memberUserIds))
+        val res = executeJson(serverUrl, "/groups", method = "POST", token = token, body = body)
+        return parseGroup(res.getJSONObject("group"))
+    }
+
+    suspend fun renameGroup(serverUrl: String, token: String, groupId: String, name: String) {
+        executeJson(
+            serverUrl,
+            "/groups/$groupId",
+            method = "PATCH",
+            token = token,
+            body = JSONObject().put("name", name),
+        )
+    }
+
+    suspend fun addGroupMember(serverUrl: String, token: String, groupId: String, userId: String): TrustGroup {
+        val res = executeJson(
+            serverUrl,
+            "/groups/$groupId/members",
+            method = "POST",
+            token = token,
+            body = JSONObject().put("userId", userId),
+        )
+        return parseGroup(res.getJSONObject("group"))
+    }
+
+    suspend fun removeGroupMember(serverUrl: String, token: String, groupId: String, userId: String) {
+        executeJson(serverUrl, "/groups/$groupId/members/$userId", method = "DELETE", token = token)
+    }
+
+    suspend fun getHistory(serverUrl: String, token: String): List<TransferHistoryItem> {
+        val res = executeJson(serverUrl, "/transfers/history", token = token)
+        val arr = res.optJSONArray("history") ?: JSONArray()
+        return List(arr.length()) { idx ->
+            val obj = arr.getJSONObject(idx)
+            val bytes = obj.optLong("fileSizeBytes", 0L)
+            TransferHistoryItem(
+                transferId = obj.getString("transferId"),
+                fileName = obj.getString("fileName"),
+                fileSizeLabel = formatHumanBytes(bytes),
+                direction = if (obj.optString("direction") == "SENDING") {
+                    TransferDirection.SENDING
+                } else {
+                    TransferDirection.RECEIVING
+                },
+                peerName = obj.optString("peerName", "Peer"),
+                deviceName = obj.optString("deviceName", "Device"),
+                path = runCatching { TransferPath.valueOf(obj.optString("path")) }
+                    .getOrDefault(TransferPath.WEBRTC_P2P),
+                state = runCatching { TransferState.valueOf(obj.optString("status")) }
+                    .getOrDefault(TransferState.COMPLETED),
+                sha256Verified = obj.optBoolean("sha256Verified", false),
+                timestamp = formatShortTimestamp(obj.optString("timestamp")),
+            )
+        }
+    }
+
+    suspend fun getNotifications(serverUrl: String, token: String): List<AppNotification> {
+        val res = executeJson(serverUrl, "/notifications", token = token)
+        val arr = res.optJSONArray("notifications") ?: JSONArray()
+        return List(arr.length()) { idx ->
+            val obj = arr.getJSONObject(idx)
+            AppNotification(
+                id = obj.getString("id"),
+                kind = runCatching { NotificationKind.valueOf(obj.optString("kind")) }
+                    .getOrDefault(NotificationKind.DEVICE_ALERT),
+                title = obj.optString("title"),
+                body = obj.optString("body"),
+                timestamp = formatShortTimestamp(obj.optString("timestamp")),
+                unread = obj.optBoolean("unread", false),
+                relatedContactId = obj.optString("relatedContactId").takeIf { it.isNotBlank() && it != "null" },
+            )
+        }
+    }
+
+    suspend fun markAllNotificationsRead(serverUrl: String, token: String) {
+        executeJson(serverUrl, "/notifications/read-all", method = "POST", token = token)
+    }
+
+    fun openWebSocket(
+        serverUrl: String,
+        token: String,
+        onOpen: () -> Unit,
+        onFrame: (JSONObject) -> Unit,
+        onClosed: (code: Int, reason: String) -> Unit,
+        onFailure: (Throwable) -> Unit,
+    ): WebSocket {
+        val req = Request.Builder()
+            .url(wsUrl(serverUrl))
+            .addHeader("Authorization", "Bearer $token")
+            .build()
+        return client.newWebSocket(
+            req,
+            object : WebSocketListener() {
+                override fun onOpen(webSocket: WebSocket, response: Response) {
+                    onOpen()
+                }
+
+                override fun onMessage(webSocket: WebSocket, text: String) {
+                    runCatching { JSONObject(text) }.onSuccess(onFrame)
+                }
+
+                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                    onClosed(code, reason)
+                }
+
+                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    onFailure(t)
+                }
+            },
+        )
+    }
+
+    private fun parseUser(obj: JSONObject): UserProfile {
+        return UserProfile(
+            userId = obj.getString("userId"),
+            username = obj.getString("username"),
+            displayName = obj.getString("displayName"),
+            inviteCode = obj.getString("inviteCode"),
+            createdAt = formatShortTimestamp(obj.optString("createdAt")),
+        )
+    }
+
+    private fun parseDevices(arr: JSONArray?): List<UserDevice> {
+        if (arr == null) return emptyList()
+        return List(arr.length()) { idx -> parseDevice(arr.getJSONObject(idx)) }
+    }
+
+    private fun parseDevice(obj: JSONObject, isCurrentOverride: Boolean? = null): UserDevice {
+        val type = runCatching { DeviceType.valueOf(obj.optString("type")) }.getOrDefault(DeviceType.PHONE)
+        val isOnline = obj.optBoolean("isOnline", false)
+        val isRevoked = obj.optBoolean("isRevoked", false)
+        val rawLast = obj.optString("lastSeen", "")
+        return UserDevice(
+            deviceId = obj.getString("deviceId"),
+            name = obj.getString("name"),
+            type = type,
+            isOnline = isOnline,
+            lastSeen = when {
+                isRevoked -> "Revoked"
+                isOnline -> "Online"
+                else -> formatShortTimestamp(rawLast).ifBlank { "Offline" }
+            },
+            registeredAt = formatShortTimestamp(obj.optString("registeredAt")).ifBlank { "Today" },
+            publicKeyFingerprint = obj.optString("publicKeyFingerprint", "ED25519"),
+            isCurrentDevice = isCurrentOverride ?: obj.optBoolean("isCurrentDevice", false),
+            isRevoked = isRevoked,
+        )
+    }
+
+    private fun parseContact(obj: JSONObject): TrustedContact {
+        val status = runCatching { ContactStatus.valueOf(obj.optString("status")) }
+            .getOrDefault(ContactStatus.PENDING_OUTGOING)
+        val permission = runCatching { TransferPermission.valueOf(obj.optString("permission")) }
+            .getOrDefault(TransferPermission.ASK_EVERY_TIME)
+        val nick = obj.optString("nickname").takeIf { it.isNotBlank() && it != "null" }
+        return TrustedContact(
+            contactId = obj.getString("contactId"),
+            userId = obj.getString("userId"),
+            username = obj.getString("username"),
+            displayName = obj.getString("displayName"),
+            nickname = nick,
+            avatarColor = TrustDropColors.NeutralAvatarDark,
+            isFavourite = obj.optBoolean("isFavourite", false),
+            status = status,
+            permission = permission,
+            devices = parseDevices(obj.optJSONArray("devices")),
+        )
+    }
+
+    private fun parseGroup(obj: JSONObject): TrustGroup {
+        val membersArr = obj.optJSONArray("members") ?: JSONArray()
+        val members = List(membersArr.length()) { idx ->
+            val m = membersArr.getJSONObject(idx)
+            GroupMember(
+                userId = m.getString("userId"),
+                name = m.getString("name"),
+                username = m.getString("username"),
+                avatarColor = TrustDropColors.NeutralAvatarDark,
+                role = runCatching { GroupRole.valueOf(m.optString("role")) }.getOrDefault(GroupRole.MEMBER),
+                isOnline = m.optBoolean("isOnline", false),
+                deviceCount = m.optInt("deviceCount", 0),
+            )
+        }
+        return TrustGroup(
+            groupId = obj.getString("groupId"),
+            name = obj.getString("name"),
+            description = obj.optString("description"),
+            accentColor = TrustDropColors.NeutralAvatarDark,
+            members = members,
+            createdAt = formatShortTimestamp(obj.optString("createdAt")),
+        )
+    }
+
+    private fun formatShortTimestamp(iso: String): String {
+        if (iso.isBlank() || iso == "null") return "Just now"
+        // Extract YYYY-MM-DD HH:MM concisely when ISO-8601
+        val tIdx = iso.indexOf('T')
+        return if (tIdx > 0 && iso.length >= tIdx + 6) {
+            iso.substring(0, tIdx) + " " + iso.substring(tIdx + 1, tIdx + 6)
+        } else {
+            iso
+        }
+    }
+
+    private fun formatHumanBytes(bytes: Long): String {
+        return when {
+            bytes < 1024L -> "$bytes B"
+            bytes < 1024L * 1024L -> String.format("%.1f KB", bytes / 1024.0)
+            bytes < 1024L * 1024L * 1024L -> String.format("%.1f MB", bytes / (1024.0 * 1024.0))
+            else -> String.format("%.2f GB", bytes / (1024.0 * 1024.0 * 1024.0))
+        }
+    }
+}

@@ -1,0 +1,77 @@
+name: TrustDrop CI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+
+jobs:
+  backend-test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: trustdrop
+          POSTGRES_PASSWORD: trustdrop_ci_password
+          POSTGRES_DB: trustdrop
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U trustdrop -d trustdrop"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: backend/package-lock.json
+      - name: Install backend dependencies
+        working-directory: backend
+        run: npm ci
+      - name: Audit dependencies
+        working-directory: backend
+        run: npm audit --audit-level=high
+      - name: Run unit, smoke, and feature tests (SQLite)
+        working-directory: backend
+        run: npm run test:all
+      - name: Verify live PostgreSQL schema & server startup
+        working-directory: backend
+        env:
+          DATABASE_URL: postgres://trustdrop:trustdrop_ci_password@localhost:5432/trustdrop
+          TOKEN_SECRET: ci-postgres-verification-secret-32-chars
+          CORS_ORIGINS: https://trustdrop.app
+        run: |
+          node -e "
+            import('./src/app.js').then(async ({ createTrustDropBackend }) => {
+              const app = await createTrustDropBackend();
+              const port = await app.listen(0);
+              const r = await fetch('http://127.0.0.1:' + port + '/api/v1/health');
+              const j = await r.json();
+              if (!j.dbConnected || j.dbDialect !== 'postgres') process.exit(1);
+              console.log('Postgres CI health verified:', j);
+              await app.close();
+            });
+          "
+
+  android-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install backend dependencies for Kotlin E2E test
+        working-directory: backend
+        run: npm ci
+      - name: Run Android unit + E2E tests and assemble debug APK
+        run: ./gradlew testDebugUnitTest assembleDebug --no-daemon

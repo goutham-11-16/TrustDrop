@@ -1,0 +1,30 @@
+# Gradle / Android build outputs & local environment
+.gradle/
+.kotlin/
+build/
+app/build/
+*/build/
+local.properties
+*.apk
+*.ap_
+*.aab
+*.dex
+*.class
+*.keystore
+*.jks
+
+# IDE
+.idea/
+*.iml
+.DS_Store
+
+# Backend / Node
+backend/node_modules/
+node_modules/
+backend/data/
+*.db
+*.db-shm
+*.db-wal
+.env
+.env.*
+!.env.example

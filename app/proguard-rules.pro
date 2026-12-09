@@ -1,0 +1,1 @@
+# TrustDrop ProGuard rules

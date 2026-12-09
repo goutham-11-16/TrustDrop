@@ -1,0 +1,590 @@
+package com.trustdrop.app.ui.screens
+
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.isImeVisible
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.systemBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Devices
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.VerifiedUser
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.trustdrop.app.state.TrustDropStore
+import com.trustdrop.app.ui.components.MeshGradientBackground
+import com.trustdrop.app.ui.components.TrustDropGlyph
+import com.trustdrop.app.ui.components.TrustDropOnboardingPalettes
+import com.trustdrop.app.ui.components.cyclingMeshPalette
+import com.trustdrop.app.ui.theme.TrustDropColors
+
+/**
+ * Bitcord-styled animated mesh onboarding flow for TrustDrop:
+ * 1. Welcome & Trusted Sharing Intro
+ * 2. Auto-generated / editable @username + permanent User ID
+ * 3. Current Device cryptographic registration
+ */
+@Composable
+fun OnboardingScreen(
+    initialUsername: String,
+    initialDisplayName: String,
+    initialDeviceName: String,
+    permanentUserId: String,
+    onCheckUsername: (String) -> Boolean,
+    onGenerateUsername: () -> String,
+    onComplete: (username: String, displayName: String, deviceName: String) -> Unit,
+    modifier: Modifier = Modifier,
+    initialBackendUrl: String = "http://127.0.0.1:3000",
+    onBackendUrlChange: (String) -> Unit = {},
+    onPreview: (username: String, displayName: String, deviceName: String) -> Unit = { u, d, dev ->
+        onComplete(u, d, dev)
+    },
+) {
+    var page by rememberSaveable { mutableIntStateOf(0) }
+    var username by rememberSaveable { mutableStateOf(initialUsername) }
+    var displayName by rememberSaveable { mutableStateOf(initialDisplayName) }
+    var deviceName by rememberSaveable { mutableStateOf(initialDeviceName) }
+    var backendUrl by rememberSaveable { mutableStateOf(initialBackendUrl) }
+    val focusManager = LocalFocusManager.current
+
+    BackHandler(enabled = page > 0) { page -= 1 }
+
+    val palette = cyclingMeshPalette(TrustDropOnboardingPalettes)
+
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .background(Color.Black)
+            .pointerInput(Unit) { detectTapGestures { focusManager.clearFocus() } },
+    ) {
+        MeshGradientBackground(palette = palette)
+        Box(
+            Modifier
+                .fillMaxSize()
+                .background(
+                    Brush.verticalGradient(
+                        0f to Color.Black.copy(alpha = 0.08f),
+                        0.55f to Color.Transparent,
+                        1f to Color.Black.copy(alpha = 0.56f),
+                    ),
+                ),
+        )
+
+        AnimatedContent(
+            targetState = page,
+            transitionSpec = {
+                val forward = targetState > initialState
+                val slide = tween<IntOffset>(400)
+                (slideInHorizontally(slide) { if (forward) it / 3 else -it / 3 } + fadeIn(tween(300, 80)))
+                    .togetherWith(
+                        slideOutHorizontally(slide) { if (forward) -it / 3 else it / 3 } + fadeOut(tween(180)),
+                    )
+            },
+            label = "onboardingPage",
+            modifier = Modifier
+                .fillMaxSize()
+                .systemBarsPadding()
+                .imePadding(),
+        ) { current ->
+            BoxWithConstraints(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+                val scrollable = maxHeight < 640.dp
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .widthIn(max = 520.dp)
+                        .then(
+                            if (scrollable) {
+                                Modifier.verticalScroll(rememberScrollState())
+                            } else {
+                                Modifier.fillMaxHeight()
+                            },
+                        )
+                        .padding(horizontal = 26.dp, vertical = 16.dp),
+                ) {
+                    when (current) {
+                        0 -> WelcomeStep(
+                            onContinue = { page = 1 },
+                            onSkip = { onPreview(username, displayName, deviceName) },
+                        )
+                        1 -> IdentityStep(
+                            username = username,
+                            displayName = displayName,
+                            permanentUserId = permanentUserId,
+                            isAvailable = onCheckUsername(username),
+                            onUsernameChange = { username = it.take(24) },
+                            onDisplayNameChange = { displayName = it.take(32) },
+                            onRegenerate = { username = onGenerateUsername() },
+                            onBack = { page = 0 },
+                            onNext = {
+                                focusManager.clearFocus()
+                                page = 2
+                            },
+                        )
+                        else -> DeviceStep(
+                            deviceName = deviceName,
+                            backendUrl = backendUrl,
+                            onDeviceNameChange = { deviceName = it.take(36) },
+                            onBackendUrlChange = {
+                                backendUrl = it.take(120)
+                                onBackendUrlChange(backendUrl)
+                            },
+                            onBack = { page = 1 },
+                            onFinish = {
+                                focusManager.clearFocus()
+                                onBackendUrlChange(backendUrl)
+                                onComplete(username, displayName, deviceName)
+                            },
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ColumnScope.WelcomeStep(
+    onContinue: () -> Unit,
+    onSkip: () -> Unit,
+) {
+    Spacer(Modifier.height(40.dp))
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        TrustDropGlyph(size = 38.dp, color = Color.White)
+        Spacer(Modifier.width(10.dp))
+        Text(
+            text = "TrustDrop",
+            style = MaterialTheme.typography.headlineMedium,
+            color = Color.White,
+        )
+    }
+    Spacer(Modifier.height(26.dp))
+    OnboardingTitle("Share files with people you trust.")
+    Spacer(Modifier.height(14.dp))
+    Text(
+        text = "Direct device-to-device transfers across your own phones, Android TV, and trusted contacts — without re-pairing every time.",
+        style = MaterialTheme.typography.bodyLarge,
+        fontSize = 17.sp,
+        lineHeight = 24.sp,
+        color = Color.White.copy(alpha = 0.78f),
+    )
+
+    Spacer(Modifier.height(28.dp))
+    OnboardingFeatureRow(
+        icon = Icons.Rounded.VerifiedUser,
+        title = "Persistent Identity",
+        subtitle = "Unique @username backed by a permanent User ID.",
+    )
+    Spacer(Modifier.height(14.dp))
+    OnboardingFeatureRow(
+        icon = Icons.Rounded.Devices,
+        title = "Multi-Device & Android TV",
+        subtitle = "Each device holds its own cryptographic keypair.",
+    )
+    Spacer(Modifier.height(14.dp))
+    OnboardingFeatureRow(
+        icon = Icons.Rounded.Lock,
+        title = "Verified P2P Transfers",
+        subtitle = "Local LAN first, WebRTC P2P, TURN fallback, SHA-256 check.",
+    )
+
+    Spacer(Modifier.weight(1f))
+    OnboardingPillButton(label = "Create Account", primary = true, onClick = onContinue)
+    Spacer(Modifier.height(12.dp))
+    OnboardingPillButton(label = "Preview App Now", primary = false, onClick = onSkip)
+    Spacer(Modifier.height(12.dp))
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ColumnScope.IdentityStep(
+    username: String,
+    displayName: String,
+    permanentUserId: String,
+    isAvailable: Boolean,
+    onUsernameChange: (String) -> Unit,
+    onDisplayNameChange: (String) -> Unit,
+    onRegenerate: () -> Unit,
+    onBack: () -> Unit,
+    onNext: () -> Unit,
+) {
+    val keyboardUp = WindowInsets.isImeVisible
+    OnboardingBackButton(onBack)
+    AnimatedVisibility(
+        visible = !keyboardUp,
+        enter = fadeIn() + expandVertically(),
+        exit = fadeOut() + shrinkVertically(),
+    ) {
+        Column {
+            Spacer(Modifier.height(18.dp))
+            OnboardingTitle("Pick your identity.")
+        }
+    }
+
+    Spacer(Modifier.weight(1f))
+
+    Text(
+        text = "DISPLAY NAME",
+        style = MaterialTheme.typography.labelMedium,
+        color = Color.White.copy(alpha = 0.65f),
+        modifier = Modifier.padding(start = 6.dp),
+    )
+    Spacer(Modifier.height(8.dp))
+    OnboardingCapsuleField(
+        value = displayName,
+        onValueChange = onDisplayNameChange,
+        hint = "Your name",
+        onDone = onNext,
+    )
+
+    Spacer(Modifier.height(18.dp))
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = "GENERATED USERNAME",
+            style = MaterialTheme.typography.labelMedium,
+            color = Color.White.copy(alpha = 0.65f),
+            modifier = Modifier.weight(1f),
+        )
+        Row(
+            modifier = Modifier
+                .clip(CircleShape)
+                .background(Color.White.copy(alpha = 0.14f))
+                .clickable(onClick = onRegenerate)
+                .padding(horizontal = 10.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(Icons.Rounded.Refresh, contentDescription = "Regenerate", tint = Color.White, modifier = Modifier.size(14.dp))
+            Spacer(Modifier.width(4.dp))
+            Text("Randomize", style = MaterialTheme.typography.labelSmall, color = Color.White)
+        }
+    }
+    Spacer(Modifier.height(8.dp))
+    OnboardingCapsuleField(
+        value = username,
+        onValueChange = onUsernameChange,
+        hint = "@swiftfox_4827",
+        onDone = onNext,
+    )
+    Spacer(Modifier.height(10.dp))
+    Row(
+        modifier = Modifier.padding(horizontal = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        val statusColor = if (isAvailable) TrustDropColors.Online else TrustDropColors.Error
+        Box(Modifier.size(8.dp).clip(CircleShape).background(statusColor))
+        Spacer(Modifier.width(8.dp))
+        Text(
+            text = if (isAvailable) {
+                "Available · Permanent ID $permanentUserId stays fixed if you rename later."
+            } else {
+                "Enter at least 4 characters using letters, numbers, or _."
+            },
+            style = MaterialTheme.typography.bodyMedium,
+            fontSize = 12.sp,
+            color = Color.White.copy(alpha = 0.72f),
+        )
+    }
+
+    Spacer(Modifier.height(24.dp))
+    OnboardingPillButton(
+        label = "Continue",
+        primary = true,
+        enabled = isAvailable && displayName.isNotBlank(),
+        onClick = onNext,
+    )
+    Spacer(Modifier.height(12.dp))
+}
+
+@Composable
+private fun ColumnScope.DeviceStep(
+    deviceName: String,
+    backendUrl: String,
+    onDeviceNameChange: (String) -> Unit,
+    onBackendUrlChange: (String) -> Unit,
+    onBack: () -> Unit,
+    onFinish: () -> Unit,
+) {
+    OnboardingBackButton(onBack)
+    Spacer(Modifier.height(18.dp))
+    OnboardingTitle("Register this device.")
+    Spacer(Modifier.height(12.dp))
+    Text(
+        text = "Each device generates an independent ED25519 keypair stored in Android Keystore so lost devices can be revoked anytime.",
+        style = MaterialTheme.typography.bodyLarge,
+        color = Color.White.copy(alpha = 0.76f),
+    )
+
+    Spacer(Modifier.weight(1f))
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(18.dp))
+            .background(Color.White.copy(alpha = 0.12f))
+            .border(0.5.dp, Color.White.copy(alpha = 0.18f), RoundedCornerShape(18.dp))
+            .padding(14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = TrustDropColors.AccentSoft)
+        Spacer(Modifier.width(12.dp))
+        Column {
+            Text("Android Keystore Ready", style = MaterialTheme.typography.titleMedium, color = Color.White)
+            Text(
+                "Private key remains hardware-backed on device",
+                style = MaterialTheme.typography.bodyMedium,
+                fontSize = 12.sp,
+                color = Color.White.copy(alpha = 0.7f),
+            )
+        }
+    }
+
+    Spacer(Modifier.height(16.dp))
+    Text(
+        text = "DEVICE NAME",
+        style = MaterialTheme.typography.labelMedium,
+        color = Color.White.copy(alpha = 0.65f),
+        modifier = Modifier.padding(start = 6.dp),
+    )
+    Spacer(Modifier.height(8.dp))
+    OnboardingCapsuleField(
+        value = deviceName,
+        onValueChange = onDeviceNameChange,
+        hint = "My Android Phone",
+        onDone = onFinish,
+    )
+
+    Spacer(Modifier.height(14.dp))
+    Text(
+        text = "BACKEND SERVER URL",
+        style = MaterialTheme.typography.labelMedium,
+        color = Color.White.copy(alpha = 0.65f),
+        modifier = Modifier.padding(start = 6.dp),
+    )
+    Spacer(Modifier.height(8.dp))
+    OnboardingCapsuleField(
+        value = backendUrl,
+        onValueChange = onBackendUrlChange,
+        hint = "http://127.0.0.1:3000",
+        onDone = onFinish,
+    )
+
+    Spacer(Modifier.height(20.dp))
+    OnboardingPillButton(
+        label = "Enter TrustDrop",
+        primary = true,
+        enabled = deviceName.isNotBlank(),
+        onClick = onFinish,
+    )
+    Spacer(Modifier.height(12.dp))
+}
+
+@Composable
+private fun OnboardingTitle(text: String) {
+    Text(
+        text = text,
+        style = MaterialTheme.typography.displayLarge.copy(
+            fontSize = 38.sp,
+            lineHeight = 42.sp,
+            letterSpacing = (-1.1).sp,
+        ),
+        color = Color.White,
+    )
+}
+
+@Composable
+private fun OnboardingFeatureRow(icon: ImageVector, title: String, subtitle: String) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Box(
+            modifier = Modifier
+                .size(40.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .background(Color.White.copy(alpha = 0.14f)),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(icon, contentDescription = null, tint = Color.White, modifier = Modifier.size(20.dp))
+        }
+        Spacer(Modifier.width(14.dp))
+        Column {
+            Text(title, style = MaterialTheme.typography.titleMedium, color = Color.White)
+            Text(
+                subtitle,
+                style = MaterialTheme.typography.bodyMedium,
+                fontSize = 13.sp,
+                color = Color.White.copy(alpha = 0.68f),
+            )
+        }
+    }
+}
+
+@Composable
+private fun OnboardingCapsuleField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    hint: String,
+    onDone: () -> Unit,
+) {
+    val style = MaterialTheme.typography.titleLarge.copy(
+        fontSize = 20.sp,
+        fontWeight = FontWeight.W700,
+        color = Color.White,
+    )
+    Box(
+        Modifier
+            .fillMaxWidth()
+            .height(58.dp)
+            .clip(CircleShape)
+            .background(Color.White.copy(alpha = 0.14f))
+            .border(0.5.dp, Color.White.copy(alpha = 0.2f), CircleShape)
+            .padding(horizontal = 22.dp),
+        contentAlignment = Alignment.CenterStart,
+    ) {
+        if (value.isEmpty()) {
+            Text(hint, style = style, color = Color.White.copy(alpha = 0.4f), maxLines = 1)
+        }
+        BasicTextField(
+            value = value,
+            onValueChange = onValueChange,
+            singleLine = true,
+            textStyle = style,
+            cursorBrush = SolidColor(Color.White),
+            keyboardOptions = KeyboardOptions(
+                capitalization = KeyboardCapitalization.Words,
+                autoCorrectEnabled = false,
+                imeAction = ImeAction.Done,
+            ),
+            keyboardActions = KeyboardActions(onDone = { onDone() }),
+            modifier = Modifier.fillMaxWidth(),
+        )
+    }
+}
+
+@Composable
+private fun OnboardingPillButton(
+    label: String,
+    primary: Boolean,
+    onClick: () -> Unit,
+    enabled: Boolean = true,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val scale by animateFloatAsState(if (pressed) 0.97f else 1f, spring(stiffness = 900f), label = "onbScale")
+    Box(
+        Modifier
+            .fillMaxWidth()
+            .height(56.dp)
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+                alpha = if (enabled) 1f else 0.42f
+            }
+            .clip(CircleShape)
+            .background(if (primary) Color.White else Color.White.copy(alpha = 0.16f))
+            .clickable(
+                interactionSource = interaction,
+                indication = null,
+                enabled = enabled,
+                onClick = onClick,
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.titleMedium,
+            fontSize = 17.sp,
+            fontWeight = FontWeight.W700,
+            color = if (primary) Color.Black else Color.White,
+            textAlign = TextAlign.Center,
+        )
+    }
+}
+
+@Composable
+private fun OnboardingBackButton(onClick: () -> Unit) {
+    Box(
+        Modifier
+            .size(42.dp)
+            .clip(CircleShape)
+            .background(Color.White.copy(alpha = 0.16f))
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+            contentDescription = "Back",
+            tint = Color.White,
+            modifier = Modifier.size(20.dp),
+        )
+    }
+}
