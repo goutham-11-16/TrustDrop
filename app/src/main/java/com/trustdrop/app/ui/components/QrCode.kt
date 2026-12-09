@@ -1,5 +1,22 @@
 package com.trustdrop.app.ui.components
 
+import android.Manifest
+import android.content.Context
+import android.content.ContextWrapper
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.provider.Settings
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.camera.core.Camera
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.ImageProxy
+import androidx.camera.core.Preview
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.view.PreviewView
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -26,6 +43,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.FlashlightOff
 import androidx.compose.material.icons.rounded.FlashlightOn
 import androidx.compose.material.icons.rounded.QrCodeScanner
@@ -35,9 +53,12 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -49,7 +70,9 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -57,12 +80,22 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.google.zxing.BarcodeFormat
+import com.google.zxing.BinaryBitmap
+import com.google.zxing.DecodeHintType
 import com.google.zxing.EncodeHintType
+import com.google.zxing.MultiFormatReader
+import com.google.zxing.PlanarYUVLuminanceSource
 import com.google.zxing.common.BitMatrix
+import com.google.zxing.common.HybridBinarizer
 import com.google.zxing.qrcode.QRCodeWriter
 import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
 import com.trustdrop.app.ui.theme.TrustDropColors
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Bitcord's rounded-module QR code renderer powered by ZXing.
@@ -127,22 +160,66 @@ private fun encodeQrMatrix(content: String): BitMatrix? {
     }.getOrNull()
 }
 
+private tailrec fun Context.findComponentActivity(): ComponentActivity? = when (this) {
+    is ComponentActivity -> this
+    is ContextWrapper -> baseContext.findComponentActivity()
+    else -> null
+}
+
 /**
- * Interactive QR scanner viewfinder + payload entry panel for connecting peers and pairing TVs.
+ * Live CameraX + ZXing QR scanner viewfinder with runtime camera permission request,
+ * real torch control, and manual payload entry fallback.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun QrScannerPanel(
-    prompt: String = "Enter a TrustDrop QR link or invite code below",
+    prompt: String = "Align a TrustDrop peer or Android TV QR code inside the camera frame",
     codePlaceholder: String = "TD-XXXX-XXXX or trustdrop://...",
     primaryActionLabel: String = "Connect QR Payload",
     quickSamples: List<Pair<String, String>> = emptyList(),
     onPayloadDetected: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val context = LocalContext.current
+    val isInspection = LocalInspectionMode.current
+    val activity = remember(context) { context.findComponentActivity() }
+    val latestOnDetected by rememberUpdatedState(onPayloadDetected)
+
+    var hasCameraPermission by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
+                PackageManager.PERMISSION_GRANTED,
+        )
+    }
+    var cameraError by remember { mutableStateOf<String?>(null) }
+    var permissionRequested by remember { mutableStateOf(false) }
     var torchEnabled by remember { mutableStateOf(false) }
     var manualPayload by remember { mutableStateOf("") }
+    var boundCamera by remember { mutableStateOf<Camera?>(null) }
+
     val haptics = LocalHapticFeedback.current
+    val cameraLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        hasCameraPermission = granted
+        if (!granted) {
+            cameraError = "Camera permission is needed to scan QR codes"
+        } else {
+            cameraError = null
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        if (!isInspection && !hasCameraPermission && activity != null) {
+            permissionRequested = true
+            runCatching { cameraLauncher.launch(Manifest.permission.CAMERA) }
+        }
+    }
+
+    LaunchedEffect(torchEnabled, boundCamera) {
+        runCatching { boundCamera?.cameraControl?.enableTorch(torchEnabled) }
+    }
+
     val pulse = rememberInfiniteTransition(label = "qrScanBeam")
     val beamFraction by pulse.animateFloat(
         initialValue = 0.14f,
@@ -160,12 +237,7 @@ fun QrScannerPanel(
     ) {
         Box(
             modifier = Modifier
-                .size(216.dp)
-                .bouncyPress {
-                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                    val sample = quickSamples.firstOrNull()?.second
-                    if (sample != null) onPayloadDetected(sample)
-                }
+                .size(228.dp)
                 .clip(RoundedCornerShape(24.dp))
                 .background(
                     Brush.verticalGradient(
@@ -181,6 +253,18 @@ fun QrScannerPanel(
                     shape = RoundedCornerShape(24.dp),
                 ),
         ) {
+            if (!isInspection && hasCameraPermission && activity != null) {
+                LiveCameraPreview(
+                    modifier = Modifier.fillMaxSize(),
+                    onCameraBound = { cam -> boundCamera = cam },
+                    onCameraError = { msg -> cameraError = msg },
+                    onQrDecoded = { decoded ->
+                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                        latestOnDetected(decoded)
+                    },
+                )
+            }
+
             Canvas(modifier = Modifier.fillMaxSize()) {
                 val w = size.width
                 val h = size.height
@@ -189,25 +273,20 @@ fun QrScannerPanel(
                 val stroke = 3.2.dp.toPx()
                 val bracketColor = if (torchEnabled) Color.White else TrustDropColors.AccentSoft
 
-                // Subtle alignment grid lines
                 val step = w / 4f
                 for (i in 1..3) {
                     val p = step * i
-                    drawLine(Color.White.copy(alpha = 0.05f), Offset(p, 0f), Offset(p, h), 1f)
-                    drawLine(Color.White.copy(alpha = 0.05f), Offset(0f, p), Offset(w, p), 1f)
+                    drawLine(Color.White.copy(alpha = 0.06f), Offset(p, 0f), Offset(p, h), 1f)
+                    drawLine(Color.White.copy(alpha = 0.06f), Offset(0f, p), Offset(w, p), 1f)
                 }
 
                 // Four corner reticle brackets
-                // Top-left
                 drawLine(bracketColor, Offset(pad, pad), Offset(pad + corner, pad), stroke, StrokeCap.Round)
                 drawLine(bracketColor, Offset(pad, pad), Offset(pad, pad + corner), stroke, StrokeCap.Round)
-                // Top-right
                 drawLine(bracketColor, Offset(w - pad - corner, pad), Offset(w - pad, pad), stroke, StrokeCap.Round)
                 drawLine(bracketColor, Offset(w - pad, pad), Offset(w - pad, pad + corner), stroke, StrokeCap.Round)
-                // Bottom-left
                 drawLine(bracketColor, Offset(pad, h - pad - corner), Offset(pad, h - pad), stroke, StrokeCap.Round)
                 drawLine(bracketColor, Offset(pad, h - pad), Offset(pad + corner, h - pad), stroke, StrokeCap.Round)
-                // Bottom-right
                 drawLine(bracketColor, Offset(w - pad - corner, h - pad), Offset(w - pad, h - pad), stroke, StrokeCap.Round)
                 drawLine(bracketColor, Offset(w - pad, h - pad - corner), Offset(w - pad, h - pad), stroke, StrokeCap.Round)
 
@@ -249,22 +328,23 @@ fun QrScannerPanel(
                 Box(
                     modifier = Modifier
                         .clip(CircleShape)
-                        .background(Color.Black.copy(alpha = 0.48f))
+                        .background(Color.Black.copy(alpha = 0.56f))
                         .padding(horizontal = 8.dp, vertical = 4.dp),
                 ) {
                     Text(
                         text = if (torchEnabled) "TORCH ON" else "SCANNER READY",
-                        color = Color.White.copy(alpha = 0.88f),
+                        color = Color.White.copy(alpha = 0.90f),
                         fontSize = 10.sp,
                         fontWeight = FontWeight.SemiBold,
                     )
                 }
                 IconButton(
                     onClick = { torchEnabled = !torchEnabled },
+                    enabled = hasCameraPermission,
                     modifier = Modifier
                         .size(32.dp)
                         .clip(CircleShape)
-                        .background(Color.Black.copy(alpha = 0.48f)),
+                        .background(Color.Black.copy(alpha = 0.56f)),
                 ) {
                     Icon(
                         imageVector = if (torchEnabled) Icons.Rounded.FlashlightOn else Icons.Rounded.FlashlightOff,
@@ -275,26 +355,62 @@ fun QrScannerPanel(
                 }
             }
 
-            // Center subtle reticle icon & scanner hint
-            Column(
-                modifier = Modifier
-                    .align(Alignment.Center)
-                    .padding(horizontal = 24.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.QrCodeScanner,
-                    contentDescription = null,
-                    tint = Color.White.copy(alpha = 0.42f),
-                    modifier = Modifier.size(34.dp),
-                )
-                Spacer(Modifier.height(6.dp))
-                Text(
-                    text = "Paste invite code or QR link below",
-                    color = Color.White.copy(alpha = 0.72f),
-                    fontSize = 11.sp,
-                    textAlign = TextAlign.Center,
-                )
+            // Permission CTA overlay when camera permission is missing or camera failed to start
+            if (!hasCameraPermission || cameraError != null) {
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .padding(horizontal = 20.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.CameraAlt,
+                        contentDescription = null,
+                        tint = Color.White.copy(alpha = 0.72f),
+                        modifier = Modifier.size(32.dp),
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = cameraError ?: "Camera access lets you scan TrustDrop QR codes",
+                        color = Color.White.copy(alpha = 0.84f),
+                        fontSize = 11.sp,
+                        lineHeight = 14.sp,
+                        textAlign = TextAlign.Center,
+                    )
+                    if (!hasCameraPermission && activity != null) {
+                        Spacer(Modifier.height(10.dp))
+                        Box(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(TrustDropColors.Accent)
+                                .clickable {
+                                    val canAsk = !permissionRequested ||
+                                        activity.shouldShowRequestPermissionRationale(Manifest.permission.CAMERA)
+                                    if (canAsk) {
+                                        permissionRequested = true
+                                        runCatching { cameraLauncher.launch(Manifest.permission.CAMERA) }
+                                    } else {
+                                        runCatching {
+                                            context.startActivity(
+                                                Intent(
+                                                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                                    Uri.fromParts("package", context.packageName, null),
+                                                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                                            )
+                                        }
+                                    }
+                                }
+                                .padding(horizontal = 14.dp, vertical = 7.dp),
+                        ) {
+                            Text(
+                                text = "Enable Camera",
+                                color = Color.White,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                    }
+                }
             }
         }
 
@@ -362,4 +478,132 @@ fun QrScannerPanel(
             onClick = { onPayloadDetected(manualPayload.trim()) },
         )
     }
+}
+
+@Composable
+private fun LiveCameraPreview(
+    modifier: Modifier = Modifier,
+    onCameraBound: (Camera?) -> Unit,
+    onCameraError: (String) -> Unit,
+    onQrDecoded: (String) -> Unit,
+) {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val mainExecutor = remember(context) { ContextCompat.getMainExecutor(context) }
+    val analyzerExecutor = remember { Executors.newSingleThreadExecutor() }
+    val handled = remember { AtomicBoolean(false) }
+
+    val previewView = remember(context) {
+        PreviewView(context).apply {
+            implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+            scaleType = PreviewView.ScaleType.FILL_CENTER
+        }
+    }
+
+    var cameraProviderRef by remember { mutableStateOf<ProcessCameraProvider?>(null) }
+
+    DisposableEffect(lifecycleOwner, previewView) {
+        val future = ProcessCameraProvider.getInstance(context)
+        future.addListener(
+            {
+                runCatching {
+                    val provider = future.get()
+                    cameraProviderRef = provider
+                    val preview = Preview.Builder().build().also {
+                        it.surfaceProvider = previewView.surfaceProvider
+                    }
+                    val reader = MultiFormatReader().apply {
+                        setHints(
+                            mapOf(
+                                DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE),
+                                DecodeHintType.TRY_HARDER to true,
+                            ),
+                        )
+                    }
+                    val analysis = ImageAnalysis.Builder()
+                        .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                        .build()
+                        .also { imageAnalysis ->
+                            imageAnalysis.setAnalyzer(analyzerExecutor) { imageProxy ->
+                                try {
+                                    if (!handled.get()) {
+                                        val decoded = decodeQrFromYPlane(imageProxy, reader)
+                                        if (!decoded.isNullOrBlank() && handled.compareAndSet(false, true)) {
+                                            mainExecutor.execute { onQrDecoded(decoded) }
+                                        }
+                                    }
+                                } finally {
+                                    imageProxy.close()
+                                }
+                            }
+                        }
+
+                    provider.unbindAll()
+                    val camera = provider.bindToLifecycle(
+                        lifecycleOwner,
+                        CameraSelector.DEFAULT_BACK_CAMERA,
+                        preview,
+                        analysis,
+                    )
+                    onCameraBound(camera)
+                }.onFailure { err ->
+                    onCameraBound(null)
+                    onCameraError(err.message ?: "Unable to start camera")
+                }
+            },
+            mainExecutor,
+        )
+
+        onDispose {
+            onCameraBound(null)
+            runCatching { cameraProviderRef?.unbindAll() }
+            runCatching { analyzerExecutor.shutdown() }
+        }
+    }
+
+    AndroidView(
+        factory = { previewView },
+        modifier = modifier,
+    )
+}
+
+private fun decodeQrFromYPlane(imageProxy: ImageProxy, reader: MultiFormatReader): String? {
+    val plane = imageProxy.planes.firstOrNull() ?: return null
+    val width = imageProxy.width
+    val height = imageProxy.height
+    if (width <= 0 || height <= 0) return null
+
+    val rowStride = plane.rowStride
+    val buffer = plane.buffer
+    buffer.rewind()
+    val raw = ByteArray(buffer.remaining())
+    buffer.get(raw)
+
+    val data = if (rowStride == width && raw.size >= width * height) {
+        raw
+    } else {
+        val normalized = ByteArray(width * height)
+        for (row in 0 until height) {
+            val srcOffset = row * rowStride
+            if (srcOffset + width > raw.size) break
+            System.arraycopy(raw, srcOffset, normalized, row * width, width)
+        }
+        normalized
+    }
+
+    val source = PlanarYUVLuminanceSource(
+        data,
+        width,
+        height,
+        0,
+        0,
+        width,
+        height,
+        false,
+    )
+    return runCatching {
+        reader.decodeWithState(BinaryBitmap(HybridBinarizer(source))).text
+    }.also {
+        reader.reset()
+    }.getOrNull()
 }
