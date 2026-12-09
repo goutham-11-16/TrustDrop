@@ -63,7 +63,9 @@ import com.trustdrop.app.ui.components.PrimaryCapsuleButton
 import com.trustdrop.app.ui.components.RefreshIconButton
 import com.trustdrop.app.ui.components.SearchField
 import com.trustdrop.app.ui.components.SectionHeader
+import com.trustdrop.app.ui.components.ShimmerSkeletonCard
 import com.trustdrop.app.ui.components.StatusBadgePill
+import com.trustdrop.app.ui.components.TrustDropPullToRefresh
 import com.trustdrop.app.ui.components.bouncyPress
 import com.trustdrop.app.ui.components.liquidGlass
 import com.trustdrop.app.ui.theme.TrustDropColors
@@ -86,8 +88,14 @@ fun GroupsScreen(
         }
     }
 
+    TrustDropPullToRefresh(
+        isRefreshing = store.isRefreshing,
+        onRefresh = { store.manualRefresh() },
+        topPadding = contentPadding.calculateTopPadding(),
+        modifier = modifier,
+    ) {
     LazyColumn(
-        modifier = modifier.fillMaxSize(),
+        modifier = Modifier.fillMaxSize(),
         contentPadding = contentPadding,
     ) {
         item {
@@ -128,7 +136,11 @@ fun GroupsScreen(
             Spacer(Modifier.height(14.dp))
         }
 
-        if (filtered.isEmpty()) {
+        if (store.isInitialLoading && filtered.isEmpty()) {
+            item {
+                ShimmerSkeletonCard(rowCount = 3)
+            }
+        } else if (filtered.isEmpty()) {
             item {
                 EmptyStateCard(
                     icon = Icons.Rounded.Groups,
@@ -194,6 +206,7 @@ fun GroupsScreen(
             }
         }
     }
+    }
 
     if (showCreateSheet) {
         CreateGroupSheet(
@@ -223,6 +236,11 @@ fun GroupDetailsScreen(
     var renameText by remember(group.name) { mutableStateOf(group.name) }
     var showAddMemberSheet by remember { mutableStateOf(false) }
 
+    TrustDropPullToRefresh(
+        isRefreshing = store.isRefreshing,
+        onRefresh = { store.manualRefresh() },
+        topPadding = contentPadding.calculateTopPadding(),
+    ) {
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = contentPadding,
@@ -358,6 +376,7 @@ fun GroupDetailsScreen(
                 }
             }
         }
+    }
     }
 
     if (showRenameDialog) {

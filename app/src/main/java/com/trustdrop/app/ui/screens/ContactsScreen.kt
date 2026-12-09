@@ -81,7 +81,9 @@ import com.trustdrop.app.ui.components.RefreshIconButton
 import com.trustdrop.app.ui.components.SearchField
 import com.trustdrop.app.ui.components.SecondaryCapsuleButton
 import com.trustdrop.app.ui.components.SectionHeader
+import com.trustdrop.app.ui.components.ShimmerSkeletonCard
 import com.trustdrop.app.ui.components.StatusBadgePill
+import com.trustdrop.app.ui.components.TrustDropPullToRefresh
 import com.trustdrop.app.ui.components.bouncyPress
 import com.trustdrop.app.ui.components.frostedGlassCard
 import com.trustdrop.app.ui.components.liquidGlass
@@ -121,8 +123,14 @@ fun ContactsScreen(
         matchesFilter && matchesQuery
     }
 
+    TrustDropPullToRefresh(
+        isRefreshing = store.isRefreshing,
+        onRefresh = { store.manualRefresh() },
+        topPadding = contentPadding.calculateTopPadding(),
+        modifier = modifier,
+    ) {
     LazyColumn(
-        modifier = modifier.fillMaxSize(),
+        modifier = Modifier.fillMaxSize(),
         contentPadding = contentPadding,
     ) {
         item {
@@ -198,7 +206,11 @@ fun ContactsScreen(
             Spacer(Modifier.height(14.dp))
         }
 
-        if (filtered.isEmpty()) {
+        if (store.isInitialLoading && filtered.isEmpty()) {
+            item {
+                ShimmerSkeletonCard(rowCount = 3)
+            }
+        } else if (filtered.isEmpty()) {
             item {
                 EmptyStateCard(
                     icon = Icons.Rounded.Devices,
@@ -221,6 +233,7 @@ fun ContactsScreen(
                 }
             }
         }
+    }
     }
 }
 
@@ -334,6 +347,11 @@ fun ContactDetailsScreen(
     var showNicknameDialog by remember { mutableStateOf(false) }
     var nicknameInput by remember(contact.nickname) { mutableStateOf(contact.nickname.orEmpty()) }
 
+    TrustDropPullToRefresh(
+        isRefreshing = store.isRefreshing,
+        onRefresh = { store.manualRefresh() },
+        topPadding = contentPadding.calculateTopPadding(),
+    ) {
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = contentPadding,
@@ -528,6 +546,7 @@ fun ContactDetailsScreen(
             }
         }
     }
+    }
 
     if (showNicknameDialog) {
         AlertDialog(
@@ -694,6 +713,11 @@ fun DeviceSelectionScreen(
         )
     }
 
+    TrustDropPullToRefresh(
+        isRefreshing = store.isRefreshing,
+        onRefresh = { store.manualRefresh() },
+        topPadding = contentPadding.calculateTopPadding(),
+    ) {
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = contentPadding,
@@ -763,5 +787,6 @@ fun DeviceSelectionScreen(
                 )
             }
         }
+    }
     }
 }

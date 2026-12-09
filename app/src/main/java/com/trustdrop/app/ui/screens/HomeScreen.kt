@@ -63,7 +63,10 @@ import com.trustdrop.app.ui.components.PAGE_GUTTER
 import com.trustdrop.app.ui.components.RefreshIconButton
 import com.trustdrop.app.ui.components.SearchField
 import com.trustdrop.app.ui.components.SectionHeader
+import com.trustdrop.app.ui.components.ShimmerHorizontalTiles
+import com.trustdrop.app.ui.components.ShimmerSkeletonCard
 import com.trustdrop.app.ui.components.StatusBadgePill
+import com.trustdrop.app.ui.components.TrustDropPullToRefresh
 import com.trustdrop.app.ui.components.bouncyPress
 import com.trustdrop.app.ui.components.frostedGlassCard
 import com.trustdrop.app.ui.components.liquidGlass
@@ -96,8 +99,14 @@ fun HomeScreen(
     val pendingIncoming = store.contacts.filter { it.status == ContactStatus.PENDING_INCOMING }
     val myOnlineDevices = store.myDevices.filter { !it.isRevoked && !it.isCurrentDevice }
 
+    TrustDropPullToRefresh(
+        isRefreshing = store.isRefreshing,
+        onRefresh = { store.manualRefresh() },
+        topPadding = contentPadding.calculateTopPadding(),
+        modifier = modifier,
+    ) {
     LazyColumn(
-        modifier = modifier.fillMaxSize(),
+        modifier = Modifier.fillMaxSize(),
         contentPadding = contentPadding,
     ) {
         item {
@@ -247,7 +256,9 @@ fun HomeScreen(
                 actionLabel = "Devices (${acceptedContacts.size})",
                 onAction = onOpenDevicesTab,
             )
-            if (onlineContacts.isEmpty()) {
+            if (store.isInitialLoading && store.contacts.isEmpty()) {
+                ShimmerHorizontalTiles(count = 3)
+            } else if (onlineContacts.isEmpty()) {
                 GroupedCard {
                     Text(
                         text = "No matching contacts online right now.",
@@ -279,7 +290,9 @@ fun HomeScreen(
                 actionLabel = "Manage",
                 onAction = onOpenDevices,
             )
-            if (myOnlineDevices.isEmpty()) {
+            if (store.isInitialLoading && myOnlineDevices.isEmpty()) {
+                ShimmerSkeletonCard(rowCount = 2)
+            } else if (myOnlineDevices.isEmpty()) {
                 GroupedCard {
                     Text(
                         text = "No other devices paired yet. Tap Manage to pair an Android TV or second device.",
@@ -400,7 +413,9 @@ fun HomeScreen(
                 actionLabel = "View all",
                 onAction = onOpenTransfers,
             )
-            if (store.transferHistory.isEmpty()) {
+            if (store.isInitialLoading && store.transferHistory.isEmpty()) {
+                ShimmerSkeletonCard(rowCount = 3)
+            } else if (store.transferHistory.isEmpty()) {
                 GroupedCard {
                     Text(
                         text = "No transfer history yet.",
@@ -460,6 +475,7 @@ fun HomeScreen(
                 }
             }
         }
+    }
     }
 }
 

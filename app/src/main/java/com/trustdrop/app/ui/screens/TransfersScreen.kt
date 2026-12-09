@@ -84,7 +84,9 @@ import com.trustdrop.app.ui.components.PillSegmentedControl
 import com.trustdrop.app.ui.components.PrimaryCapsuleButton
 import com.trustdrop.app.ui.components.SecondaryCapsuleButton
 import com.trustdrop.app.ui.components.SectionHeader
+import com.trustdrop.app.ui.components.ShimmerSkeletonCard
 import com.trustdrop.app.ui.components.StatusBadgePill
+import com.trustdrop.app.ui.components.TrustDropPullToRefresh
 import com.trustdrop.app.ui.components.bouncyPress
 import com.trustdrop.app.ui.components.frostedGlassCard
 import com.trustdrop.app.ui.theme.TrustDropColors
@@ -100,8 +102,14 @@ fun TransfersScreen(
     var tabIndex by remember { mutableIntStateOf(0) }
     var historyDirectionFilter by remember { mutableIntStateOf(0) }
 
+    TrustDropPullToRefresh(
+        isRefreshing = store.isRefreshing,
+        onRefresh = { store.manualRefresh() },
+        topPadding = contentPadding.calculateTopPadding(),
+        modifier = modifier,
+    ) {
     LazyColumn(
-        modifier = modifier.fillMaxSize(),
+        modifier = Modifier.fillMaxSize(),
         contentPadding = contentPadding,
     ) {
         item {
@@ -171,7 +179,11 @@ fun TransfersScreen(
                     else -> true
                 }
             }
-            if (filteredHistory.isEmpty()) {
+            if (store.isInitialLoading && filteredHistory.isEmpty()) {
+                item {
+                    ShimmerSkeletonCard(rowCount = 3)
+                }
+            } else if (filteredHistory.isEmpty()) {
                 item {
                     EmptyStateCard(
                         icon = Icons.Rounded.History,
@@ -193,6 +205,7 @@ fun TransfersScreen(
                 }
             }
         }
+    }
     }
 }
 

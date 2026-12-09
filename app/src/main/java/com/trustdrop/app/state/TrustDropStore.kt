@@ -27,6 +27,8 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -146,6 +148,9 @@ class TrustDropStore(
     var isRefreshing by mutableStateOf(false)
         private set
 
+    var isInitialLoading by mutableStateOf(initialPersisted.hasSession)
+        private set
+
     var sharedMembersByDevice by mutableStateOf<Map<String, List<SharedDeviceMember>>>(emptyMap())
         private set
 
@@ -159,6 +164,12 @@ class TrustDropStore(
     private var intentionalClose: Boolean = false
     private val tokenRefreshMutex = Mutex()
     private var tokenIssuedAtMs: Long = 0L
+    @Volatile
+    private var lastSyncCompletedAtMs: Long = 0L
+    @Volatile
+    private var lastWsFrameAtMs: Long = 0L
+    @Volatile
+    private var pongWaiter: CompletableDeferred<Boolean>? = null
 
     private enum class OfferOutcome {
         ACCEPTED,
@@ -515,34 +526,51 @@ class TrustDropStore(
     private suspend fun resumeAuthenticatedSession() {
         restoreRealtimePrimaryIfStuckOnVercel()
         var url = settings.backendUrl
-        backendStatusText = "Syncing with $url…"
-        val initialCheck = runCatching { api.checkHealth(url) }.getOrDefault(false)
-        if (!initialCheck && tryPromoteBackupServer(allowHttpOnlyServer = true)) {
-            url = settings.backendUrl
-            backendStatusText = "Syncing with backup $url…"
-        }
-        val token = authToken
-        val meAttempt = if (!token.isNullOrBlank()) runCatching { api.getMe(url, token) } else Result.failure(IllegalStateException("Missing access token"))
-        val resolved = meAttempt.recoverCatching {
-            val fresh = ensureFreshToken(forceRefresh = true)
-                ?: throw IllegalStateException("Session expired — please sign in again")
-            api.getMe(url, fresh)
-        }
+        backendStatusText = "Syncing…"
+        try {
+            val token = authToken
+            val meAttempt = if (!token.isNullOrBlank()) {
+                runCatching { api.getMe(url, token) }
+            } else {
+                Result.failure(IllegalStateException("Missing access token"))
+            }
+            val resolved = meAttempt.recoverCatching { firstErr ->
+                // Only fail over on network / server unavailability, not 401 token expiry
+                if (firstErr !is ApiException || firstErr.statusCode >= 500) {
+                    if (tryPromoteBackupServer(allowHttpOnlyServer = true)) {
+                        url = settings.backendUrl
+                    }
+                }
+                if (firstErr is ApiException && firstErr.statusCode == 401 || token.isNullOrBlank()) {
+                    val fresh = ensureFreshToken(forceRefresh = true)
+                        ?: throw IllegalStateException("Session expired — please sign in again")
+                    return@recoverCatching api.getMe(url, fresh)
+                }
+                val savedToken = authToken ?: ensureFreshToken(forceRefresh = true)
+                    ?: throw firstErr
+                api.getMe(url, savedToken)
+            }
 
-        resolved.onSuccess { (user, devs) ->
-            userProfile = user
-            myDevices = devs
-            if (tokenIssuedAtMs == 0L) tokenIssuedAtMs = System.currentTimeMillis()
-            isBackendConnected = true
-            backendStatusText = "Connected ($url)"
-            refreshAllFromBackend()
-            connectWebSocket()
-            startPeriodicSyncIfNeeded()
-        }.onFailure { err ->
-            isBackendConnected = false
-            wsConnected = false
-            backendStatusText = "Offline (${friendlyThrowable(err)})"
-            showError("Could not connect to server: ${friendlyThrowable(err)}")
+            resolved.onSuccess { (user, devs) ->
+                userProfile = user
+                myDevices = devs
+                if (tokenIssuedAtMs == 0L) tokenIssuedAtMs = System.currentTimeMillis()
+                isBackendConnected = true
+                backendStatusText = "Connected"
+                coroutineScope {
+                    val wsLaunch = launch { connectWebSocketAsync() }
+                    refreshAllFromBackend()
+                    wsLaunch.join()
+                }
+                startPeriodicSyncIfNeeded()
+            }.onFailure { err ->
+                isBackendConnected = false
+                wsConnected = false
+                backendStatusText = "Offline"
+                showError("Could not connect to server: ${friendlyThrowable(err)}")
+            }
+        } finally {
+            isInitialLoading = false
         }
     }
 
@@ -571,10 +599,9 @@ class TrustDropStore(
                 resumeAuthenticatedSession()
                 return@launch
             }
-            ensureFreshToken(forceRefresh = false)
-            refreshAllFromBackend()
-            if (!wsConnected) {
-                connectWebSocketAsync()
+            coroutineScope {
+                launch { ensureLiveWsReady() }
+                launch { refreshAllFromBackend() }
             }
         }
     }
@@ -590,28 +617,24 @@ class TrustDropStore(
                     return@launch
                 }
                 if (!isBackendConnected || (authToken.isNullOrBlank() && refreshToken.isNullOrBlank())) {
-                    reconnectOrSync()
-                    delay(400L)
-                    return@launch
-                }
-                val url = settings.backendUrl
-                val ok = runCatching { api.checkHealth(url) }.getOrDefault(false)
-                if (!ok) {
-                    showError("Server is unreachable right now — please check your internet")
+                    resumeAuthenticatedSession()
                     return@launch
                 }
                 ensureFreshToken(forceRefresh = false)
-                val hadError = refreshAllFromBackendReturningError()
-                if (!wsConnected && isRealtimeServerUrl(settings.backendUrl)) {
-                    connectWebSocketAsync()
+                val hadError = coroutineScope {
+                    val wsCheck = async { ensureLiveWsReady() }
+                    val err = refreshAllFromBackendReturningError()
+                    wsCheck.await()
+                    err
                 }
                 if (hadError == null) {
-                    showMessage("Devices, contacts & transfers refreshed")
+                    showMessage("Synced latest devices & transfers")
                 } else {
                     showError(hadError)
                 }
             } finally {
                 isRefreshing = false
+                isInitialLoading = false
             }
         }
     }
@@ -623,25 +646,58 @@ class TrustDropStore(
     private suspend fun refreshAllFromBackendReturningError(): String? {
         if (authToken.isNullOrBlank() && refreshToken.isNullOrBlank()) return null
         val url = settings.backendUrl
-        var firstError: String? = null
-        runCatching { executeAuthed { tok -> api.getDevices(url, tok) } }
-            .onSuccess { myDevices = it }
-            .onFailure { firstError = firstError ?: friendlyThrowable(it) }
-        runCatching { executeAuthed { tok -> api.getContacts(url, tok) } }
-            .onSuccess { contacts = it }
-            .onFailure { firstError = firstError ?: friendlyThrowable(it) }
-        runCatching { executeAuthed { tok -> api.getGroups(url, tok) } }
-            .onSuccess { groups = it }
-            .onFailure { firstError = firstError ?: friendlyThrowable(it) }
-        runCatching { executeAuthed { tok -> api.getHistory(url, tok) } }
-            .onSuccess { remoteHistory ->
-                transferHistory = mergeHistoryWithLocalUris(remoteHistory)
-            }
-            .onFailure { firstError = firstError ?: friendlyThrowable(it) }
-        runCatching { executeAuthed { tok -> api.getNotifications(url, tok) } }
-            .onSuccess { notifications = it }
-            .onFailure { firstError = firstError ?: friendlyThrowable(it) }
-        return firstError
+        return coroutineScope {
+            val devicesDef = async { runCatching { executeAuthed { tok -> api.getDevices(url, tok) } } }
+            val contactsDef = async { runCatching { executeAuthed { tok -> api.getContacts(url, tok) } } }
+            val groupsDef = async { runCatching { executeAuthed { tok -> api.getGroups(url, tok) } } }
+            val historyDef = async { runCatching { executeAuthed { tok -> api.getHistory(url, tok) } } }
+            val notifsDef = async { runCatching { executeAuthed { tok -> api.getNotifications(url, tok) } } }
+
+            var firstError: String? = null
+            devicesDef.await()
+                .onSuccess { myDevices = it }
+                .onFailure { firstError = firstError ?: friendlyThrowable(it) }
+            contactsDef.await()
+                .onSuccess { contacts = it }
+                .onFailure { firstError = firstError ?: friendlyThrowable(it) }
+            groupsDef.await()
+                .onSuccess { groups = it }
+                .onFailure { firstError = firstError ?: friendlyThrowable(it) }
+            historyDef.await()
+                .onSuccess { remoteHistory -> transferHistory = mergeHistoryWithLocalUris(remoteHistory) }
+                .onFailure { firstError = firstError ?: friendlyThrowable(it) }
+            notifsDef.await()
+                .onSuccess { notifications = it }
+                .onFailure { firstError = firstError ?: friendlyThrowable(it) }
+            lastSyncCompletedAtMs = System.currentTimeMillis()
+            firstError
+        }
+    }
+
+    private suspend fun ensureLiveWsReady(): Boolean {
+        restoreRealtimePrimaryIfStuckOnVercel()
+        if (!isRealtimeServerUrl(settings.backendUrl)) {
+            wsConnected = false
+            return false
+        }
+        val socket = liveWs
+        if (wsConnected && socket != null) {
+            val ageMs = System.currentTimeMillis() - lastWsFrameAtMs
+            if (ageMs < 15_000L) return true
+            val waiter = CompletableDeferred<Boolean>()
+            pongWaiter = waiter
+            val sent = runCatching { socket.send("""{"type":"ping"}""") }.getOrDefault(false)
+            val alive = sent && (withTimeoutOrNull(1_800L) { waiter.await() } == true)
+            if (pongWaiter === waiter) pongWaiter = null
+            if (alive) return true
+            wsConnected = false
+        }
+        connectWebSocketAsync(forceReconnect = true)
+        val deadline = System.currentTimeMillis() + 5_000L
+        while (!wsConnected && System.currentTimeMillis() < deadline) {
+            delay(100L)
+        }
+        return wsConnected && liveWs != null
     }
 
     private fun mergeHistoryWithLocalUris(remote: List<TransferHistoryItem>): List<TransferHistoryItem> {
@@ -748,10 +804,16 @@ class TrustDropStore(
     }
 
     private fun handleIncomingWsFrame(frame: JSONObject) {
+        lastWsFrameAtMs = System.currentTimeMillis()
         when (frame.optString("type")) {
+            "pong" -> {
+                pongWaiter?.complete(true)
+            }
             "session:ready" -> {
                 wsConnected = true
-                scope.launch { refreshAllFromBackend() }
+                if (System.currentTimeMillis() - lastSyncCompletedAtMs > 3_500L) {
+                    scope.launch { refreshAllFromBackend() }
+                }
             }
             "presence:update" -> {
                 val uId = frame.optString("userId")
@@ -1051,6 +1113,12 @@ class TrustDropStore(
             )
         }
         syncTransferNotification(force = true)
+        if (state.totalChunks > 0 && state.chunks.size < state.totalChunks) {
+            val waitDeadline = System.currentTimeMillis() + 1_500L
+            while (state.chunks.size < state.totalChunks && System.currentTimeMillis() < waitDeadline) {
+                delay(40L)
+            }
+        }
         val assembled = withContext(Dispatchers.IO) {
             val out = ByteArrayOutputStream(state.receivedBytes.toInt().coerceAtLeast(0))
             for (i in 0 until state.totalChunks) {
@@ -1717,21 +1785,13 @@ class TrustDropStore(
             return
         }
         scope.launch {
-            restoreRealtimePrimaryIfStuckOnVercel()
             if (!isBackendConnected) {
                 resumeAuthenticatedSession()
             } else {
                 ensureFreshToken(forceRefresh = false)
             }
-            if (!wsConnected) {
-                connectWebSocketAsync()
-                val deadline = System.currentTimeMillis() + 5_000L
-                while (!wsConnected && System.currentTimeMillis() < deadline) {
-                    delay(120L)
-                }
-            }
-            if (!wsConnected) {
-                showError("Live transfer channel unavailable — tap Refresh and check network")
+            if (!ensureLiveWsReady()) {
+                showError("Live transfer channel unavailable — pull down or tap Refresh")
                 return@launch
             }
             if (contacts.isEmpty() || resolveTargetDevice(recipientUsername, deviceName) == null) {
@@ -1805,17 +1865,17 @@ class TrustDropStore(
     ) {
         val txId = "tx_${System.currentTimeMillis()}_${Random.nextInt(100, 999)}"
         val job = scope.launch {
-            val fileBytes = readFileBytes(file)
-            if (fileBytes == null) {
-                showMessage("Unable to read ${file.name} from device storage")
+            val fileMeta = computeFileSha256AndSize(file)
+            if (fileMeta == null) {
+                showError("Unable to read ${file.name} from device storage")
                 return@launch
             }
-            val hash = sha256Prefixed(fileBytes)
+            val (hash, fileSizeBytes) = fileMeta
             val initial = ActiveTransfer(
                 transferId = txId,
                 fileName = file.name,
-                fileSizeLabel = formatHumanBytes(fileBytes.size.toLong()),
-                totalBytes = fileBytes.size.toLong(),
+                fileSizeLabel = formatHumanBytes(fileSizeBytes),
+                totalBytes = fileSizeBytes,
                 transferredBytes = 0L,
                 progress = 0f,
                 speedLabel = "Waiting…",
@@ -1840,7 +1900,7 @@ class TrustDropStore(
                 transferId = txId,
                 payload = JSONObject()
                     .put("fileName", file.name)
-                    .put("fileSizeBytes", fileBytes.size)
+                    .put("fileSizeBytes", fileSizeBytes)
                     .put("sha256Expected", hash)
                     .put("transferPath", path.name),
             )
@@ -1896,57 +1956,97 @@ class TrustDropStore(
             }
 
             val chunkSize = 48 * 1024 // <= 64 KiB base64 fits well under 128 KiB WS frame cap
-            val totalChunks = ((fileBytes.size + chunkSize - 1) / chunkSize).coerceAtLeast(1)
+            val totalChunks = ((fileSizeBytes + chunkSize - 1) / chunkSize).toInt().coerceAtLeast(1)
             val startedMs = System.currentTimeMillis()
+            val ctx = appContext
+            val uriStr = file.contentUri
+            if (ctx == null || uriStr.isNullOrBlank()) {
+                failActiveTransfer(txId, "Unable to open ${file.name}", "Transfer failed")
+                return@launch
+            }
 
-            for (idx in 0 until totalChunks) {
-                while (true) {
-                    val cur = activeTransfers.firstOrNull { it.transferId == txId }
-                    if (cur == null || cur.state == TransferState.CANCELLED) {
-                        sendWsRelay("transfer:cancel", targetDevice.deviceId, txId)
-                        syncTransferNotification(force = true)
-                        return@launch
-                    }
-                    if (cur.state != TransferState.PAUSED) break
-                    delay(120L)
-                }
+            val streamError: String? = withContext(Dispatchers.IO) {
+                runCatching {
+                    ctx.contentResolver.openInputStream(Uri.parse(uriStr))?.use { input ->
+                        val buffer = ByteArray(chunkSize)
+                        var doneBytes = 0L
+                        var idx = 0
+                        if (fileSizeBytes == 0L) {
+                            sendWsRelay(
+                                type = "transfer:chunk",
+                                targetDeviceId = targetDevice.deviceId,
+                                transferId = txId,
+                                payload = JSONObject()
+                                    .put("index", 0)
+                                    .put("totalChunks", 1)
+                                    .put("dataB64", ""),
+                            )
+                        } else {
+                            while (idx < totalChunks) {
+                                while (true) {
+                                    val cur = activeTransfers.firstOrNull { it.transferId == txId }
+                                    if (cur == null || cur.state == TransferState.CANCELLED) {
+                                        sendWsRelay("transfer:cancel", targetDevice.deviceId, txId)
+                                        return@use "CANCELLED"
+                                    }
+                                    if (cur.state != TransferState.PAUSED) break
+                                    delay(120L)
+                                }
+                                var offset = 0
+                                while (offset < chunkSize) {
+                                    val read = input.read(buffer, offset, chunkSize - offset)
+                                    if (read <= 0) break
+                                    offset += read
+                                }
+                                if (offset <= 0) break
+                                val slice = if (offset == chunkSize) buffer else buffer.copyOf(offset)
+                                val b64 = Base64.encodeToString(slice, Base64.NO_WRAP)
 
-                val from = idx * chunkSize
-                val to = ((idx + 1) * chunkSize).coerceAtMost(fileBytes.size)
-                val slice = if (fileBytes.isEmpty()) ByteArray(0) else fileBytes.copyOfRange(from, to)
-                val b64 = Base64.encodeToString(slice, Base64.NO_WRAP)
+                                val sentChunk = sendWsRelay(
+                                    type = "transfer:chunk",
+                                    targetDeviceId = targetDevice.deviceId,
+                                    transferId = txId,
+                                    payload = JSONObject()
+                                        .put("index", idx)
+                                        .put("totalChunks", totalChunks)
+                                        .put("dataB64", b64),
+                                )
+                                if (!sentChunk) return@use "Connection lost mid-transfer"
 
-                val sentChunk = sendWsRelay(
-                    type = "transfer:chunk",
-                    targetDeviceId = targetDevice.deviceId,
-                    transferId = txId,
-                    payload = JSONObject()
-                        .put("index", idx)
-                        .put("totalChunks", totalChunks)
-                        .put("dataB64", b64),
-                )
-                if (!sentChunk) {
-                    failActiveTransfer(txId, "Connection lost mid-transfer", "Transfer failed · Disconnected")
-                    return@launch
-                }
+                                doneBytes += offset.toLong()
+                                val progress = (doneBytes.toFloat() / fileSizeBytes.toFloat()).coerceIn(0f, 1f)
+                                val elapsedSec = ((System.currentTimeMillis() - startedMs) / 1000.0).coerceAtLeast(0.05)
+                                val bps = doneBytes / elapsedSec
+                                val remBytes = (fileSizeBytes - doneBytes).coerceAtLeast(0L)
 
-                val doneBytes = to.toLong()
-                val progress = if (fileBytes.isEmpty()) 1f else doneBytes.toFloat() / fileBytes.size
-                val elapsedSec = ((System.currentTimeMillis() - startedMs) / 1000.0).coerceAtLeast(0.05)
-                val bps = doneBytes / elapsedSec
-                val remBytes = (fileBytes.size - to).toLong().coerceAtLeast(0L)
+                                withContext(Dispatchers.Main) {
+                                    activeTransfers = activeTransfers.map { tx ->
+                                        if (tx.transferId != txId) tx
+                                        else tx.copy(
+                                            progress = progress,
+                                            transferredBytes = doneBytes,
+                                            speedLabel = formatSpeed(bps),
+                                            etaLabel = formatEta(remBytes, bps),
+                                        )
+                                    }
+                                }
+                                syncTransferNotification()
+                                idx += 1
+                                delay(25L)
+                            }
+                        }
+                        null
+                    } ?: "Unable to read ${file.name} from device storage"
+                }.getOrElse { friendlyThrowable(it, "Failed reading ${file.name}") }
+            }
 
-                activeTransfers = activeTransfers.map { tx ->
-                    if (tx.transferId != txId) tx
-                    else tx.copy(
-                        progress = progress,
-                        transferredBytes = doneBytes,
-                        speedLabel = formatSpeed(bps),
-                        etaLabel = formatEta(remBytes, bps),
-                    )
-                }
-                syncTransferNotification()
-                delay(25L)
+            if (streamError == "CANCELLED") {
+                syncTransferNotification(force = true)
+                return@launch
+            }
+            if (streamError != null) {
+                failActiveTransfer(txId, streamError, "Transfer failed · Interrupted")
+                return@launch
             }
 
             val sentComplete = sendWsRelay(
@@ -1955,7 +2055,7 @@ class TrustDropStore(
                 transferId = txId,
                 payload = JSONObject()
                     .put("fileName", file.name)
-                    .put("fileSizeBytes", fileBytes.size)
+                    .put("fileSizeBytes", fileSizeBytes)
                     .put("sha256Hash", hash)
                     .put("transferPath", path.name)
                     .put("sha256Verified", true),
@@ -1972,7 +2072,7 @@ class TrustDropStore(
             val sentHistoryItem = TransferHistoryItem(
                 transferId = txId,
                 fileName = file.name,
-                fileSizeLabel = formatHumanBytes(fileBytes.size.toLong()),
+                fileSizeLabel = formatHumanBytes(fileSizeBytes),
                 direction = TransferDirection.SENDING,
                 peerName = recipientName,
                 deviceName = targetDevice.name,
@@ -2001,11 +2101,23 @@ class TrustDropStore(
         sendJobs[txId] = job
     }
 
-    private suspend fun readFileBytes(file: PickedFileItem): ByteArray? = withContext(Dispatchers.IO) {
+    private suspend fun computeFileSha256AndSize(file: PickedFileItem): Pair<String, Long>? = withContext(Dispatchers.IO) {
         val uriStr = file.contentUri ?: return@withContext null
         val ctx = appContext ?: return@withContext null
         runCatching {
-            ctx.contentResolver.openInputStream(Uri.parse(uriStr))?.use { it.readBytes() }
+            val digest = MessageDigest.getInstance("SHA-256")
+            var total = 0L
+            val buf = ByteArray(64 * 1024)
+            ctx.contentResolver.openInputStream(Uri.parse(uriStr))?.use { input ->
+                while (true) {
+                    val n = input.read(buf)
+                    if (n <= 0) break
+                    digest.update(buf, 0, n)
+                    total += n
+                }
+            } ?: return@runCatching null
+            val hex = digest.digest().joinToString("") { "%02x".format(it) }
+            "sha256:$hex" to total
         }.getOrNull()
     }
 

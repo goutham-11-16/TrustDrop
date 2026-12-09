@@ -77,8 +77,16 @@ export function createSignalingHub({ config, db, pubSubFactory = null }) {
   const deviceSockets = new Map(); // deviceId -> Set<WebSocket>
   const userOnlineDevices = new Map(); // userId -> Set<deviceId>
   const remoteOnlineDevices = new Map(); // deviceId -> { userId, serverId }
+  const relayPolicyCache = new Map(); // `${senderDev}:${targetDev}` -> { allowed, autoAcceptHint, expiresAt }
   let bus = null;
   let presenceRefreshTimer = null;
+
+  function invalidatePolicyCacheForDevice(deviceId) {
+    if (!deviceId) return;
+    for (const key of relayPolicyCache.keys()) {
+      if (key.includes(deviceId)) relayPolicyCache.delete(key);
+    }
+  }
 
   wss.on('error', (err) => {
     console.error('[trustdrop-ws] WebSocketServer error:', err.message);
@@ -279,6 +287,7 @@ export function createSignalingHub({ config, db, pubSubFactory = null }) {
   }
 
   function disconnectDevice(deviceId, reason = 'Session closed') {
+    invalidatePolicyCacheForDevice(deviceId);
     disconnectLocalDevice(deviceId, reason);
     if (bus) {
       publishCluster({ kind: 'disconnect_device', deviceId, reason }).catch(() => {});
@@ -307,18 +316,18 @@ export function createSignalingHub({ config, db, pubSubFactory = null }) {
         return { allowed: true, autoAcceptHint: false };
       }
     }
-    const receiverView = await db.get(
-      `SELECT status, transfer_permission FROM contacts
-       WHERE owner_user_id = $1 AND contact_user_id = $2`,
-      [receiverUserId, senderUserId],
+    const contactRows = await db.all(
+      `SELECT owner_user_id, status, transfer_permission
+       FROM contacts
+       WHERE (owner_user_id = $1 AND contact_user_id = $2)
+          OR (owner_user_id = $3 AND contact_user_id = $4)`,
+      [receiverUserId, senderUserId, senderUserId, receiverUserId],
     );
+    const receiverView = contactRows.find((r) => r.owner_user_id === receiverUserId);
+    const senderView = contactRows.find((r) => r.owner_user_id === senderUserId);
     if (!receiverView || receiverView.status !== 'ACCEPTED' || receiverView.transfer_permission === 'BLOCK') {
       return { allowed: false, autoAcceptHint: false };
     }
-    const senderView = await db.get(
-      `SELECT status FROM contacts WHERE owner_user_id = $1 AND contact_user_id = $2`,
-      [senderUserId, receiverUserId],
-    );
     if (!senderView || senderView.status !== 'ACCEPTED') {
       return { allowed: false, autoAcceptHint: false };
     }
@@ -328,39 +337,72 @@ export function createSignalingHub({ config, db, pubSubFactory = null }) {
     };
   }
 
+  const FAST_CACHE_RELAY_TYPES = new Set([
+    'transfer:chunk',
+    'transfer:chunk-ack',
+    'transfer:pause',
+    'transfer:resume',
+    'transfer:p2p-endpoint',
+    'rtc:sdp-offer',
+    'rtc:sdp-answer',
+    'rtc:ice-candidate',
+  ]);
+
   async function handleRelayMessage(sender, ws, msg) {
     const targetDeviceId = typeof msg.targetDeviceId === 'string' ? msg.targetDeviceId.trim() : '';
     if (!targetDeviceId) {
       return sendJson(ws, { type: 'error', code: 'MISSING_TARGET', message: 'targetDeviceId is required' });
     }
 
-    const senderDev = await db.get('SELECT revoked_at FROM devices WHERE device_id = $1', [sender.deviceId]);
-    if (!senderDev || senderDev.revoked_at !== null) {
-      disconnectDevice(sender.deviceId, 'Device revoked');
-      return;
+    const cacheKey = `${sender.deviceId}->${targetDeviceId}`;
+    let policy = null;
+    const nowMs = Date.now();
+    if (FAST_CACHE_RELAY_TYPES.has(msg.type)) {
+      const cached = relayPolicyCache.get(cacheKey);
+      if (cached && cached.expiresAt > nowMs) {
+        policy = cached;
+      }
     }
 
-    const targetDev = await db.get(
-      `SELECT device_id, user_id, revoked_at FROM devices WHERE device_id = $1`,
-      [targetDeviceId],
-    );
-    if (!targetDev || targetDev.revoked_at !== null) {
-      return sendJson(ws, {
-        type: 'error',
-        transferId: msg.transferId || null,
-        code: 'TARGET_UNAVAILABLE',
-        message: 'Target device does not exist or has been revoked',
-      });
-    }
+    if (!policy) {
+      const devRows = await db.all(
+        `SELECT device_id, user_id, revoked_at FROM devices WHERE device_id IN ($1, $2)`,
+        [sender.deviceId, targetDeviceId],
+      );
+      const senderDev = devRows.find((d) => d.device_id === sender.deviceId);
+      if (!senderDev || senderDev.revoked_at !== null) {
+        invalidatePolicyCacheForDevice(sender.deviceId);
+        disconnectDevice(sender.deviceId, 'Device revoked');
+        return;
+      }
+      const targetDev = devRows.find((d) => d.device_id === targetDeviceId);
+      if (!targetDev || targetDev.revoked_at !== null) {
+        relayPolicyCache.delete(cacheKey);
+        return sendJson(ws, {
+          type: 'error',
+          transferId: msg.transferId || null,
+          code: 'TARGET_UNAVAILABLE',
+          message: 'Target device does not exist or has been revoked',
+        });
+      }
 
-    const policy = await checkTrustPolicy(sender.userId, targetDev.user_id, targetDeviceId, sender.deviceId);
-    if (!policy.allowed) {
-      return sendJson(ws, {
-        type: 'error',
-        transferId: msg.transferId || null,
-        code: 'TRUST_DENIED',
-        message: 'Signalling blocked: peer is not an accepted trusted contact',
-      });
+      const checked = await checkTrustPolicy(sender.userId, targetDev.user_id, targetDeviceId, sender.deviceId);
+      if (!checked.allowed) {
+        relayPolicyCache.delete(cacheKey);
+        return sendJson(ws, {
+          type: 'error',
+          transferId: msg.transferId || null,
+          code: 'TRUST_DENIED',
+          message: 'Signalling blocked: peer is not an accepted trusted contact',
+        });
+      }
+      policy = {
+        allowed: true,
+        autoAcceptHint: checked.autoAcceptHint,
+        targetUserId: targetDev.user_id,
+        expiresAt: nowMs + 10_000,
+      };
+      relayPolicyCache.set(cacheKey, policy);
     }
 
     const envelope = {
@@ -432,9 +474,9 @@ export function createSignalingHub({ config, db, pubSubFactory = null }) {
         [
           transferId,
           sender.userId,
-          targetDev.user_id,
+          policy.targetUserId,
           sender.deviceId,
-          targetDev.device_id,
+          targetDeviceId,
           String(msg.payload.fileName).slice(0, 260),
           Number(msg.payload.fileSizeBytes),
           String(msg.payload.sha256Hash || 'sha256:pending').slice(0, 128),
@@ -493,8 +535,9 @@ export function createSignalingHub({ config, db, pubSubFactory = null }) {
 
     let msgWindowStart = Date.now();
     let msgWindowCount = 0;
+    let relayQueue = Promise.resolve();
 
-    ws.on('message', async (raw) => {
+    ws.on('message', (raw) => {
       const nowMs = Date.now();
       if (nowMs - msgWindowStart > WS_MSG_WINDOW_MS) {
         msgWindowStart = nowMs;
@@ -526,17 +569,18 @@ export function createSignalingHub({ config, db, pubSubFactory = null }) {
         return;
       }
       if (RELAY_TYPE_SET.has(msg.type)) {
-        try {
-          await handleRelayMessage(sender, ws, msg);
-        } catch (err) {
-          console.error(`[trustdrop-ws device=${sender.deviceId}] relay error:`, err.message);
-          sendJson(ws, {
-            type: 'error',
-            transferId: msg.transferId || null,
-            code: 'RELAY_ERROR',
-            message: 'Failed to process signalling message',
+        // Serialize relay processing per connection so chunks & transfer:complete stay strictly FIFO
+        relayQueue = relayQueue
+          .then(() => handleRelayMessage(sender, ws, msg))
+          .catch((err) => {
+            console.error(`[trustdrop-ws device=${sender.deviceId}] relay error:`, err.message);
+            sendJson(ws, {
+              type: 'error',
+              transferId: msg.transferId || null,
+              code: 'RELAY_ERROR',
+              message: 'Failed to process signalling message',
+            });
           });
-        }
       }
     });
 

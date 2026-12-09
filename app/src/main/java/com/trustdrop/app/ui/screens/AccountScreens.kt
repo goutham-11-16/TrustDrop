@@ -98,7 +98,9 @@ import com.trustdrop.app.ui.components.QrCode
 import com.trustdrop.app.ui.components.QrScannerPanel
 import com.trustdrop.app.ui.components.SecondaryCapsuleButton
 import com.trustdrop.app.ui.components.SectionHeader
+import com.trustdrop.app.ui.components.ShimmerSkeletonCard
 import com.trustdrop.app.ui.components.StatusBadgePill
+import com.trustdrop.app.ui.components.TrustDropPullToRefresh
 import com.trustdrop.app.ui.theme.ThemeMode
 import com.trustdrop.app.ui.theme.TrustDropColors
 
@@ -107,6 +109,11 @@ fun NotificationsScreen(
     store: TrustDropStore,
     contentPadding: PaddingValues,
 ) {
+    TrustDropPullToRefresh(
+        isRefreshing = store.isRefreshing,
+        onRefresh = { store.manualRefresh() },
+        topPadding = contentPadding.calculateTopPadding(),
+    ) {
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = contentPadding,
@@ -123,7 +130,11 @@ fun NotificationsScreen(
                 onAction = { store.markAllNotificationsRead() },
             )
         }
-        if (store.notifications.isEmpty()) {
+        if (store.isInitialLoading && store.notifications.isEmpty()) {
+            item {
+                ShimmerSkeletonCard(rowCount = 3)
+            }
+        } else if (store.notifications.isEmpty()) {
             item {
                 EmptyStateCard(
                     icon = Icons.Rounded.Notifications,
@@ -199,6 +210,7 @@ fun NotificationsScreen(
             }
         }
     }
+    }
 }
 
 @Composable
@@ -214,6 +226,11 @@ fun ProfileScreen(
     var showMyQr by remember { mutableStateOf(false) }
     var qrInitialTab by remember { mutableIntStateOf(0) }
 
+    TrustDropPullToRefresh(
+        isRefreshing = store.isRefreshing,
+        onRefresh = { store.manualRefresh() },
+        topPadding = contentPadding.calculateTopPadding(),
+    ) {
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = contentPadding,
@@ -343,6 +360,7 @@ fun ProfileScreen(
             }
         }
     }
+    }
 
     if (showEditUsername) {
         EditUsernameDialog(
@@ -371,6 +389,11 @@ fun DeviceManagementScreen(
     var showTvPairDialog by remember { mutableStateOf(false) }
     var tvNameInput by remember { mutableStateOf("Bedroom Android TV") }
 
+    TrustDropPullToRefresh(
+        isRefreshing = store.isRefreshing,
+        onRefresh = { store.manualRefresh() },
+        topPadding = contentPadding.calculateTopPadding(),
+    ) {
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = contentPadding,
@@ -520,6 +543,7 @@ fun DeviceManagementScreen(
                 }
             }
         }
+    }
     }
 
     renameTarget?.let { target ->
@@ -685,6 +709,11 @@ fun SecurityScreen(
     store: TrustDropStore,
     contentPadding: PaddingValues,
 ) {
+    TrustDropPullToRefresh(
+        isRefreshing = store.isRefreshing,
+        onRefresh = { store.manualRefresh() },
+        topPadding = contentPadding.calculateTopPadding(),
+    ) {
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = contentPadding,
@@ -747,6 +776,7 @@ fun SecurityScreen(
             }
         }
     }
+    }
 }
 
 @Composable
@@ -754,6 +784,11 @@ fun SettingsScreen(
     store: TrustDropStore,
     contentPadding: PaddingValues,
 ) {
+    TrustDropPullToRefresh(
+        isRefreshing = store.isRefreshing,
+        onRefresh = { store.manualRefresh() },
+        topPadding = contentPadding.calculateTopPadding(),
+    ) {
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = contentPadding,
@@ -883,6 +918,7 @@ fun SettingsScreen(
                 }
             }
         }
+    }
     }
 }
 
