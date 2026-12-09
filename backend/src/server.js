@@ -2,7 +2,7 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import 'express';
-import { createTrustDropBackend } from './app.js';
+import { createTrustDropBackend } from './createApp.js';
 
 /**
  * Wraps TrustDrop backend lazily inside an http.Server so serverless/Fluid
