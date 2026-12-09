@@ -30,7 +30,6 @@ import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Devices
 import androidx.compose.material.icons.rounded.Edit
-import androidx.compose.material.icons.rounded.PersonAdd
 import androidx.compose.material.icons.rounded.PhoneAndroid
 import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Star
@@ -150,16 +149,6 @@ fun ContactsScreen(
                     isRefreshing = store.isRefreshing,
                     onClick = { store.manualRefresh() },
                 )
-                Spacer(Modifier.width(8.dp))
-                Box(
-                    modifier = Modifier
-                        .size(46.dp)
-                        .bouncyPress(onClick = onOpenAddContact)
-                        .liquidGlass(RoundedCornerShape(14.dp), surfaceTint = TrustDropColors.Accent, elevation = 6.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(Icons.Rounded.PersonAdd, contentDescription = "Add Trusted Device", tint = Color.White)
-                }
             }
         }
 

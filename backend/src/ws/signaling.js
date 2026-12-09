@@ -347,6 +347,7 @@ export function createSignalingHub({ config, db, pubSubFactory = null }) {
     if (!targetDev || targetDev.revoked_at !== null) {
       return sendJson(ws, {
         type: 'error',
+        transferId: msg.transferId || null,
         code: 'TARGET_UNAVAILABLE',
         message: 'Target device does not exist or has been revoked',
       });
@@ -356,6 +357,7 @@ export function createSignalingHub({ config, db, pubSubFactory = null }) {
     if (!policy.allowed) {
       return sendJson(ws, {
         type: 'error',
+        transferId: msg.transferId || null,
         code: 'TRUST_DENIED',
         message: 'Signalling blocked: peer is not an accepted trusted contact',
       });
@@ -378,17 +380,32 @@ export function createSignalingHub({ config, db, pubSubFactory = null }) {
     if (msg.type === 'transfer:offer') {
       const check = offerPayloadSchema.safeParse(msg.payload);
       if (!check.success) {
-        return sendJson(ws, { type: 'error', code: 'INVALID_PAYLOAD', message: 'Invalid transfer:offer payload' });
+        return sendJson(ws, {
+          type: 'error',
+          transferId: msg.transferId || null,
+          code: 'INVALID_PAYLOAD',
+          message: 'Invalid transfer:offer payload',
+        });
       }
     } else if (msg.type === 'transfer:chunk') {
       const check = chunkPayloadSchema.safeParse(msg.payload);
       if (!check.success) {
-        return sendJson(ws, { type: 'error', code: 'INVALID_PAYLOAD', message: 'Invalid transfer:chunk payload' });
+        return sendJson(ws, {
+          type: 'error',
+          transferId: msg.transferId || null,
+          code: 'INVALID_PAYLOAD',
+          message: 'Invalid transfer:chunk payload',
+        });
       }
     } else if (msg.type === 'transfer:complete') {
       const check = completePayloadSchema.safeParse(msg.payload);
       if (!check.success) {
-        return sendJson(ws, { type: 'error', code: 'INVALID_PAYLOAD', message: 'Invalid transfer:complete payload' });
+        return sendJson(ws, {
+          type: 'error',
+          transferId: msg.transferId || null,
+          code: 'INVALID_PAYLOAD',
+          message: 'Invalid transfer:complete payload',
+        });
       }
     }
 
@@ -513,7 +530,12 @@ export function createSignalingHub({ config, db, pubSubFactory = null }) {
           await handleRelayMessage(sender, ws, msg);
         } catch (err) {
           console.error(`[trustdrop-ws device=${sender.deviceId}] relay error:`, err.message);
-          sendJson(ws, { type: 'error', code: 'RELAY_ERROR', message: 'Failed to process signalling message' });
+          sendJson(ws, {
+            type: 'error',
+            transferId: msg.transferId || null,
+            code: 'RELAY_ERROR',
+            message: 'Failed to process signalling message',
+          });
         }
       }
     });

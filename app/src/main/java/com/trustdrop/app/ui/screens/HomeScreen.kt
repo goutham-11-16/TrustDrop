@@ -27,7 +27,6 @@ import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.Computer
-import androidx.compose.material.icons.rounded.PersonAdd
 import androidx.compose.material.icons.rounded.PhoneAndroid
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.Tv
@@ -127,21 +126,6 @@ fun HomeScreen(
                     isRefreshing = store.isRefreshing,
                     onClick = { store.manualRefresh() },
                 )
-                Spacer(Modifier.width(8.dp))
-                Box(
-                    modifier = Modifier
-                        .size(46.dp)
-                        .bouncyPress(onClick = onOpenAddContact)
-                        .liquidGlass(RoundedCornerShape(14.dp), surfaceTint = TrustDropColors.Accent, elevation = 6.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.PersonAdd,
-                        contentDescription = "Add Trusted Device",
-                        tint = Color.White,
-                        modifier = Modifier.size(21.dp),
-                    )
-                }
             }
         }
 

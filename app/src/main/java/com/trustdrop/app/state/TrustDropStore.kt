@@ -174,6 +174,7 @@ class TrustDropStore(
     )
 
     private val outgoingAcceptWaiters = ConcurrentHashMap<String, CompletableDeferred<OfferOutcome>>()
+    private val outgoingFailReasons = ConcurrentHashMap<String, String>()
     private val incomingStates = ConcurrentHashMap<String, IncomingSessionState>()
     private val sendJobs = ConcurrentHashMap<String, Job>()
 
@@ -657,38 +658,45 @@ class TrustDropStore(
         return pendingLocalJustNow + mergedRemote
     }
 
-    private fun connectWebSocket() {
-        scope.launch { connectWebSocketAsync() }
+    private fun connectWebSocket(forceReconnect: Boolean = false) {
+        scope.launch { connectWebSocketAsync(forceReconnect = forceReconnect) }
     }
 
-    private suspend fun connectWebSocketAsync() {
+    private suspend fun connectWebSocketAsync(forceReconnect: Boolean = false) {
         restoreRealtimePrimaryIfStuckOnVercel()
         val url = settings.backendUrl
         if (!isRealtimeServerUrl(url)) {
             wsConnected = false
             return
         }
+        if (!forceReconnect && wsConnected && liveWs != null) {
+            return
+        }
         val token = ensureFreshToken(forceRefresh = false) ?: return
         reconnectJob?.cancel()
         intentionalClose = false
-        runCatching { liveWs?.close(1000, "Replacing socket") }
-        liveWs = api.openWebSocket(
+        val previousSocket = liveWs
+        val socketRef = arrayOfNulls<WebSocket>(1)
+        val nextSocket = api.openWebSocket(
             serverUrl = url,
             token = token,
             onOpen = {
                 scope.launch(Dispatchers.Main) {
+                    if (socketRef[0] != null && socketRef[0] !== liveWs) return@launch
                     reconnectAttempt = 0
                     wsConnected = true
-                    backendStatusText = "Live connected ($url)"
+                    backendStatusText = "Live connected"
                 }
             },
             onFrame = { frame ->
                 scope.launch(Dispatchers.Main) {
+                    if (socketRef[0] != null && socketRef[0] !== liveWs) return@launch
                     handleIncomingWsFrame(frame)
                 }
             },
             onClosed = { code, reason ->
                 scope.launch(Dispatchers.Main) {
+                    if (socketRef[0] != null && socketRef[0] !== liveWs) return@launch
                     wsConnected = false
                     failPendingTransfersOnDisconnect("Connection closed: $reason")
                     if (code == 4001) {
@@ -701,6 +709,7 @@ class TrustDropStore(
             },
             onFailure = { err ->
                 scope.launch(Dispatchers.Main) {
+                    if (socketRef[0] != null && socketRef[0] !== liveWs) return@launch
                     wsConnected = false
                     failPendingTransfersOnDisconnect(friendlyThrowable(err, "Network connection lost"))
                     if (!intentionalClose && isBackendConnected) {
@@ -709,6 +718,9 @@ class TrustDropStore(
                 }
             },
         )
+        socketRef[0] = nextSocket
+        liveWs = nextSocket
+        runCatching { previousSocket?.close(1000, "Replacing socket") }
     }
 
     private fun scheduleWsReconnect() {
@@ -719,9 +731,9 @@ class TrustDropStore(
         backendStatusText = "Reconnecting… (${waitMs / 1000}s)"
         reconnectJob = scope.launch {
             delay(waitMs)
-            if (isBackendConnected && !intentionalClose) {
-                ensureFreshToken(forceRefresh = true)
-                connectWebSocketAsync()
+            if (isBackendConnected && !intentionalClose && !wsConnected) {
+                ensureFreshToken(forceRefresh = (System.currentTimeMillis() - tokenIssuedAtMs) > 10 * 60_000L)
+                connectWebSocketAsync(forceReconnect = true)
             }
         }
     }
@@ -976,13 +988,17 @@ class TrustDropStore(
                 }
             }
             "error" -> {
-                val txId = frame.optString("transferId")
+                val txId = frame.optString("transferId").ifBlank {
+                    if (outgoingAcceptWaiters.size == 1) outgoingAcceptWaiters.keys.firstOrNull().orEmpty() else ""
+                }
                 val code = frame.optString("code")
                 val msg = frame.optString("message").ifBlank { code.ifBlank { "Transfer error" } }
                 if (txId.isNotBlank()) {
                     val waiter = outgoingAcceptWaiters[txId]
                     if (waiter != null) {
+                        outgoingFailReasons[txId] = friendlyErrorText(msg)
                         waiter.complete(OfferOutcome.FAILED)
+                        return
                     } else if (activeTransfers.any { it.transferId == txId }) {
                         sendJobs.remove(txId)?.cancel()
                         incomingStates.remove(txId)
@@ -990,7 +1006,7 @@ class TrustDropStore(
                         return
                     }
                 }
-                showMessage("Server: $msg")
+                showError(msg)
             }
         }
     }
@@ -1867,7 +1883,9 @@ class TrustDropStore(
                         failActiveTransfer(txId, "${targetDevice.name} is offline", "Transfer failed · Device offline")
                     }
                     OfferOutcome.FAILED -> {
-                        failActiveTransfer(txId, "Transfer rejected by server or peer", "Transfer failed")
+                        val failReason = outgoingFailReasons.remove(txId)
+                            ?: "Transfer could not be delivered — tap Refresh and check peer status"
+                        failActiveTransfer(txId, failReason, "Transfer failed")
                     }
                     OfferOutcome.TIMEOUT -> {
                         failActiveTransfer(txId, "$recipientName did not respond in time", "Transfer timed out")
@@ -1928,7 +1946,7 @@ class TrustDropStore(
                     )
                 }
                 syncTransferNotification()
-                delay(16L)
+                delay(25L)
             }
 
             val sentComplete = sendWsRelay(
@@ -2091,6 +2109,7 @@ class TrustDropStore(
 
     private fun failPendingTransfersOnDisconnect(reason: String) {
         outgoingAcceptWaiters.entries.toList().forEach { (txId, waiter) ->
+            outgoingFailReasons[txId] = reason
             waiter.complete(OfferOutcome.FAILED)
             outgoingAcceptWaiters.remove(txId)
         }
