@@ -6,6 +6,7 @@ import com.trustdrop.app.data.DeviceType
 import com.trustdrop.app.data.GroupMember
 import com.trustdrop.app.data.GroupRole
 import com.trustdrop.app.data.NotificationKind
+import com.trustdrop.app.data.SharedDeviceMember
 import com.trustdrop.app.data.TransferDirection
 import com.trustdrop.app.data.TransferHistoryItem
 import com.trustdrop.app.data.TransferPath
@@ -281,6 +282,66 @@ class TrustDropApiClient {
         return parseDevice(res.getJSONObject("device"))
     }
 
+    suspend fun createDeviceShareSession(
+        serverUrl: String,
+        token: String,
+        deviceId: String,
+    ): String {
+        val res = executeJson(serverUrl, "/devices/$deviceId/share-session", method = "POST", token = token)
+        return res.getString("qrPayload")
+    }
+
+    suspend fun shareDeviceWithUser(
+        serverUrl: String,
+        token: String,
+        deviceId: String,
+        usernameOrCode: String,
+    ): SharedDeviceMember {
+        val res = executeJson(
+            serverUrl,
+            "/devices/$deviceId/share",
+            method = "POST",
+            token = token,
+            body = JSONObject().put("usernameOrCode", usernameOrCode.trim()),
+        )
+        val m = res.getJSONObject("sharedMember")
+        return SharedDeviceMember(
+            userId = m.getString("userId"),
+            username = m.getString("username"),
+            displayName = m.getString("displayName"),
+            role = m.optString("role", "MEMBER"),
+            createdAt = formatShortTimestamp(m.optString("createdAt")),
+        )
+    }
+
+    suspend fun getDeviceSharedMembers(
+        serverUrl: String,
+        token: String,
+        deviceId: String,
+    ): List<SharedDeviceMember> {
+        val res = executeJson(serverUrl, "/devices/$deviceId/shared", token = token)
+        val arr = res.optJSONArray("sharedMembers") ?: JSONArray()
+        return List(arr.length()) { idx ->
+            val m = arr.getJSONObject(idx)
+            SharedDeviceMember(
+                userId = m.getString("userId"),
+                username = m.getString("username"),
+                displayName = m.getString("displayName"),
+                role = m.optString("role", "MEMBER"),
+                createdAt = formatShortTimestamp(m.optString("createdAt")),
+            )
+        }
+    }
+
+    suspend fun removeDeviceSharedMember(
+        serverUrl: String,
+        token: String,
+        deviceId: String,
+        targetUserId: String,
+    ) {
+        executeJson(serverUrl, "/devices/$deviceId/shared/$targetUserId", method = "DELETE", token = token)
+    }
+
     suspend fun getContacts(serverUrl: String, token: String): List<TrustedContact> {
         val res = executeJson(serverUrl, "/contacts", token = token)
         val arr = res.optJSONArray("contacts") ?: JSONArray()
@@ -492,6 +553,8 @@ class TrustDropApiClient {
             publicKeyFingerprint = obj.optString("publicKeyFingerprint", "ED25519"),
             isCurrentDevice = isCurrentOverride ?: obj.optBoolean("isCurrentDevice", false),
             isRevoked = isRevoked,
+            isOwner = obj.optBoolean("isOwner", true),
+            isShared = obj.optBoolean("isShared", false),
         )
     }
 

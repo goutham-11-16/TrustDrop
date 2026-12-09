@@ -74,6 +74,16 @@ data class UserDevice(
     val publicKeyFingerprint: String,
     val isCurrentDevice: Boolean = false,
     val isRevoked: Boolean = false,
+    val isOwner: Boolean = true,
+    val isShared: Boolean = false,
+)
+
+data class SharedDeviceMember(
+    val userId: String,
+    val username: String,
+    val displayName: String,
+    val role: String,
+    val createdAt: String,
 )
 
 data class TrustedContact(

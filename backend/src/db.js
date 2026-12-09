@@ -55,12 +55,14 @@ async function applySafeColumnMigrations(runner, dialect) {
     dialect === 'postgres'
       ? [
           'ALTER TABLE tv_pair_sessions ADD COLUMN IF NOT EXISTS delivered_at TEXT',
+          'ALTER TABLE tv_pair_sessions ADD COLUMN IF NOT EXISTS is_shared INTEGER NOT NULL DEFAULT 1',
           'ALTER TABLE contacts ADD COLUMN IF NOT EXISTS pre_block_status TEXT',
           'ALTER TABLE contacts ADD COLUMN IF NOT EXISTS was_accepted INTEGER NOT NULL DEFAULT 0',
           'ALTER TABLE contacts ADD COLUMN IF NOT EXISTS expires_at TEXT',
         ]
       : [
           'ALTER TABLE tv_pair_sessions ADD COLUMN delivered_at TEXT',
+          'ALTER TABLE tv_pair_sessions ADD COLUMN is_shared INTEGER NOT NULL DEFAULT 1',
           'ALTER TABLE contacts ADD COLUMN pre_block_status TEXT',
           'ALTER TABLE contacts ADD COLUMN was_accepted INTEGER NOT NULL DEFAULT 0',
           'ALTER TABLE contacts ADD COLUMN expires_at TEXT',

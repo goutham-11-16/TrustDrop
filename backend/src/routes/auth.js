@@ -343,24 +343,41 @@ export function createAuthRouter({ config, db, requireAuth, hub }) {
 
   router.get('/auth/me', requireAuth, async (req, res, next) => {
     try {
-      const devices = await db.all(
+      const ownedRows = await db.all(
         `SELECT device_id, device_name, device_type, public_key_fingerprint, last_seen, created_at, revoked_at
          FROM devices WHERE user_id = $1 ORDER BY created_at ASC`,
         [req.auth.userId],
       );
-      return res.json({
-        user: req.auth.user,
-        devices: devices.map((d) => ({
+      const sharedRows = await db.all(
+        `SELECT d.device_id, d.device_name, d.device_type, d.public_key_fingerprint, d.last_seen, d.created_at, d.revoked_at
+         FROM shared_device_access s
+         JOIN devices d ON d.device_id = s.device_id
+         WHERE s.user_id = $1 AND d.user_id != $2 AND d.revoked_at IS NULL
+         ORDER BY s.created_at ASC`,
+        [req.auth.userId, req.auth.userId],
+      );
+      const mapRow = (d, isOwner) => {
+        const online = d.revoked_at === null && hub.isDeviceOnline(d.device_id);
+        return {
           deviceId: d.device_id,
           name: d.device_name,
           type: d.device_type,
-          isOnline: hub.isDeviceOnline(d.device_id),
-          lastSeen: d.last_seen,
+          isOnline: online,
+          lastSeen: d.revoked_at ? 'Revoked' : online ? 'Online' : d.last_seen,
           registeredAt: d.created_at,
           publicKeyFingerprint: d.public_key_fingerprint,
           isCurrentDevice: d.device_id === req.auth.deviceId,
           isRevoked: d.revoked_at !== null,
-        })),
+          isOwner,
+          isShared: !isOwner,
+        };
+      };
+      return res.json({
+        user: req.auth.user,
+        devices: [
+          ...ownedRows.map((d) => mapRow(d, true)),
+          ...sharedRows.map((d) => mapRow(d, false)),
+        ],
       });
     } catch (err) {
       next(err);

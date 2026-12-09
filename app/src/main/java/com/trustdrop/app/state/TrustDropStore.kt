@@ -146,6 +146,12 @@ class TrustDropStore(
     var isRefreshing by mutableStateOf(false)
         private set
 
+    var sharedMembersByDevice by mutableStateOf<Map<String, List<SharedDeviceMember>>>(emptyMap())
+        private set
+
+    var activeShareQrPayload by mutableStateOf<String?>(null)
+        private set
+
     private var liveWs: WebSocket? = null
     private var reconnectJob: Job? = null
     private var periodicSyncJob: Job? = null
@@ -1359,25 +1365,29 @@ class TrustDropStore(
     }
 
     fun removeDevice(deviceId: String) {
+        val target = myDevices.firstOrNull { it.deviceId == deviceId }
+        val wasShared = target?.isShared == true
         myDevices = myDevices.filterNot { it.deviceId == deviceId && !it.isCurrentDevice }
         if (isBackendConnected) {
             scope.launch {
                 runCatching { executeAuthed { tok -> api.deleteDevice(settings.backendUrl, tok, deviceId) } }
-                    .onSuccess { showMessage("Device removed from account") }
+                    .onSuccess {
+                        showMessage(if (wasShared) "Left shared TV access" else "Device removed from account")
+                    }
                     .onFailure {
                         refreshAllFromBackend()
                         showError("Remove failed: ${friendlyThrowable(it)}")
                     }
             }
         } else {
-            showMessage("Device removed from account")
+            showMessage(if (wasShared) "Left shared TV access" else "Device removed from account")
         }
     }
 
     fun pairTv(tvName: String, pairToken: String? = null) {
         val clean = tvName.trim().ifBlank { "Android TV" }
         if (!isBackendConnected || (authToken.isNullOrBlank() && refreshToken.isNullOrBlank())) {
-            showError("Connect to backend first to pair Android TV")
+            showError("Sign in first to pair Android TV")
             return
         }
         if (pairToken.isNullOrBlank()) {
@@ -1387,10 +1397,62 @@ class TrustDropStore(
         scope.launch {
             runCatching { executeAuthed { tok -> api.claimTvPair(settings.backendUrl, tok, pairToken, clean) } }
                 .onSuccess { dev ->
-                    myDevices = myDevices + dev
-                    showMessage("${dev.name} paired via QR")
+                    myDevices = myDevices.filterNot { it.deviceId == dev.deviceId } + dev
+                    showMessage(if (dev.isShared) "${dev.name} added (Shared TV)" else "${dev.name} paired via QR")
                 }
                 .onFailure { showError("TV QR claim failed: ${friendlyThrowable(it)}") }
+        }
+    }
+
+    fun loadSharedDeviceMembers(deviceId: String) {
+        if (!isBackendConnected) return
+        scope.launch {
+            runCatching { executeAuthed { tok -> api.getDeviceSharedMembers(settings.backendUrl, tok, deviceId) } }
+                .onSuccess { list ->
+                    sharedMembersByDevice = sharedMembersByDevice + (deviceId to list)
+                }
+        }
+    }
+
+    fun createShareTvQr(deviceId: String) {
+        if (!isBackendConnected) {
+            showError("Connect first to generate a Share TV QR")
+            return
+        }
+        activeShareQrPayload = null
+        scope.launch {
+            runCatching { executeAuthed { tok -> api.createDeviceShareSession(settings.backendUrl, tok, deviceId) } }
+                .onSuccess { qr -> activeShareQrPayload = qr }
+                .onFailure { showError("Could not generate Share QR: ${friendlyThrowable(it)}") }
+        }
+    }
+
+    fun shareDeviceWithUser(deviceId: String, usernameOrCode: String) {
+        val raw = usernameOrCode.trim()
+        if (raw.isEmpty() || !isBackendConnected) return
+        scope.launch {
+            runCatching { executeAuthed { tok -> api.shareDeviceWithUser(settings.backendUrl, tok, deviceId, raw) } }
+                .onSuccess { added ->
+                    val existing = sharedMembersByDevice[deviceId].orEmpty()
+                    sharedMembersByDevice = sharedMembersByDevice + (
+                        deviceId to (existing.filterNot { it.userId == added.userId } + added)
+                    )
+                    showMessage("Shared TV with ${added.username}")
+                }
+                .onFailure { showError(friendlyThrowable(it, "Could not share TV with $raw")) }
+        }
+    }
+
+    fun revokeSharedMember(deviceId: String, targetUserId: String) {
+        if (!isBackendConnected) return
+        scope.launch {
+            runCatching { executeAuthed { tok -> api.removeDeviceSharedMember(settings.backendUrl, tok, deviceId, targetUserId) } }
+                .onSuccess {
+                    val existing = sharedMembersByDevice[deviceId].orEmpty()
+                    sharedMembersByDevice = sharedMembersByDevice + (deviceId to existing.filterNot { it.userId == targetUserId })
+                    showMessage("Removed shared TV access")
+                }
+                .onFailure { showError("Remove failed: ${friendlyThrowable(it)}") }
         }
     }
 

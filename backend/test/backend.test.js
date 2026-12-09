@@ -316,3 +316,160 @@ test('TrustDrop Backend end-to-end: auth, Ed25519 login, TV QR pair, contacts, g
     await backend.close();
   }
 });
+
+test('Shared Android TV (Option 2): multiple unrelated users pair one TV, share live presence & transfer files safely', async () => {
+  const backend = await createTrustDropBackend({
+    sqlitePath: ':memory:',
+    tokenSecret: 'test-secret-32-bytes-key-material',
+  });
+  const port = await backend.listen(0);
+  const baseUrl = `http://127.0.0.1:${port}/api/v1`;
+  const wsUrl = `ws://127.0.0.1:${port}`;
+  try {
+    const ownerKeys = genEd25519Keypair();
+    const guestKeys = genEd25519Keypair();
+    const tvKeys = genEd25519Keypair();
+
+    const ownerReg = await api(baseUrl, '/auth/register', {
+      method: 'POST',
+      body: {
+        username: 'tv_owner',
+        displayName: 'TV Owner',
+        deviceName: 'Owner Phone',
+        deviceType: 'PHONE',
+        publicKey: ownerKeys.publicKey.toString('base64'),
+      },
+    });
+    assert.equal(ownerReg.status, 201);
+    const ownerToken = ownerReg.data.token;
+
+    const guestReg = await api(baseUrl, '/auth/register', {
+      method: 'POST',
+      body: {
+        username: 'tv_guest',
+        displayName: 'Roommate',
+        deviceName: 'Guest Phone',
+        deviceType: 'PHONE',
+        publicKey: guestKeys.publicKey.toString('base64'),
+      },
+    });
+    assert.equal(guestReg.status, 201);
+    const guestToken = guestReg.data.token;
+    const guestId = guestReg.data.user.userId;
+
+    // 1. TV creates one pairing QR session
+    const tvSess = await api(baseUrl, '/devices/tv-pair/session', {
+      method: 'POST',
+      body: { tvName: 'Living Room TV', publicKey: tvKeys.publicKey.toString('base64') },
+    });
+    assert.equal(tvSess.status, 201);
+
+    // 2. Owner scans the TV QR -> becomes owner
+    const ownerClaim = await api(baseUrl, '/devices/tv-pair/claim', {
+      method: 'POST',
+      token: ownerToken,
+      body: { pairToken: tvSess.data.pairToken },
+    });
+    assert.equal(ownerClaim.status, 200);
+    assert.equal(ownerClaim.data.device.isOwner, true);
+    assert.equal(ownerClaim.data.device.isShared, false);
+    const tvDeviceId = ownerClaim.data.device.deviceId;
+
+    // 3. Guest (unrelated user, NOT a contact) scans the same TV QR -> joins as shared member!
+    const guestClaim = await api(baseUrl, '/devices/tv-pair/claim', {
+      method: 'POST',
+      token: guestToken,
+      body: { pairToken: tvSess.data.pairToken },
+    });
+    assert.equal(guestClaim.status, 200);
+    assert.equal(guestClaim.data.device.deviceId, tvDeviceId);
+    assert.equal(guestClaim.data.device.isOwner, false);
+    assert.equal(guestClaim.data.device.isShared, true);
+
+    // 4. Both see the TV in /devices & /auth/me; neither exposes personal phones to each other
+    const ownerDevs = await api(baseUrl, '/devices', { token: ownerToken });
+    const guestDevs = await api(baseUrl, '/devices', { token: guestToken });
+    assert.equal(ownerDevs.data.devices.length, 2);
+    assert.equal(guestDevs.data.devices.length, 2);
+    assert.ok(guestDevs.data.devices.some((d) => d.deviceId === tvDeviceId && d.isShared === true && d.isOwner === false));
+    assert.ok(!guestDevs.data.devices.some((d) => d.deviceId === ownerReg.data.device.deviceId));
+
+    // 5. Connect WS for owner, guest, and the shared TV (TV uses its single token)
+    const tvPoll = await api(baseUrl, `/devices/tv-pair/session/${tvSess.data.pairToken}`);
+    assert.equal(tvPoll.data.status, 'PAIRED');
+    const tvToken = tvPoll.data.token;
+
+    const ownerWs = await connectWs(wsUrl, ownerToken);
+    const guestWs = await connectWs(wsUrl, guestToken);
+    const tvWs = await connectWs(wsUrl, tvToken);
+
+    // Both owner and guest get online presence update for the TV
+    const ownerPres = await waitForEvent(ownerWs.inbox, (m) => m.type === 'presence:update' && m.deviceId === tvDeviceId && m.isOnline === true);
+    const guestPres = await waitForEvent(guestWs.inbox, (m) => m.type === 'presence:update' && m.deviceId === tvDeviceId && m.isOnline === true);
+    assert.equal(ownerPres.deviceId, tvDeviceId);
+    assert.equal(guestPres.deviceId, tvDeviceId);
+
+    // 6. Guest exchanges a file with the shared TV (both directions of relay handshake work!)
+    guestWs.ws.send(JSON.stringify({
+      type: 'transfer:offer',
+      transferId: 'tx_shared_tv_1',
+      targetDeviceId: tvDeviceId,
+      payload: { fileName: 'movie.mp4', fileSizeBytes: 2048, transferPath: 'WEBRTC_P2P' },
+    }));
+    const offerAtTv = await waitForEvent(tvWs.inbox, (m) => m.type === 'transfer:offer' && m.transferId === 'tx_shared_tv_1');
+    assert.equal(offerAtTv.fromUserId, guestId);
+
+    tvWs.ws.send(JSON.stringify({
+      type: 'transfer:accept',
+      transferId: 'tx_shared_tv_1',
+      targetDeviceId: guestReg.data.device.deviceId,
+    }));
+    await waitForEvent(guestWs.inbox, (m) => m.type === 'transfer:accept' && m.transferId === 'tx_shared_tv_1');
+
+    tvWs.ws.send(JSON.stringify({
+      type: 'transfer:complete',
+      transferId: 'tx_shared_tv_1',
+      targetDeviceId: guestReg.data.device.deviceId,
+      payload: { fileName: 'movie.mp4', fileSizeBytes: 2048, sha256Hash: 'sha256:' + 'a'.repeat(64), sha256Verified: true },
+    }));
+    await waitForEvent(guestWs.inbox, (m) => m.type === 'transfer:complete' && m.transferId === 'tx_shared_tv_1');
+
+    // 7. Guest cannot revoke the owner's TV; leaving deletes only guest's shared link
+    const guestTryRevoke = await api(baseUrl, `/devices/${tvDeviceId}/revoke`, { method: 'POST', token: guestToken });
+    assert.equal(guestTryRevoke.status, 404);
+
+    const guestLeave = await api(baseUrl, `/devices/${tvDeviceId}`, { method: 'DELETE', token: guestToken });
+    assert.equal(guestLeave.status, 200);
+    assert.equal(guestLeave.data.leftShared, true);
+
+    // Owner still has the TV, and TV still works; guest is now blocked by TRUST_DENIED
+    const ownerDevsAfter = await api(baseUrl, '/devices', { token: ownerToken });
+    assert.equal(ownerDevsAfter.data.devices.length, 2);
+
+    guestWs.ws.send(JSON.stringify({
+      type: 'transfer:offer',
+      transferId: 'tx_shared_tv_denied',
+      targetDeviceId: tvDeviceId,
+      payload: { fileName: 'nope.txt', fileSizeBytes: 12 },
+    }));
+    const denied = await waitForEvent(guestWs.inbox, (m) => m.type === 'error' && m.code === 'TRUST_DENIED');
+    assert.equal(denied.code, 'TRUST_DENIED');
+
+    // 8. Owner can also generate a Share-QR session later or share directly by @username
+    const shareQr = await api(baseUrl, `/devices/${tvDeviceId}/share-session`, { method: 'POST', token: ownerToken });
+    assert.equal(shareQr.status, 201);
+    const reJoin = await api(baseUrl, '/devices/tv-pair/claim', {
+      method: 'POST',
+      token: guestToken,
+      body: { pairToken: shareQr.data.pairToken },
+    });
+    assert.equal(reJoin.status, 200);
+    assert.equal(reJoin.data.device.isShared, true);
+
+    ownerWs.ws.close();
+    guestWs.ws.close();
+    tvWs.ws.close();
+  } finally {
+    await backend.close();
+  }
+});

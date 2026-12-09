@@ -268,6 +268,14 @@ export function createSignalingHub({ config, db, pubSubFactory = null }) {
     for (const row of contacts) {
       broadcastUserEvent(row.owner_user_id, payload);
     }
+
+    const sharedUsers = await db.all(
+      'SELECT user_id FROM shared_device_access WHERE device_id = $1 AND user_id != $2',
+      [deviceId, userId],
+    );
+    for (const row of sharedUsers) {
+      broadcastUserEvent(row.user_id, payload);
+    }
   }
 
   function disconnectDevice(deviceId, reason = 'Session closed') {
@@ -277,9 +285,27 @@ export function createSignalingHub({ config, db, pubSubFactory = null }) {
     }
   }
 
-  async function checkTrustPolicy(senderUserId, receiverUserId) {
+  async function checkTrustPolicy(senderUserId, receiverUserId, targetDeviceId = null, senderDeviceId = null) {
     if (senderUserId === receiverUserId) {
       return { allowed: true, autoAcceptHint: true };
+    }
+    if (targetDeviceId) {
+      const sharedTarget = await db.get(
+        'SELECT role FROM shared_device_access WHERE device_id = $1 AND user_id = $2',
+        [targetDeviceId, senderUserId],
+      );
+      if (sharedTarget) {
+        return { allowed: true, autoAcceptHint: false };
+      }
+    }
+    if (senderDeviceId) {
+      const sharedSender = await db.get(
+        'SELECT role FROM shared_device_access WHERE device_id = $1 AND user_id = $2',
+        [senderDeviceId, receiverUserId],
+      );
+      if (sharedSender) {
+        return { allowed: true, autoAcceptHint: false };
+      }
     }
     const receiverView = await db.get(
       `SELECT status, transfer_permission FROM contacts
@@ -326,7 +352,7 @@ export function createSignalingHub({ config, db, pubSubFactory = null }) {
       });
     }
 
-    const policy = await checkTrustPolicy(sender.userId, targetDev.user_id);
+    const policy = await checkTrustPolicy(sender.userId, targetDev.user_id, targetDeviceId, sender.deviceId);
     if (!policy.allowed) {
       return sendJson(ws, {
         type: 'error',

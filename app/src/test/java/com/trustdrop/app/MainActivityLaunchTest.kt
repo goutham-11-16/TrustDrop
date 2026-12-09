@@ -41,11 +41,14 @@ class MainActivityLaunchTest {
         composeTestRule.onNodeWithText("Create Account").performClick()
         repeat(12) { composeTestRule.mainClock.advanceTimeBy(50) }
 
+        // @ prefix stays locked outside the editable handle box
+        assertTrue(composeTestRule.onAllNodesWithText("@").fetchSemanticsNodes().isNotEmpty())
         composeTestRule.onNodeWithText("TrustDrop User").performTextReplacement("Goutham Reddy")
         repeat(4) { composeTestRule.mainClock.advanceTimeBy(50) }
 
         composeTestRule.onNodeWithText("Continue").performClick()
         repeat(12) { composeTestRule.mainClock.advanceTimeBy(50) }
+        assertTrue(composeTestRule.onAllNodesWithText("BACKEND SERVER URL").fetchSemanticsNodes().isEmpty())
 
         composeTestRule.onNodeWithText("Enter TrustDrop").performClick()
         repeat(12) { composeTestRule.mainClock.advanceTimeBy(50) }

@@ -30,6 +30,7 @@ import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.BlurOn
 import androidx.compose.material.icons.rounded.Brightness4
 import androidx.compose.material.icons.rounded.Cached
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
@@ -45,6 +46,7 @@ import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material.icons.rounded.SwapHoriz
@@ -62,6 +64,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -364,6 +367,7 @@ fun DeviceManagementScreen(
 ) {
     var renameTarget by remember { mutableStateOf<UserDevice?>(null) }
     var renameValue by remember { mutableStateOf("") }
+    var shareTarget by remember { mutableStateOf<UserDevice?>(null) }
     var showTvPairDialog by remember { mutableStateOf(false) }
     var tvNameInput by remember { mutableStateOf("Bedroom Android TV") }
 
@@ -422,10 +426,13 @@ fun DeviceManagementScreen(
                                     if (device.isCurrentDevice) {
                                         Spacer(Modifier.width(6.dp))
                                         StatusBadgePill("This device", TrustDropColors.AccentSoft)
+                                    } else if (device.isShared) {
+                                        Spacer(Modifier.width(6.dp))
+                                        StatusBadgePill("Shared TV", TrustDropColors.AccentSoft)
                                     }
                                 }
                                 Text(
-                                    "${device.type.label} · ${device.lastSeen}",
+                                    "${device.type.label} · ${if (device.isShared) "Shared access · " else ""}${device.lastSeen}",
                                     style = MaterialTheme.typography.bodyMedium,
                                     fontSize = 12.sp,
                                     color = when {
@@ -447,30 +454,57 @@ fun DeviceManagementScreen(
                         )
                         Spacer(Modifier.height(8.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Box(
-                                modifier = Modifier
-                                    .clip(CircleShape)
-                                    .background(MaterialTheme.colorScheme.surfaceContainerHigh)
-                                    .clickable {
-                                        renameTarget = device
-                                        renameValue = device.name
-                                    }
-                                    .padding(horizontal = 12.dp, vertical = 6.dp),
-                            ) {
-                                Text("Rename", style = MaterialTheme.typography.labelSmall)
-                            }
-                            if (!device.isCurrentDevice && !device.isRevoked) {
+                            if (device.isOwner && !device.isShared) {
                                 Box(
                                     modifier = Modifier
                                         .clip(CircleShape)
-                                        .background(TrustDropColors.Warning.copy(alpha = 0.16f))
-                                        .clickable { store.revokeDevice(device.deviceId) }
+                                        .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                                        .clickable {
+                                            renameTarget = device
+                                            renameValue = device.name
+                                        }
                                         .padding(horizontal = 12.dp, vertical = 6.dp),
                                 ) {
-                                    Text("Revoke Access", style = MaterialTheme.typography.labelSmall, color = TrustDropColors.Warning)
+                                    Text("Rename", style = MaterialTheme.typography.labelSmall)
                                 }
-                            }
-                            if (!device.isCurrentDevice) {
+                                if (device.type == DeviceType.ANDROID_TV && !device.isRevoked) {
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(CircleShape)
+                                            .background(TrustDropColors.Accent.copy(alpha = 0.2f))
+                                            .clickable { shareTarget = device }
+                                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                                    ) {
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Icon(Icons.Rounded.Share, contentDescription = null, tint = TrustDropColors.AccentSoft, modifier = Modifier.size(13.dp))
+                                            Spacer(Modifier.width(4.dp))
+                                            Text("Share TV", style = MaterialTheme.typography.labelSmall, color = TrustDropColors.AccentSoft)
+                                        }
+                                    }
+                                }
+                                if (!device.isCurrentDevice && !device.isRevoked) {
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(CircleShape)
+                                            .background(TrustDropColors.Warning.copy(alpha = 0.16f))
+                                            .clickable { store.revokeDevice(device.deviceId) }
+                                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                                    ) {
+                                        Text("Revoke Access", style = MaterialTheme.typography.labelSmall, color = TrustDropColors.Warning)
+                                    }
+                                }
+                                if (!device.isCurrentDevice) {
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(CircleShape)
+                                            .background(TrustDropColors.Error.copy(alpha = 0.16f))
+                                            .clickable { store.removeDevice(device.deviceId) }
+                                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                                    ) {
+                                        Text("Remove", style = MaterialTheme.typography.labelSmall, color = TrustDropColors.Error)
+                                    }
+                                }
+                            } else {
                                 Box(
                                     modifier = Modifier
                                         .clip(CircleShape)
@@ -478,7 +512,7 @@ fun DeviceManagementScreen(
                                         .clickable { store.removeDevice(device.deviceId) }
                                         .padding(horizontal = 12.dp, vertical = 6.dp),
                                 ) {
-                                    Text("Remove", style = MaterialTheme.typography.labelSmall, color = TrustDropColors.Error)
+                                    Text("Leave Shared TV", style = MaterialTheme.typography.labelSmall, color = TrustDropColors.Error)
                                 }
                             }
                         }
@@ -509,6 +543,84 @@ fun DeviceManagementScreen(
                 ) { Text("Save") }
             },
             dismissButton = { TextButton(onClick = { renameTarget = null }) { Text("Cancel") } },
+        )
+    }
+
+    shareTarget?.let { target ->
+        var userInput by remember(target.deviceId) { mutableStateOf("") }
+        LaunchedEffect(target.deviceId) {
+            store.loadSharedDeviceMembers(target.deviceId)
+            store.createShareTvQr(target.deviceId)
+        }
+        val members = store.sharedMembersByDevice[target.deviceId].orEmpty()
+        AlertDialog(
+            onDismissRequest = { shareTarget = null },
+            title = { Text("Share ${target.name}") },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Text(
+                        "Other household users can scan this QR from Scan QR to add this TV to their My Devices without seeing your phone.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    QrCode(
+                        content = store.activeShareQrPayload ?: "trustdrop://pair-tv/${target.deviceId}",
+                        size = 160.dp,
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    OutlinedTextField(
+                        value = userInput,
+                        onValueChange = { userInput = it },
+                        label = { Text("Or add @username / invite code") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    TextButton(
+                        enabled = userInput.isNotBlank(),
+                        onClick = {
+                            store.shareDeviceWithUser(target.deviceId, userInput)
+                            userInput = ""
+                        },
+                    ) { Text("Grant Shared TV Access") }
+                    if (members.isNotEmpty()) {
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            "Shared With",
+                            style = MaterialTheme.typography.labelMedium,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        members.forEach { member ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(member.displayName, style = MaterialTheme.typography.titleMedium, fontSize = 13.sp)
+                                    Text(member.username, style = MaterialTheme.typography.bodyMedium, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                                IconButton(onClick = { store.revokeSharedMember(target.deviceId, member.userId) }) {
+                                    Icon(Icons.Rounded.Close, contentDescription = "Remove shared access", tint = TrustDropColors.Error, modifier = Modifier.size(18.dp))
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { store.createShareTvQr(target.deviceId) }) { Text("New QR") }
+            },
+            dismissButton = {
+                TextButton(onClick = { shareTarget = null }) { Text("Done") }
+            },
         )
     }
 
@@ -642,8 +754,6 @@ fun SettingsScreen(
     store: TrustDropStore,
     contentPadding: PaddingValues,
 ) {
-    var showServerDialog by remember { mutableStateOf(false) }
-
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = contentPadding,
@@ -745,21 +855,13 @@ fun SettingsScreen(
 
         item {
             Spacer(Modifier.height(18.dp))
-            SectionHeader(title = "Backend Server")
+            SectionHeader(title = "Account & Sync")
             GroupedCard {
-                GroupedRow(
-                    icon = Icons.Rounded.Wifi,
-                    title = "Server Endpoint",
-                    subtitle = store.backendStatusText,
-                    value = store.settings.backendUrl.removePrefix("http://").removePrefix("https://"),
-                    iconTint = if (store.isBackendConnected) TrustDropColors.Online else TrustDropColors.AccentSoft,
-                    onClick = { showServerDialog = true },
-                )
-                GroupedDivider()
                 GroupedRow(
                     icon = Icons.Rounded.Refresh,
                     title = if (store.isBackendConnected) "Sync & Reconnect" else "Connect / Register Account",
-                    subtitle = if (store.wsConnected) "Live WebSocket signalling active" else "Connect to backend API & WebSocket",
+                    subtitle = if (store.wsConnected) "Real-time delivery channel active" else "Tap to restore live delivery channel",
+                    iconTint = if (store.wsConnected) TrustDropColors.Online else TrustDropColors.AccentSoft,
                     onClick = { store.reconnectOrSync() },
                 )
                 if (store.isBackendConnected) {
@@ -782,65 +884,6 @@ fun SettingsScreen(
             }
         }
     }
-
-    if (showServerDialog) {
-        var urlInput by remember { mutableStateOf(store.settings.backendUrl) }
-        var backupInput by remember { mutableStateOf(store.settings.backupBackendUrl) }
-        AlertDialog(
-            onDismissRequest = { showServerDialog = false },
-            title = { Text("Backend Servers & Failover") },
-            text = {
-                Column {
-                    OutlinedTextField(
-                        value = urlInput,
-                        onValueChange = { urlInput = it },
-                        label = { Text("Primary Server URL") },
-                        singleLine = true,
-                    )
-                    Spacer(Modifier.height(10.dp))
-                    OutlinedTextField(
-                        value = backupInput,
-                        onValueChange = { backupInput = it },
-                        label = { Text("Backup / Failover URL (optional)") },
-                        placeholder = { Text("https://second-server.example.com") },
-                        singleLine = true,
-                    )
-                    Spacer(Modifier.height(8.dp))
-                    Text(
-                        "When both servers share one PostgreSQL DB + TOKEN_SECRET, TrustDrop fails over seamlessly without re-login.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        fontSize = 12.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        store.updateBackendUrl(urlInput)
-                        store.updateBackupBackendUrl(backupInput)
-                        store.testBackendConnection()
-                        showServerDialog = false
-                    },
-                ) { Text("Save & Test") }
-            },
-            dismissButton = {
-                Row {
-                    if (backupInput.isNotBlank()) {
-                        TextButton(
-                            onClick = {
-                                store.updateBackendUrl(urlInput)
-                                store.updateBackupBackendUrl(backupInput)
-                                store.swapServersAndReconnect()
-                                showServerDialog = false
-                            },
-                        ) { Text("Swap") }
-                    }
-                    TextButton(onClick = { showServerDialog = false }) { Text("Cancel") }
-                }
-            },
-        )
-    }
 }
 
 @Composable
@@ -848,7 +891,7 @@ private fun EditUsernameDialog(
     store: TrustDropStore,
     onDismiss: () -> Unit,
 ) {
-    var input by remember { mutableStateOf(store.userProfile.username) }
+    var input by remember { mutableStateOf("@" + store.userProfile.username.removePrefix("@")) }
     val available = store.isUsernameAvailable(input)
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -856,8 +899,11 @@ private fun EditUsernameDialog(
         text = {
             Column {
                 OutlinedTextField(
-                    value = input,
-                    onValueChange = { input = it.take(24) },
+                    value = input.removePrefix("@"),
+                    onValueChange = { raw ->
+                        input = "@" + raw.replace("@", "").trimStart().take(23)
+                    },
+                    prefix = { Text("@", fontWeight = FontWeight.W700) },
                     label = { Text("Username") },
                     singleLine = true,
                     trailingIcon = {

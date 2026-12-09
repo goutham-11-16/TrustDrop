@@ -62,12 +62,24 @@ CREATE TABLE IF NOT EXISTS tv_pair_sessions (
   tv_name TEXT NOT NULL,
   tv_device_id TEXT NOT NULL,
   tv_public_key TEXT NOT NULL,
+  is_shared INTEGER NOT NULL DEFAULT 1,
   claimed_by_user_id TEXT,
   claimed_at TEXT,
   delivered_at TEXT,
   expires_at TEXT NOT NULL,
   created_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS shared_device_access (
+  device_id TEXT NOT NULL REFERENCES devices(device_id) ON DELETE CASCADE,
+  user_id TEXT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+  granted_by_user_id TEXT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+  role TEXT NOT NULL DEFAULT 'MEMBER',
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (device_id, user_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_shared_device_user ON shared_device_access(user_id);
 
 CREATE TABLE IF NOT EXISTS contacts (
   contact_id TEXT PRIMARY KEY,

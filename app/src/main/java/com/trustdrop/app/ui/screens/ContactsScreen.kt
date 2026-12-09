@@ -181,7 +181,11 @@ fun ContactsScreen(
                                 DeviceType.DESKTOP -> Icons.Rounded.Computer
                             },
                             title = dev.name,
-                            subtitle = if (dev.isCurrentDevice) "This device · ${dev.lastSeen}" else dev.lastSeen,
+                            subtitle = when {
+                                dev.isCurrentDevice -> "This device · ${dev.lastSeen}"
+                                dev.isShared -> "Shared TV · ${dev.lastSeen}"
+                                else -> dev.lastSeen
+                            },
                             value = if (dev.isCurrentDevice) "Active" else "Drop",
                             iconTint = if (dev.isOnline) TrustDropColors.Online else MaterialTheme.colorScheme.onSurfaceVariant,
                             onClick = {

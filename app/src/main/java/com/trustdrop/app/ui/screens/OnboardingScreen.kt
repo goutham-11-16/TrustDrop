@@ -173,7 +173,10 @@ fun OnboardingScreen(
                             displayName = displayName,
                             permanentUserId = permanentUserId,
                             isAvailable = onCheckUsername(username),
-                            onUsernameChange = { username = it.take(24) },
+                            onUsernameChange = { raw ->
+                                val cleanHandle = raw.replace("@", "").trimStart().take(23)
+                                username = "@$cleanHandle"
+                            },
                             onDisplayNameChange = { displayName = it.take(32) },
                             onRegenerate = { username = onGenerateUsername() },
                             onBack = {
@@ -187,12 +190,7 @@ fun OnboardingScreen(
                         )
                         else -> DeviceStep(
                             deviceName = deviceName,
-                            backendUrl = backendUrl,
                             onDeviceNameChange = { deviceName = it.take(36) },
-                            onBackendUrlChange = {
-                                backendUrl = it.take(120)
-                                onBackendUrlChange(backendUrl)
-                            },
                             onBack = {
                                 runCatching { focusManager.clearFocus(force = true) }
                                 page = 1
@@ -327,9 +325,11 @@ private fun ColumnScope.IdentityStep(
     }
     Spacer(Modifier.height(8.dp))
     OnboardingCapsuleField(
-        value = username,
-        onValueChange = onUsernameChange,
-        hint = "@swiftfox_4827",
+        value = username.removePrefix("@"),
+        onValueChange = { handle -> onUsernameChange("@${handle.replace("@", "")}") },
+        hint = "swiftfox_4827",
+        prefix = "@",
+        capitalization = KeyboardCapitalization.None,
         onDone = onNext,
     )
     Spacer(Modifier.height(10.dp))
@@ -369,9 +369,7 @@ private fun ColumnScope.IdentityStep(
 @Composable
 private fun ColumnScope.DeviceStep(
     deviceName: String,
-    backendUrl: String,
     onDeviceNameChange: (String) -> Unit,
-    onBackendUrlChange: (String) -> Unit,
     onBack: () -> Unit,
     onFinish: () -> Unit,
 ) {
@@ -424,22 +422,7 @@ private fun ColumnScope.DeviceStep(
         onDone = onFinish,
     )
 
-    Spacer(Modifier.height(14.dp))
-    Text(
-        text = "BACKEND SERVER URL",
-        style = MaterialTheme.typography.labelMedium,
-        color = Color.White.copy(alpha = 0.65f),
-        modifier = Modifier.padding(start = 6.dp),
-    )
-    Spacer(Modifier.height(8.dp))
-    OnboardingCapsuleField(
-        value = backendUrl,
-        onValueChange = onBackendUrlChange,
-        hint = "http://127.0.0.1:3000",
-        onDone = onFinish,
-    )
-
-    Spacer(Modifier.height(20.dp))
+    Spacer(Modifier.height(22.dp))
     OnboardingPillButton(
         label = "Enter TrustDrop",
         primary = true,
@@ -493,13 +476,15 @@ private fun OnboardingCapsuleField(
     onValueChange: (String) -> Unit,
     hint: String,
     onDone: () -> Unit,
+    prefix: String? = null,
+    capitalization: KeyboardCapitalization = KeyboardCapitalization.Words,
 ) {
     val style = MaterialTheme.typography.titleLarge.copy(
         fontSize = 20.sp,
         fontWeight = FontWeight.W700,
         color = Color.White,
     )
-    Box(
+    Row(
         Modifier
             .fillMaxWidth()
             .height(58.dp)
@@ -507,25 +492,38 @@ private fun OnboardingCapsuleField(
             .background(Color.White.copy(alpha = 0.14f))
             .border(0.5.dp, Color.White.copy(alpha = 0.2f), CircleShape)
             .padding(horizontal = 22.dp),
-        contentAlignment = Alignment.CenterStart,
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        if (value.isEmpty()) {
-            Text(hint, style = style, color = Color.White.copy(alpha = 0.4f), maxLines = 1)
+        if (!prefix.isNullOrEmpty()) {
+            Text(
+                text = prefix,
+                style = style.copy(color = Color.White.copy(alpha = 0.88f)),
+                maxLines = 1,
+            )
+            Spacer(Modifier.width(2.dp))
         }
-        BasicTextField(
-            value = value,
-            onValueChange = onValueChange,
-            singleLine = true,
-            textStyle = style,
-            cursorBrush = SolidColor(Color.White),
-            keyboardOptions = KeyboardOptions(
-                capitalization = KeyboardCapitalization.Words,
-                autoCorrectEnabled = false,
-                imeAction = ImeAction.Done,
-            ),
-            keyboardActions = KeyboardActions(onDone = { onDone() }),
-            modifier = Modifier.fillMaxWidth(),
-        )
+        Box(
+            modifier = Modifier.weight(1f),
+            contentAlignment = Alignment.CenterStart,
+        ) {
+            if (value.isEmpty()) {
+                Text(hint, style = style, color = Color.White.copy(alpha = 0.4f), maxLines = 1)
+            }
+            BasicTextField(
+                value = value,
+                onValueChange = onValueChange,
+                singleLine = true,
+                textStyle = style,
+                cursorBrush = SolidColor(Color.White),
+                keyboardOptions = KeyboardOptions(
+                    capitalization = capitalization,
+                    autoCorrectEnabled = false,
+                    imeAction = ImeAction.Done,
+                ),
+                keyboardActions = KeyboardActions(onDone = { onDone() }),
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
     }
 }
 

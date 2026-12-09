@@ -337,7 +337,7 @@ fun HomeScreen(
                             Column(Modifier.weight(1f)) {
                                 Text(dev.name, style = MaterialTheme.typography.titleMedium, fontSize = 15.sp)
                                 Text(
-                                    dev.lastSeen,
+                                    if (dev.isShared) "Shared TV · ${dev.lastSeen}" else dev.lastSeen,
                                     style = MaterialTheme.typography.bodyMedium,
                                     fontSize = 12.sp,
                                     color = if (dev.isOnline) TrustDropColors.Online else MaterialTheme.colorScheme.onSurfaceVariant,
