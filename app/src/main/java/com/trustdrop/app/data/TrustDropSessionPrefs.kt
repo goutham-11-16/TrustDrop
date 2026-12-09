@@ -5,7 +5,7 @@ import com.trustdrop.app.ui.theme.ThemeMode
 
 data class PersistedSession(
     val serverUrl: String = DEFAULT_BACKEND_URL,
-    val backupServerUrl: String = "",
+    val backupServerUrl: String = DEFAULT_BACKUP_BACKEND_URL,
     val authToken: String? = null,
     val refreshToken: String? = null,
     val userId: String? = null,
@@ -20,6 +20,7 @@ data class PersistedSession(
 
     companion object {
         const val DEFAULT_BACKEND_URL = "https://3000-agrfsfzpytccx5pfvelbqk77cu.instabox.tech"
+        const val DEFAULT_BACKUP_BACKEND_URL = "https://trustdrop-backend-three.vercel.app"
     }
 }
 
@@ -35,7 +36,10 @@ class TrustDropSessionPrefs(context: Context?) {
                 ?.trim()
                 ?.ifBlank { PersistedSession.DEFAULT_BACKEND_URL }
                 ?: PersistedSession.DEFAULT_BACKEND_URL,
-            backupServerUrl = prefs.getString("backup_server_url", "")?.trim().orEmpty(),
+            backupServerUrl = prefs.getString("backup_server_url", PersistedSession.DEFAULT_BACKUP_BACKEND_URL)
+                ?.trim()
+                ?.ifBlank { PersistedSession.DEFAULT_BACKUP_BACKEND_URL }
+                ?: PersistedSession.DEFAULT_BACKUP_BACKEND_URL,
             authToken = prefs.getString("auth_token", null),
             refreshToken = prefs.getString("refresh_token", null),
             userId = prefs.getString("user_id", null),

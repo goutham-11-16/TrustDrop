@@ -208,5 +208,5 @@ data class AppSettingsState(
     val defaultPermission: TransferPermission = TransferPermission.ASK_EVERY_TIME,
     val notificationsEnabled: Boolean = true,
     val backendUrl: String = "https://3000-agrfsfzpytccx5pfvelbqk77cu.instabox.tech",
-    val backupBackendUrl: String = "",
+    val backupBackendUrl: String = "https://trustdrop-backend-three.vercel.app",
 )
