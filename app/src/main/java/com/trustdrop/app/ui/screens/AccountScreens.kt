@@ -530,19 +530,23 @@ fun DeviceManagementScreen(
                     Spacer(Modifier.height(14.dp))
                     if (tvMode == 0) {
                         QrScannerPanel(
-                            prompt = "Scan the TrustDrop QR code shown on your Android TV screen",
-                            codePlaceholder = "TV pairing code or URI",
-                            primaryActionLabel = "Pair Scanned TV",
-                            quickSamples = listOf(
-                                "Pair \"$tvNameInput\"" to "trustdrop://pair-tv/${tvNameInput.trim().ifBlank { "Bedroom Android TV" }}",
-                            ),
+                            prompt = "Enter or scan the pairing token shown on your Android TV screen",
+                            codePlaceholder = "tvpair_... or trustdrop://pair-tv/...",
+                            primaryActionLabel = "Pair TV Device",
                             onPayloadDetected = { payload ->
-                                val cleanName = payload
-                                    .substringAfter("trustdrop://pair-tv/", payload)
-                                    .substringBefore("?")
+                                val raw = payload.trim()
+                                val token = when {
+                                    raw.startsWith("trustdrop://pair-tv/", ignoreCase = true) ->
+                                        raw.substringAfter("trustdrop://pair-tv/").substringBefore("?").trim()
+                                    raw.startsWith("tvpair_", ignoreCase = true) -> raw
+                                    else -> ""
+                                }
+                                val queryName = raw.substringAfter("name=", "")
+                                    .substringBefore("&")
                                     .replace("%20", " ")
-                                    .ifBlank { tvNameInput }
-                                store.pairSimulatedTv(cleanName)
+                                    .trim()
+                                val cleanName = queryName.ifBlank { tvNameInput }
+                                store.pairTv(cleanName, token.ifBlank { null })
                                 showTvPairDialog = false
                             },
                         )
@@ -558,16 +562,7 @@ fun DeviceManagementScreen(
                     }
                 }
             },
-            confirmButton = {
-                if (tvMode == 1) {
-                    TextButton(
-                        onClick = {
-                            store.pairSimulatedTv(tvNameInput)
-                            showTvPairDialog = false
-                        },
-                    ) { Text("Simulate Pair") }
-                }
-            },
+            confirmButton = {},
             dismissButton = { TextButton(onClick = { showTvPairDialog = false }) { Text("Close") } },
         )
     }
@@ -646,7 +641,6 @@ fun SecurityScreen(
 fun SettingsScreen(
     store: TrustDropStore,
     contentPadding: PaddingValues,
-    onPreviewOnboarding: () -> Unit,
 ) {
     var showServerDialog by remember { mutableStateOf(false) }
 
@@ -735,15 +729,8 @@ fun SettingsScreen(
                     icon = Icons.Rounded.DeleteOutline,
                     title = "Clear Transfer Cache",
                     subtitle = "Remove temporary chunk buffers",
-                    value = "12.4 MB",
+                    value = "Clear",
                     onClick = { store.showMessage("Temporary chunk cache cleared") },
-                )
-                GroupedDivider()
-                GroupedRow(
-                    icon = Icons.Rounded.Brightness4,
-                    title = "Preview Onboarding Flow",
-                    subtitle = "View animated mesh welcome & registration UI",
-                    onClick = onPreviewOnboarding,
                 )
                 GroupedDivider()
                 GroupedRow(

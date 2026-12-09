@@ -106,9 +106,6 @@ fun OnboardingScreen(
     modifier: Modifier = Modifier,
     initialBackendUrl: String = "http://127.0.0.1:3000",
     onBackendUrlChange: (String) -> Unit = {},
-    onPreview: (username: String, displayName: String, deviceName: String) -> Unit = { u, d, dev ->
-        onComplete(u, d, dev)
-    },
 ) {
     var page by rememberSaveable { mutableIntStateOf(0) }
     var username by rememberSaveable { mutableStateOf(initialUsername) }
@@ -174,7 +171,6 @@ fun OnboardingScreen(
                     when (current) {
                         0 -> WelcomeStep(
                             onContinue = { page = 1 },
-                            onSkip = { onPreview(username, displayName, deviceName) },
                         )
                         1 -> IdentityStep(
                             username = username,
@@ -215,7 +211,6 @@ fun OnboardingScreen(
 @Composable
 private fun ColumnScope.WelcomeStep(
     onContinue: () -> Unit,
-    onSkip: () -> Unit,
 ) {
     Spacer(Modifier.height(40.dp))
     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -259,9 +254,7 @@ private fun ColumnScope.WelcomeStep(
 
     Spacer(Modifier.weight(1f))
     OnboardingPillButton(label = "Create Account", primary = true, onClick = onContinue)
-    Spacer(Modifier.height(12.dp))
-    OnboardingPillButton(label = "Preview App Now", primary = false, onClick = onSkip)
-    Spacer(Modifier.height(12.dp))
+    Spacer(Modifier.height(16.dp))
 }
 
 @OptIn(ExperimentalLayoutApi::class)

@@ -133,13 +133,10 @@ private fun encodeQrMatrix(content: String): BitMatrix? {
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun QrScannerPanel(
-    prompt: String = "Align a TrustDrop peer or Android TV QR code inside the frame",
-    codePlaceholder: String = "TD-XXXX-XXX or trustdrop://...",
+    prompt: String = "Enter a TrustDrop QR link or invite code below",
+    codePlaceholder: String = "TD-XXXX-XXXX or trustdrop://...",
     primaryActionLabel: String = "Connect QR Payload",
-    quickSamples: List<Pair<String, String>> = listOf(
-        "Scan Peer (@nova_9120)" to "trustdrop://connect/usr_9120?u=@nova_9120",
-        "Scan Living Room TV" to "trustdrop://pair-tv/Living%20Room%20Android%20TV",
-    ),
+    quickSamples: List<Pair<String, String>> = emptyList(),
     onPayloadDetected: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -278,7 +275,7 @@ fun QrScannerPanel(
                 }
             }
 
-            // Center subtle reticle icon & tap-to-scan hint
+            // Center subtle reticle icon & scanner hint
             Column(
                 modifier = Modifier
                     .align(Alignment.Center)
@@ -293,7 +290,7 @@ fun QrScannerPanel(
                 )
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    text = "Tap frame to test scan",
+                    text = "Paste invite code or QR link below",
                     color = Color.White.copy(alpha = 0.72f),
                     fontSize = 11.sp,
                     textAlign = TextAlign.Center,

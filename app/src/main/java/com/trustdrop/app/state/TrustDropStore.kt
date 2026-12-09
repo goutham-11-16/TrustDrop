@@ -39,7 +39,6 @@ import kotlin.random.Random
 /**
  * Reactive application store bridging Jetpack Compose UI state with the TrustDrop
  * REST + WebSocket backend, Ed25519 device identity, and live chunked file transfer.
- * Falls back cleanly to offline preview mode when no backend session is active.
  */
 class TrustDropStore(
     private val scope: CoroutineScope,
@@ -61,7 +60,7 @@ class TrustDropStore(
         private set
 
     var backendStatusText by mutableStateOf(
-        if (initialPersisted.hasSession) "Connecting to backend…" else "Local preview mode",
+        if (initialPersisted.hasSession) "Connecting to backend…" else "Not signed in",
     )
         private set
 
@@ -71,16 +70,16 @@ class TrustDropStore(
     var refreshToken: String? by mutableStateOf(initialPersisted.refreshToken)
         private set
 
-    var currentDeviceId: String by mutableStateOf(initialPersisted.deviceId ?: "dev_phone_01")
+    var currentDeviceId: String by mutableStateOf(initialPersisted.deviceId ?: "")
         private set
 
     var userProfile by mutableStateOf(
         UserProfile(
-            userId = initialPersisted.userId ?: "td_usr_89a4f2c1",
+            userId = initialPersisted.userId ?: "",
             username = initialPersisted.username ?: generateRandomUsername(),
-            displayName = initialPersisted.displayName ?: "Goutham",
-            inviteCode = initialPersisted.inviteCode ?: "TD-4827-FOX",
-            createdAt = "Dec 2026",
+            displayName = initialPersisted.displayName ?: "TrustDrop User",
+            inviteCode = initialPersisted.inviteCode ?: "",
+            createdAt = "",
         ),
     )
         private set
@@ -95,67 +94,34 @@ class TrustDropStore(
         private set
 
     var myDevices by mutableStateOf(
-        if (initialPersisted.hasSession) {
-            listOf(
-                UserDevice(
-                    deviceId = currentDeviceId,
-                    name = Build.MODEL?.takeIf { it.isNotBlank() } ?: "My Android Phone",
-                    type = DeviceType.PHONE,
-                    isOnline = true,
-                    lastSeen = "Active now",
-                    registeredAt = "Today",
-                    publicKeyFingerprint = keyManager.getFingerprint(),
-                    isCurrentDevice = true,
-                ),
-            )
-        } else {
-            listOf(
-                UserDevice(
-                    deviceId = currentDeviceId,
-                    name = Build.MODEL?.takeIf { it.isNotBlank() } ?: "My Android Phone",
-                    type = DeviceType.PHONE,
-                    isOnline = true,
-                    lastSeen = "Active now",
-                    registeredAt = "Today",
-                    publicKeyFingerprint = keyManager.getFingerprint(),
-                    isCurrentDevice = true,
-                ),
-                UserDevice(
-                    deviceId = "dev_tv_01",
-                    name = "Living Room Android TV",
-                    type = DeviceType.ANDROID_TV,
-                    isOnline = true,
-                    lastSeen = "Online on LAN",
-                    registeredAt = "Nov 28",
-                    publicKeyFingerprint = "ED25519: 3B:18:C4:09:FA:62:8E:51",
-                ),
-                UserDevice(
-                    deviceId = "dev_desk_01",
-                    name = "ThinkPad Workstation",
-                    type = DeviceType.DESKTOP,
-                    isOnline = false,
-                    lastSeen = "2h ago",
-                    registeredAt = "Nov 14",
-                    publicKeyFingerprint = "ED25519: 7E:D1:55:2A:0C:93:1F:88",
-                ),
-            )
-        },
+        listOf(
+            UserDevice(
+                deviceId = currentDeviceId.ifBlank { "pending_device" },
+                name = Build.MODEL?.takeIf { it.isNotBlank() } ?: "My Android Phone",
+                type = DeviceType.PHONE,
+                isOnline = true,
+                lastSeen = "This device",
+                registeredAt = "Today",
+                publicKeyFingerprint = keyManager.getFingerprint(),
+                isCurrentDevice = true,
+            ),
+        ),
     )
         private set
 
-    var contacts by mutableStateOf(if (initialPersisted.hasSession) emptyList() else initialContacts())
+    var contacts by mutableStateOf(emptyList<TrustedContact>())
         private set
 
-    var groups by mutableStateOf(if (initialPersisted.hasSession) emptyList() else initialGroups())
+    var groups by mutableStateOf(emptyList<TrustGroup>())
         private set
 
-    var activeTransfers by mutableStateOf(if (initialPersisted.hasSession) emptyList() else initialActiveTransfers())
+    var activeTransfers by mutableStateOf(emptyList<ActiveTransfer>())
         private set
 
-    var transferHistory by mutableStateOf(if (initialPersisted.hasSession) emptyList() else initialHistory())
+    var transferHistory by mutableStateOf(emptyList<TransferHistoryItem>())
         private set
 
-    var notifications by mutableStateOf(if (initialPersisted.hasSession) emptyList() else initialNotifications())
+    var notifications by mutableStateOf(emptyList<AppNotification>())
         private set
 
     var pendingIncomingRequest by mutableStateOf<IncomingTransferRequest?>(null)
@@ -164,7 +130,6 @@ class TrustDropStore(
     var statusBanner by mutableStateOf<String?>(null)
         private set
 
-    private var tickerJob: Job? = null
     private var liveWs: WebSocket? = null
     private var reconnectJob: Job? = null
     private var reconnectAttempt: Int = 0
@@ -208,7 +173,6 @@ class TrustDropStore(
         TransferNotificationBridge.onCancelAllTransfers = {
             scope.launch(Dispatchers.Main) { cancelAllActiveTransfers() }
         }
-        startTransferTicker()
         if (initialPersisted.hasSession) {
             scope.launch {
                 resumeAuthenticatedSession()
@@ -286,7 +250,6 @@ class TrustDropStore(
                     username = userProfile.username,
                     displayName = userProfile.displayName,
                     currentDeviceName = myDevices.firstOrNull { it.isCurrentDevice }?.name ?: "My Android Phone",
-                    previewOnly = false,
                 )
             }
         }
@@ -302,8 +265,16 @@ class TrustDropStore(
         sessionPrefs.clearAuth()
         authToken = null
         refreshToken = null
+        currentDeviceId = ""
         isBackendConnected = false
         wsConnected = false
+        contacts = emptyList()
+        groups = emptyList()
+        activeTransfers = emptyList()
+        transferHistory = emptyList()
+        notifications = emptyList()
+        myDevices = myDevices.filter { it.isCurrentDevice }
+        userProfile = userProfile.copy(userId = "", inviteCode = "")
         backendStatusText = "Signed out"
         showOnboarding = true
     }
@@ -312,26 +283,14 @@ class TrustDropStore(
         username: String,
         displayName: String,
         currentDeviceName: String,
-        previewOnly: Boolean = false,
     ) {
         val cleanUser = normalizeUsername(username)
-        val cleanDisplay = displayName.trim().ifBlank { "Goutham" }
+        val cleanDisplay = displayName.trim().ifBlank { "TrustDrop User" }
         val cleanDevice = currentDeviceName.trim().ifBlank { "My Android Phone" }
 
         userProfile = userProfile.copy(username = cleanUser, displayName = cleanDisplay)
-        myDevices = myDevices.map {
-            if (it.isCurrentDevice) it.copy(name = cleanDevice) else it
-        }
+        myDevices = myDevices.filter { it.isCurrentDevice }.map { it.copy(name = cleanDevice) }
 
-        if (previewOnly) {
-            isBackendConnected = false
-            wsConnected = false
-            backendStatusText = "Local preview mode"
-            showOnboarding = false
-            return
-        }
-
-        // Clear mock sample data when entering a real account flow so fake contacts never appear
         contacts = emptyList()
         groups = emptyList()
         activeTransfers = emptyList()
@@ -931,10 +890,6 @@ class TrustDropStore(
         return ws.send(frame.toString())
     }
 
-    fun reopenOnboardingPreview() {
-        showOnboarding = true
-    }
-
     fun regenerateUsername(): String {
         val next = generateRandomUsername()
         userProfile = userProfile.copy(username = next)
@@ -1077,31 +1032,25 @@ class TrustDropStore(
         }
     }
 
-    fun pairSimulatedTv(tvName: String, pairToken: String? = null) {
-        val clean = tvName.trim().ifBlank { "Bedroom Android TV" }
-        if (isBackendConnected && !pairToken.isNullOrBlank()) {
-            val token = authToken ?: return
-            scope.launch {
-                runCatching { api.claimTvPair(settings.backendUrl, token, pairToken, clean) }
-                    .onSuccess { dev ->
-                        myDevices = myDevices + dev
-                        showMessage("${dev.name} paired via QR")
-                    }
-                    .onFailure { showMessage("TV QR claim failed: ${it.message}") }
-            }
+    fun pairTv(tvName: String, pairToken: String? = null) {
+        val clean = tvName.trim().ifBlank { "Android TV" }
+        val token = authToken
+        if (!isBackendConnected || token.isNullOrBlank()) {
+            showMessage("Connect to backend first to pair Android TV")
             return
         }
-        val newTv = UserDevice(
-            deviceId = "dev_tv_${Random.nextInt(100, 999)}",
-            name = clean,
-            type = DeviceType.ANDROID_TV,
-            isOnline = true,
-            lastSeen = "Paired via QR",
-            registeredAt = "Just now",
-            publicKeyFingerprint = "ED25519: ${randomHexPair()}:${randomHexPair()}:${randomHexPair()}:A4",
-        )
-        myDevices = myDevices + newTv
-        showMessage("$clean paired via QR")
+        if (pairToken.isNullOrBlank()) {
+            showMessage("Scan a valid TV pairing QR token (tvpair_...)")
+            return
+        }
+        scope.launch {
+            runCatching { api.claimTvPair(settings.backendUrl, token, pairToken, clean) }
+                .onSuccess { dev ->
+                    myDevices = myDevices + dev
+                    showMessage("${dev.name} paired via QR")
+                }
+                .onFailure { showMessage("TV QR claim failed: ${it.message}") }
+        }
     }
 
     fun updateContactNickname(contactId: String, nickname: String?) {
@@ -1215,53 +1164,21 @@ class TrustDropStore(
         val raw = usernameOrCode.trim()
         if (raw.isEmpty()) return
 
-        if (isBackendConnected) {
-            val token = authToken ?: return
-            scope.launch {
-                runCatching { api.sendContactRequest(settings.backendUrl, token, raw) }
-                    .onSuccess { newContact ->
-                        contacts = listOf(newContact) + contacts
-                        showMessage("Trust request sent to ${newContact.username}")
-                    }
-                    .onFailure { err ->
-                        showMessage(err.message ?: "Request failed")
-                    }
-            }
+        val token = authToken
+        if (!isBackendConnected || token.isNullOrBlank()) {
+            showMessage("Connect to backend in Settings before adding peers")
             return
         }
-
-        val handle = if (raw.startsWith("@")) raw else "@${raw.lowercase().replace(" ", "_")}"
-        val already = contacts.any { it.username.equals(handle, ignoreCase = true) }
-        if (already) {
-            showMessage("$handle is already connected")
-            return
+        scope.launch {
+            runCatching { api.sendContactRequest(settings.backendUrl, token, raw) }
+                .onSuccess { newContact ->
+                    contacts = listOf(newContact) + contacts
+                    showMessage("Trust request sent to ${newContact.username}")
+                }
+                .onFailure { err ->
+                    showMessage(err.message ?: "Request failed")
+                }
         }
-        val nameGuess = handle.removePrefix("@").substringBefore("_")
-            .replaceFirstChar { it.uppercase() }
-        val newContact = TrustedContact(
-            contactId = "c_${Random.nextInt(1000, 9999)}",
-            userId = "td_usr_${Random.nextInt(10000, 99999)}",
-            username = handle,
-            displayName = nameGuess,
-            nickname = null,
-            avatarColor = TrustDropColors.NeutralAvatarDark,
-            isFavourite = false,
-            status = ContactStatus.PENDING_OUTGOING,
-            permission = settings.defaultPermission,
-            devices = listOf(
-                UserDevice(
-                    deviceId = "d_${Random.nextInt(1000, 9999)}",
-                    name = "$nameGuess's Phone",
-                    type = DeviceType.PHONE,
-                    isOnline = true,
-                    lastSeen = "Online",
-                    registeredAt = "Today",
-                    publicKeyFingerprint = "ED25519: 4C:82:19:FA:10:2B",
-                ),
-            ),
-        )
-        contacts = listOf(newContact) + contacts
-        showMessage("Trust request sent to $handle")
     }
 
     fun handleScannedQrPayload(rawPayload: String) {
@@ -1279,27 +1196,11 @@ class TrustDropStore(
                     ?.replace("%20", " ")
                     ?.trim()
                 val isBackendToken = segment.startsWith("tvpair_", ignoreCase = true)
-                val tvName = nameParam?.takeIf { it.isNotBlank() }
-                    ?: if (segment.isBlank() || segment.startsWith("td_usr_", ignoreCase = true) || isBackendToken) {
-                        "Living Room Android TV"
-                    } else {
-                        segment.replace("%20", " ")
-                    }
-                pairSimulatedTv(tvName, pairToken = segment.takeIf { isBackendToken })
+                val tvName = nameParam?.takeIf { it.isNotBlank() } ?: "Android TV"
+                pairTv(tvName, pairToken = segment.takeIf { isBackendToken })
             }
-            raw.startsWith("trustdrop://connect/", ignoreCase = true) -> {
-                if (isBackendConnected) {
-                    sendFriendRequest(raw)
-                } else {
-                    val queryPart = raw.substringAfter("?", "")
-                    val uParam = queryPart.split("&")
-                        .firstOrNull { it.startsWith("u=", ignoreCase = true) }
-                        ?.substringAfter("=")
-                        ?.trim()
-                    val target = uParam?.takeIf { it.isNotEmpty() }
-                        ?: raw.substringAfter("trustdrop://connect/").substringBefore("?").trim()
-                    sendFriendRequest(target)
-                }
+            raw.startsWith("tvpair_", ignoreCase = true) -> {
+                pairTv("Android TV", pairToken = raw)
             }
             else -> sendFriendRequest(raw)
         }
@@ -1310,63 +1211,27 @@ class TrustDropStore(
         if (clean.isEmpty()) return
         val selectedContacts = contacts.filter { it.contactId in memberContactIds }
 
-        if (isBackendConnected) {
-            val token = authToken ?: return
-            scope.launch {
-                runCatching {
-                    api.createGroup(
-                        settings.backendUrl,
-                        token,
-                        clean,
-                        description.trim(),
-                        selectedContacts.map { it.userId },
-                    )
-                }.onSuccess { created ->
-                    groups = listOf(created) + groups
-                    showMessage("Group \"${created.name}\" created")
-                }.onFailure { err ->
-                    showMessage("Create group failed: ${err.message}")
-                }
-            }
+        val token = authToken
+        if (!isBackendConnected || token.isNullOrBlank()) {
+            showMessage("Connect to backend first to create groups")
             return
         }
-
-        val members = buildList {
-            add(
-                GroupMember(
-                    userId = userProfile.userId,
-                    name = "${userProfile.displayName} (You)",
-                    username = userProfile.username,
-                    avatarColor = TrustDropColors.Accent,
-                    role = GroupRole.OWNER,
-                    isOnline = true,
-                    deviceCount = myDevices.count { !it.isRevoked },
-                ),
-            )
-            selectedContacts.forEach { c ->
-                add(
-                    GroupMember(
-                        userId = c.userId,
-                        name = c.effectiveName,
-                        username = c.username,
-                        avatarColor = TrustDropColors.NeutralAvatarDark,
-                        role = GroupRole.MEMBER,
-                        isOnline = c.isOnline,
-                        deviceCount = c.devices.size,
-                    ),
+        scope.launch {
+            runCatching {
+                api.createGroup(
+                    settings.backendUrl,
+                    token,
+                    clean,
+                    description.trim(),
+                    selectedContacts.map { it.userId },
                 )
+            }.onSuccess { created ->
+                groups = listOf(created) + groups
+                showMessage("Group \"${created.name}\" created")
+            }.onFailure { err ->
+                showMessage("Create group failed: ${err.message}")
             }
         }
-        val group = TrustGroup(
-            groupId = "grp_${Random.nextInt(100, 999)}",
-            name = clean,
-            description = description.trim().ifBlank { "Trusted sharing group" },
-            accentColor = TrustDropColors.NeutralAvatarDark,
-            members = members,
-            createdAt = "Just now",
-        )
-        groups = listOf(group) + groups
-        showMessage("Group \"$clean\" created")
     }
 
     fun renameGroup(groupId: String, newName: String) {
@@ -1385,32 +1250,18 @@ class TrustDropStore(
     }
 
     fun addMemberToGroup(groupId: String, contact: TrustedContact) {
-        if (isBackendConnected) {
-            val token = authToken ?: return
-            scope.launch {
-                runCatching { api.addGroupMember(settings.backendUrl, token, groupId, contact.userId) }
-                    .onSuccess { updated ->
-                        groups = groups.map { if (it.groupId == groupId) updated else it }
-                        showMessage("${contact.effectiveName} added to group")
-                    }
-                    .onFailure { showMessage("Failed to add member: ${it.message}") }
-            }
+        val token = authToken
+        if (!isBackendConnected || token.isNullOrBlank()) {
+            showMessage("Connect to backend first to manage group members")
             return
         }
-        groups = groups.map { group ->
-            if (group.groupId != groupId) group
-            else if (group.members.any { it.userId == contact.userId }) group
-            else group.copy(
-                members = group.members + GroupMember(
-                    userId = contact.userId,
-                    name = contact.effectiveName,
-                    username = contact.username,
-                    avatarColor = TrustDropColors.NeutralAvatarDark,
-                    role = GroupRole.MEMBER,
-                    isOnline = contact.isOnline,
-                    deviceCount = contact.devices.size,
-                ),
-            )
+        scope.launch {
+            runCatching { api.addGroupMember(settings.backendUrl, token, groupId, contact.userId) }
+                .onSuccess { updated ->
+                    groups = groups.map { if (it.groupId == groupId) updated else it }
+                    showMessage("${contact.effectiveName} added to group")
+                }
+                .onFailure { showMessage("Failed to add member: ${it.message}") }
         }
     }
 
@@ -1448,48 +1299,24 @@ class TrustDropStore(
         path: TransferPath,
     ) {
         if (files.isEmpty()) return
-
-        if (isBackendConnected) {
-            if (!wsConnected) {
-                connectWebSocket()
-                showMessage("Reconnecting live channel… try sending again in a moment")
-                return
-            }
-            val targetDevice = resolveTargetDevice(recipientUsername, deviceName)
-            if (targetDevice == null) {
-                showMessage("No active target device found for $recipientName")
-                return
-            }
-            files.forEach { file ->
-                launchLiveFileSend(file, recipientName, recipientUsername, targetDevice, path)
-            }
-            showMessage("Sending ${files.size} file(s) to ${targetDevice.name}")
+        if (!isBackendConnected) {
+            showMessage("Connect to backend in Settings before sending files")
             return
         }
-
-        val newTransfers = files.map { file ->
-            val progress = 0.06f
-            ActiveTransfer(
-                transferId = "tx_${Random.nextInt(10000, 99999)}",
-                fileName = file.name,
-                fileSizeLabel = file.sizeLabel,
-                totalBytes = file.sizeBytes,
-                transferredBytes = (file.sizeBytes * progress).toLong(),
-                progress = progress,
-                speedLabel = if (path == TransferPath.LAN_DIRECT) "38.4 MB/s" else "14.2 MB/s",
-                etaLabel = computeEtaLabel(progress, path),
-                direction = TransferDirection.SENDING,
-                peerName = recipientName,
-                peerUsername = recipientUsername,
-                deviceName = deviceName,
-                path = path,
-                state = TransferState.TRANSFERRING,
-                sha256Preview = "e3b0c442...98fc1c14",
-            )
+        if (!wsConnected) {
+            connectWebSocket()
+            showMessage("Reconnecting live channel… try sending again in a moment")
+            return
         }
-        activeTransfers = newTransfers + activeTransfers
-        syncTransferNotification(force = true)
-        showMessage("Sending ${files.size} file(s) to $deviceName")
+        val targetDevice = resolveTargetDevice(recipientUsername, deviceName)
+        if (targetDevice == null) {
+            showMessage("No active target device found for $recipientName")
+            return
+        }
+        files.forEach { file ->
+            launchLiveFileSend(file, recipientName, recipientUsername, targetDevice, path)
+        }
+        showMessage("Sending ${files.size} file(s) to ${targetDevice.name}")
     }
 
     private fun resolveTargetDevice(recipientUsername: String, deviceName: String): UserDevice? {
@@ -1512,6 +1339,10 @@ class TrustDropStore(
         val txId = "tx_${System.currentTimeMillis()}_${Random.nextInt(100, 999)}"
         val job = scope.launch {
             val fileBytes = readFileBytes(file)
+            if (fileBytes == null) {
+                showMessage("Unable to read ${file.name} from device storage")
+                return@launch
+            }
             val hash = sha256Prefixed(fileBytes)
             val initial = ActiveTransfer(
                 transferId = txId,
@@ -1683,28 +1514,12 @@ class TrustDropStore(
         sendJobs[txId] = job
     }
 
-    private suspend fun readFileBytes(file: PickedFileItem): ByteArray = withContext(Dispatchers.IO) {
-        val uriStr = file.contentUri
-        val ctx = appContext
-        if (!uriStr.isNullOrBlank() && ctx != null) {
-            runCatching {
-                ctx.contentResolver.openInputStream(Uri.parse(uriStr))?.use { it.readBytes() }
-            }.getOrNull()?.let { return@withContext it }
-        }
-        // Fallback deterministic bytes when using sample quick-test items without a local URI
-        "TrustDrop sample payload for ${file.name} (${file.sizeLabel})".toByteArray(Charsets.UTF_8)
-    }
-
-    fun startSampleActiveTransfer() {
-        val sample = SamplePickerFiles[0]
-        val ownTarget = myDevices.firstOrNull { !it.isCurrentDevice && !it.isRevoked }
-        startSendTransfer(
-            files = listOf(sample),
-            recipientName = "My Devices",
-            recipientUsername = userProfile.username,
-            deviceName = ownTarget?.name ?: "Living Room Android TV",
-            path = TransferPath.LAN_DIRECT,
-        )
+    private suspend fun readFileBytes(file: PickedFileItem): ByteArray? = withContext(Dispatchers.IO) {
+        val uriStr = file.contentUri ?: return@withContext null
+        val ctx = appContext ?: return@withContext null
+        runCatching {
+            ctx.contentResolver.openInputStream(Uri.parse(uriStr))?.use { it.readBytes() }
+        }.getOrNull()
     }
 
     fun togglePauseTransfer(transferId: String) {
@@ -1856,56 +1671,16 @@ class TrustDropStore(
         notifications = listOf(item) + notifications
     }
 
-    fun triggerSimulatedIncomingRequest() {
-        val sender = contacts.firstOrNull { it.status == ContactStatus.ACCEPTED }
-        val req = IncomingTransferRequest(
-            requestId = "req_${Random.nextInt(100, 999)}",
-            senderName = sender?.effectiveName ?: "Ananya",
-            senderUsername = sender?.username ?: "@ananya_k",
-            senderDeviceName = sender?.devices?.firstOrNull()?.name ?: "Pixel 9 Pro",
-            fileName = "Capstone_Demo_Final_4K.mp4",
-            fileTypeLabel = "MP4 Video",
-            fileSizeLabel = "184.6 MB",
-            totalBytes = 193_567_000L,
-            path = TransferPath.LAN_DIRECT,
-            sha256Expected = "9f86d081884c...7a2b44e0",
-        )
-        pendingIncomingRequest = req
-        appContext?.let { ctx ->
-            TrustDropNotifications.postIncomingTransferNotification(ctx, req, settings.notificationsEnabled)
-        }
-    }
-
     fun acceptIncomingTransfer() {
         val req = pendingIncomingRequest ?: return
         pendingIncomingRequest = null
         appContext?.let { TrustDropNotifications.cancelIncomingTransferNotification(it) }
         val liveState = incomingStates[req.requestId]
-        if (liveState != null) {
-            beginReceivingSession(liveState)
-            showMessage("Receiving ${req.fileName}")
+        if (liveState == null) {
+            showMessage("Transfer offer is no longer active")
             return
         }
-        val progress = 0.08f
-        val tx = ActiveTransfer(
-            transferId = "tx_in_${Random.nextInt(1000, 9999)}",
-            fileName = req.fileName,
-            fileSizeLabel = req.fileSizeLabel,
-            totalBytes = req.totalBytes,
-            transferredBytes = (req.totalBytes * progress).toLong(),
-            progress = progress,
-            speedLabel = "42.1 MB/s",
-            etaLabel = computeEtaLabel(progress, req.path),
-            direction = TransferDirection.RECEIVING,
-            peerName = req.senderName,
-            peerUsername = req.senderUsername,
-            deviceName = req.senderDeviceName,
-            path = req.path,
-            state = TransferState.TRANSFERRING,
-            sha256Preview = req.sha256Expected,
-        )
-        activeTransfers = listOf(tx) + activeTransfers
-        syncTransferNotification(force = true)
+        beginReceivingSession(liveState)
         showMessage("Receiving ${req.fileName}")
     }
 
@@ -1926,76 +1701,6 @@ class TrustDropStore(
             val token = authToken ?: return
             scope.launch {
                 runCatching { api.markAllNotificationsRead(settings.backendUrl, token) }
-            }
-        }
-    }
-
-    private fun startTransferTicker() {
-        tickerJob?.cancel()
-        tickerJob = scope.launch(Dispatchers.Main) {
-            while (isActive) {
-                delay(1000L)
-                if (isBackendConnected) continue // Live transfers track real network progress
-                val current = activeTransfers
-                if (current.isEmpty()) continue
-                val completed = mutableListOf<ActiveTransfer>()
-                val nextList = current.mapNotNull { tx ->
-                    when (tx.state) {
-                        TransferState.TRANSFERRING -> {
-                            val step = if (tx.path == TransferPath.LAN_DIRECT) 0.035f else 0.022f
-                            val nextProgress = (tx.progress + step).coerceAtMost(1f)
-                            val nextBytes = (tx.totalBytes * nextProgress).toLong()
-                            if (nextProgress >= 1f) {
-                                tx.copy(
-                                    progress = 1f,
-                                    transferredBytes = tx.totalBytes,
-                                    state = TransferState.VERIFYING,
-                                    speedLabel = "SHA-256",
-                                    etaLabel = "Verifying…",
-                                )
-                            } else {
-                                tx.copy(
-                                    progress = nextProgress,
-                                    transferredBytes = nextBytes,
-                                    etaLabel = computeEtaLabel(nextProgress, tx.path),
-                                )
-                            }
-                        }
-                        TransferState.VERIFYING -> {
-                            completed.add(tx)
-                            null
-                        }
-                        else -> tx
-                    }
-                }
-                activeTransfers = nextList
-                syncTransferNotification()
-                if (completed.isNotEmpty()) {
-                    val newHistory = completed.map { tx ->
-                        TransferHistoryItem(
-                            transferId = tx.transferId,
-                            fileName = tx.fileName,
-                            fileSizeLabel = tx.fileSizeLabel,
-                            direction = tx.direction,
-                            peerName = tx.peerName,
-                            deviceName = tx.deviceName,
-                            path = tx.path,
-                            state = TransferState.COMPLETED,
-                            sha256Verified = true,
-                            timestamp = "Just now",
-                        )
-                    }
-                    transferHistory = newHistory + transferHistory
-                    completed.forEach { tx ->
-                        postEventOsNotification(
-                            transferId = tx.transferId,
-                            title = if (tx.direction == TransferDirection.SENDING) "Sent ${tx.fileName}" else "Received ${tx.fileName}",
-                            body = "${tx.peerName} (${tx.deviceName}) · SHA-256 verified",
-                            isError = false,
-                        )
-                    }
-                    syncTransferNotification(force = true)
-                }
             }
         }
     }
@@ -2042,14 +1747,6 @@ class TrustDropStore(
         private val Adjectives = listOf("swift", "blue", "silent", "lunar", "bright", "crisp", "amber", "nordic")
         private val Nouns = listOf("fox", "falcon", "tiger", "otter", "lynx", "raven", "cedar", "comet")
 
-        val SamplePickerFiles = listOf(
-            PickedFileItem("sf1", "Architecture_Deck_v3.pdf", 14_200_000L, "14.2 MB", FileCategory.DOCUMENT, "PDF"),
-            PickedFileItem("sf2", "Sunset_Drone_4K.mp4", 248_600_000L, "248.6 MB", FileCategory.VIDEO, "MP4"),
-            PickedFileItem("sf3", "Design_System_Assets.zip", 62_400_000L, "62.4 MB", FileCategory.ARCHIVE, "ZIP"),
-            PickedFileItem("sf4", "IMG_20261208_1942.jpg", 4_850_000L, "4.8 MB", FileCategory.IMAGE, "JPG"),
-            PickedFileItem("sf5", "TrustDrop_Release_v1.apk", 38_100_000L, "38.1 MB", FileCategory.ARCHIVE, "APK"),
-        )
-
         fun generateRandomUsername(): String {
             val adj = Adjectives.random()
             val noun = Nouns.random()
@@ -2061,182 +1758,5 @@ class TrustDropStore(
             val clean = raw.trim().lowercase().removePrefix("@").replace(Regex("[^a-z0-9_]"), "")
             return "@$clean"
         }
-
-        private fun randomHexPair(): String =
-            Random.nextInt(0, 256).toString(16).uppercase().padStart(2, '0')
     }
 }
-
-private fun initialContacts(): List<TrustedContact> = listOf(
-    TrustedContact(
-        contactId = "c_ananya",
-        userId = "td_usr_20481",
-        username = "@bluefalcon_1935",
-        displayName = "Ananya K",
-        nickname = "Design Partner",
-        avatarColor = TrustDropColors.NeutralAvatarDark,
-        isFavourite = true,
-        status = ContactStatus.ACCEPTED,
-        permission = TransferPermission.ALWAYS_ACCEPT,
-        devices = listOf(
-            UserDevice("cd_1", "Ananya's Pixel 9 Pro", DeviceType.PHONE, true, "Active now", "Nov 20", "ED25519: 8A:11:FE:40"),
-            UserDevice("cd_2", "Ananya's MacBook Air", DeviceType.DESKTOP, true, "Online", "Nov 22", "ED25519: 1C:77:09:B2"),
-        ),
-    ),
-    TrustedContact(
-        contactId = "c_rohan",
-        userId = "td_usr_44109",
-        username = "@silenttiger_8271",
-        displayName = "Rohan Verma",
-        nickname = "College Friend",
-        avatarColor = TrustDropColors.NeutralAvatarDark,
-        isFavourite = true,
-        status = ContactStatus.ACCEPTED,
-        permission = TransferPermission.ASK_EVERY_TIME,
-        devices = listOf(
-            UserDevice("cd_3", "OnePlus 13", DeviceType.PHONE, true, "Online on LAN", "Nov 18", "ED25519: 5D:A0:41:7C"),
-            UserDevice("cd_4", "Hostel Sony TV", DeviceType.ANDROID_TV, false, "Yesterday", "Nov 25", "ED25519: 22:91:DD:04"),
-        ),
-    ),
-    TrustedContact(
-        contactId = "c_meera",
-        userId = "td_usr_77312",
-        username = "@lunarlynx_6042",
-        displayName = "Meera Nair",
-        nickname = null,
-        avatarColor = TrustDropColors.NeutralAvatarDark,
-        isFavourite = false,
-        status = ContactStatus.ACCEPTED,
-        permission = TransferPermission.ALWAYS_ACCEPT,
-        devices = listOf(
-            UserDevice("cd_5", "Galaxy S25 Ultra", DeviceType.PHONE, false, "35m ago", "Dec 01", "ED25519: 6B:3E:8A:19"),
-        ),
-    ),
-    TrustedContact(
-        contactId = "c_karthik",
-        userId = "td_usr_91204",
-        username = "@amberraven_3319",
-        displayName = "Karthik Rao",
-        nickname = "Lab Lead",
-        avatarColor = TrustDropColors.NeutralAvatarDark,
-        isFavourite = false,
-        status = ContactStatus.PENDING_INCOMING,
-        permission = TransferPermission.ASK_EVERY_TIME,
-        devices = listOf(
-            UserDevice("cd_6", "Nothing Phone (3)", DeviceType.PHONE, true, "Online", "Today", "ED25519: F0:12:89:3B"),
-        ),
-    ),
-)
-
-private fun initialGroups(): List<TrustGroup> = listOf(
-    TrustGroup(
-        groupId = "grp_1",
-        name = "Project Team",
-        description = "Builds, APK drops & design assets",
-        accentColor = TrustDropColors.NeutralAvatarDark,
-        createdAt = "Nov 19",
-        members = listOf(
-            GroupMember("td_usr_89a4f2c1", "Goutham (You)", "@swiftfox_4827", TrustDropColors.Accent, GroupRole.OWNER, true, 3),
-            GroupMember("td_usr_20481", "Design Partner", "@bluefalcon_1935", TrustDropColors.NeutralAvatarDark, GroupRole.ADMIN, true, 2),
-            GroupMember("td_usr_44109", "College Friend", "@silenttiger_8271", TrustDropColors.NeutralAvatarDark, GroupRole.MEMBER, true, 2),
-            GroupMember("td_usr_77312", "Meera Nair", "@lunarlynx_6042", TrustDropColors.NeutralAvatarDark, GroupRole.MEMBER, false, 1),
-        ),
-    ),
-    TrustGroup(
-        groupId = "grp_2",
-        name = "Home Devices",
-        description = "Living room TV, phones & workstation",
-        accentColor = TrustDropColors.NeutralAvatarDark,
-        createdAt = "Nov 28",
-        members = listOf(
-            GroupMember("td_usr_89a4f2c1", "Goutham (You)", "@swiftfox_4827", TrustDropColors.Accent, GroupRole.OWNER, true, 3),
-        ),
-    ),
-)
-
-private fun initialActiveTransfers(): List<ActiveTransfer> = listOf(
-    ActiveTransfer(
-        transferId = "tx_init_1",
-        fileName = "Sprint_Review_Recording.mp4",
-        fileSizeLabel = "486.0 MB",
-        totalBytes = 509_607_936L,
-        transferredBytes = 112_113_745L,
-        progress = 0.22f,
-        speedLabel = "34.8 MB/s",
-        etaLabel = "0:22",
-        direction = TransferDirection.SENDING,
-        peerName = "Design Partner",
-        peerUsername = "@bluefalcon_1935",
-        deviceName = "Ananya's MacBook Air",
-        path = TransferPath.LAN_DIRECT,
-        state = TransferState.TRANSFERRING,
-        sha256Preview = "4a7d1ed4...c2e41b09",
-    ),
-)
-
-private fun initialHistory(): List<TransferHistoryItem> = listOf(
-    TransferHistoryItem(
-        transferId = "hist_1",
-        fileName = "Movie_Night_4K_HDR.mkv",
-        fileSizeLabel = "2.4 GB",
-        direction = TransferDirection.SENDING,
-        peerName = "My Devices",
-        deviceName = "Living Room Android TV",
-        path = TransferPath.LAN_DIRECT,
-        state = TransferState.COMPLETED,
-        sha256Verified = true,
-        timestamp = "Today, 20:14",
-    ),
-    TransferHistoryItem(
-        transferId = "hist_2",
-        fileName = "UI_Tokens_Figma_Export.zip",
-        fileSizeLabel = "48.3 MB",
-        direction = TransferDirection.RECEIVING,
-        peerName = "Design Partner",
-        deviceName = "Ananya's Pixel 9 Pro",
-        path = TransferPath.WEBRTC_P2P,
-        state = TransferState.COMPLETED,
-        sha256Verified = true,
-        timestamp = "Today, 17:42",
-    ),
-    TransferHistoryItem(
-        transferId = "hist_3",
-        fileName = "Lab_Report_Final.pdf",
-        fileSizeLabel = "6.1 MB",
-        direction = TransferDirection.SENDING,
-        peerName = "College Friend",
-        deviceName = "OnePlus 13",
-        path = TransferPath.TURN_RELAY,
-        state = TransferState.COMPLETED,
-        sha256Verified = true,
-        timestamp = "Yesterday",
-    ),
-)
-
-private fun initialNotifications(): List<AppNotification> = listOf(
-    AppNotification(
-        id = "n_1",
-        kind = NotificationKind.FRIEND_REQUEST,
-        title = "Device trust request from @amberraven_3319",
-        body = "Karthik Rao wants to connect and share files with you.",
-        timestamp = "5m ago",
-        unread = true,
-        relatedContactId = "c_karthik",
-    ),
-    AppNotification(
-        id = "n_2",
-        kind = NotificationKind.TRANSFER_DONE,
-        title = "Transfer verified (SHA-256)",
-        body = "Movie_Night_4K_HDR.mkv delivered to Living Room Android TV.",
-        timestamp = "1h ago",
-        unread = true,
-    ),
-    AppNotification(
-        id = "n_3",
-        kind = NotificationKind.DEVICE_ALERT,
-        title = "Device keypair active",
-        body = "Android Keystore identity verified for your primary phone.",
-        timestamp = "Today",
-        unread = false,
-    ),
-)

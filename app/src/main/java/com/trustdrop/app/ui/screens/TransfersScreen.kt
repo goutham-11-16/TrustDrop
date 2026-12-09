@@ -106,26 +106,14 @@ fun TransfersScreen(
                 subtitle = "${store.activeTransfers.size} active · ${store.transferHistory.size} history records",
             )
             Spacer(Modifier.height(10.dp))
-            Row(
-                modifier = Modifier.padding(horizontal = PAGE_GUTTER),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                Box(Modifier.weight(1f)) {
-                    PrimaryCapsuleButton(
-                        label = "Send Files",
-                        containerColor = TrustDropColors.Accent,
-                        contentColor = Color.White,
-                        onClick = onOpenSendFile,
-                        leading = { Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp)) },
-                    )
-                }
-                Box(Modifier.weight(1f)) {
-                    SecondaryCapsuleButton(
-                        label = "Test Incoming",
-                        onClick = { store.triggerSimulatedIncomingRequest() },
-                        leading = { Icon(Icons.Rounded.NotificationsActive, contentDescription = null, modifier = Modifier.size(16.dp)) },
-                    )
-                }
+            Box(Modifier.padding(horizontal = PAGE_GUTTER)) {
+                PrimaryCapsuleButton(
+                    label = "Send Files",
+                    containerColor = TrustDropColors.Accent,
+                    contentColor = Color.White,
+                    onClick = onOpenSendFile,
+                    leading = { Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp)) },
+                )
             }
             Spacer(Modifier.height(14.dp))
             PillSegmentedControl(
@@ -143,16 +131,8 @@ fun TransfersScreen(
                     EmptyStateCard(
                         icon = Icons.Rounded.SwapVert,
                         title = "No active transfers",
-                        description = "Send a file or start a simulated transfer below to test ETA, Pause, Resume & Cancel.",
+                        description = "Tap Send Files above to pick real files and send to a trusted contact or device.",
                     )
-                    Spacer(Modifier.height(12.dp))
-                    Box(Modifier.padding(horizontal = PAGE_GUTTER)) {
-                        SecondaryCapsuleButton(
-                            label = "Start Sample Transfer",
-                            onClick = { store.startSampleActiveTransfer() },
-                            leading = { Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp)) },
-                        )
-                    }
                 }
             } else {
                 item {
@@ -450,8 +430,8 @@ fun SendFileScreen(
 ) {
     val context = LocalContext.current
     var categoryIndex by remember { mutableIntStateOf(0) }
-    var availableFiles by remember { mutableStateOf(TrustDropStore.SamplePickerFiles) }
-    var selectedFileIds by remember { mutableStateOf(setOf(TrustDropStore.SamplePickerFiles.first().id)) }
+    var availableFiles by remember { mutableStateOf(emptyList<PickedFileItem>()) }
+    var selectedFileIds by remember { mutableStateOf(emptySet<String>()) }
     var selectedPath by remember {
         mutableStateOf(
             if (store.settings.preferLanDirect) TransferPath.LAN_DIRECT else TransferPath.WEBRTC_P2P,
@@ -531,9 +511,19 @@ fun SendFileScreen(
 
         item {
             Spacer(Modifier.height(14.dp))
-            SectionHeader(title = "Selected & Quick Sample Files")
-            GroupedCard {
-                shownFiles.forEachIndexed { idx, file ->
+            SectionHeader(title = "Selected Files")
+            if (shownFiles.isEmpty()) {
+                GroupedCard {
+                    Text(
+                        text = "No files selected yet. Tap Pick Files from Device Storage above.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(16.dp),
+                    )
+                }
+            } else {
+                GroupedCard {
+                    shownFiles.forEachIndexed { idx, file ->
                     if (idx > 0) GroupedDivider()
                     val selected = file.id in selectedFileIds
                     Row(
@@ -575,6 +565,7 @@ fun SendFileScreen(
                         )
                     }
                 }
+            }
             }
         }
 

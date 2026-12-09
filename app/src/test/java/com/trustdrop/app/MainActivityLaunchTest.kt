@@ -9,7 +9,9 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.test.performTextInput
 import com.trustdrop.app.state.TrustDropStore
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -24,7 +26,7 @@ class MainActivityLaunchTest {
     val composeTestRule = createComposeRule()
 
     @Test
-    fun previewAppNowTransitionsAndNavigatesWithoutCrashing() {
+    fun onboardingDoesNotExposePreviewModeAndNavigatesProductScreensCleanly() {
         composeTestRule.mainClock.autoAdvance = false
         composeTestRule.setContent {
             val scope = rememberCoroutineScope()
@@ -32,34 +34,8 @@ class MainActivityLaunchTest {
             TrustDropRoot(store = store)
         }
         composeTestRule.mainClock.advanceTimeBy(100)
-        composeTestRule.onNodeWithText("Preview App Now").performClick()
-        repeat(10) { composeTestRule.mainClock.advanceTimeBy(50) }
+        assertTrue(composeTestRule.onAllNodesWithText("Preview App Now").fetchSemanticsNodes().isEmpty())
 
-        assert(composeTestRule.onAllNodesWithText("Trusted Online").fetchSemanticsNodes().isNotEmpty())
-
-        composeTestRule.onNodeWithText("Devices").performClick()
-        repeat(6) { composeTestRule.mainClock.advanceTimeBy(50) }
-        assert(composeTestRule.onAllNodesWithText("Design Partner").fetchSemanticsNodes().isNotEmpty())
-
-        composeTestRule.onNodeWithText("Groups").performClick()
-        repeat(6) { composeTestRule.mainClock.advanceTimeBy(50) }
-        assert(composeTestRule.onAllNodesWithText("Project Team").fetchSemanticsNodes().isNotEmpty())
-
-        composeTestRule.onNodeWithText("Transfers").performClick()
-        repeat(6) { composeTestRule.mainClock.advanceTimeBy(50) }
-        assert(composeTestRule.onAllNodesWithText("Send Files").fetchSemanticsNodes().isNotEmpty())
-        assert(composeTestRule.onAllNodesWithText("Pause").fetchSemanticsNodes().isNotEmpty())
-    }
-
-    @Test
-    fun fullOnboardingFlowTransitionsWithoutCrashing() {
-        composeTestRule.mainClock.autoAdvance = false
-        composeTestRule.setContent {
-            val scope = rememberCoroutineScope()
-            val store = remember { TrustDropStore(scope) }
-            TrustDropRoot(store = store)
-        }
-        composeTestRule.mainClock.advanceTimeBy(100)
         composeTestRule.onNodeWithText("Create Account").performClick()
         repeat(12) { composeTestRule.mainClock.advanceTimeBy(50) }
 
@@ -69,11 +45,25 @@ class MainActivityLaunchTest {
         composeTestRule.onNodeWithText("Enter TrustDrop").performClick()
         repeat(12) { composeTestRule.mainClock.advanceTimeBy(50) }
 
-        assert(composeTestRule.onAllNodesWithText("Trusted Online").fetchSemanticsNodes().isNotEmpty())
+        assertTrue(composeTestRule.onAllNodesWithText("Trusted Online").fetchSemanticsNodes().isNotEmpty())
+        assertTrue(composeTestRule.onAllNodesWithText("Design Partner").fetchSemanticsNodes().isEmpty())
+
+        composeTestRule.onNodeWithText("Devices").performClick()
+        repeat(6) { composeTestRule.mainClock.advanceTimeBy(50) }
+
+        composeTestRule.onNodeWithText("Groups").performClick()
+        repeat(6) { composeTestRule.mainClock.advanceTimeBy(50) }
+        assertTrue(composeTestRule.onAllNodesWithText("Project Team").fetchSemanticsNodes().isEmpty())
+
+        composeTestRule.onNodeWithText("Transfers").performClick()
+        repeat(6) { composeTestRule.mainClock.advanceTimeBy(50) }
+        assertTrue(composeTestRule.onAllNodesWithText("Send Files").fetchSemanticsNodes().isNotEmpty())
+        assertTrue(composeTestRule.onAllNodesWithText("Test Incoming").fetchSemanticsNodes().isEmpty())
+        assertTrue(composeTestRule.onAllNodesWithText("Start Sample Transfer").fetchSemanticsNodes().isEmpty())
     }
 
     @Test
-    fun qrSheetAndScanQrFlowWorkWithoutCrashing() {
+    fun qrSheetAndManualPayloadFlowWorkInProductMode() {
         composeTestRule.mainClock.autoAdvance = false
         composeTestRule.setContent {
             val scope = rememberCoroutineScope()
@@ -81,20 +71,25 @@ class MainActivityLaunchTest {
             TrustDropRoot(store = store)
         }
         composeTestRule.mainClock.advanceTimeBy(100)
-        composeTestRule.onNodeWithText("Preview App Now").performClick()
-        repeat(10) { composeTestRule.mainClock.advanceTimeBy(50) }
+        composeTestRule.onNodeWithText("Create Account").performClick()
+        repeat(12) { composeTestRule.mainClock.advanceTimeBy(50) }
+        composeTestRule.onNodeWithText("Continue").performClick()
+        repeat(12) { composeTestRule.mainClock.advanceTimeBy(50) }
+        composeTestRule.onNodeWithText("Enter TrustDrop").performClick()
+        repeat(12) { composeTestRule.mainClock.advanceTimeBy(50) }
 
         composeTestRule.onNodeWithContentDescription("My QR Code").performClick()
         repeat(10) { composeTestRule.mainClock.advanceTimeBy(50) }
-        assert(composeTestRule.onAllNodesWithText("My QR").fetchSemanticsNodes().isNotEmpty())
-        assert(composeTestRule.onAllNodesWithText("Scan QR").fetchSemanticsNodes().isNotEmpty())
+        assertTrue(composeTestRule.onAllNodesWithText("My QR").fetchSemanticsNodes().isNotEmpty())
+        assertTrue(composeTestRule.onAllNodesWithText("Scan QR").fetchSemanticsNodes().isNotEmpty())
 
         composeTestRule.onNodeWithText("Scan QR").performSemanticsAction(SemanticsActions.OnClick)
         repeat(10) { composeTestRule.mainClock.advanceTimeBy(50) }
-        assert(composeTestRule.onAllNodesWithText("SCANNER READY").fetchSemanticsNodes().isNotEmpty())
+        assertTrue(composeTestRule.onAllNodesWithText("SCANNER READY").fetchSemanticsNodes().isNotEmpty())
+        assertTrue(composeTestRule.onAllNodesWithText("Scan Peer (@nova_9120)").fetchSemanticsNodes().isEmpty())
 
-        composeTestRule.onNodeWithText("Scan Peer (@nova_9120)").performSemanticsAction(SemanticsActions.OnClick)
+        composeTestRule.onNodeWithText("Or enter QR link / invite code").performTextInput("TD-REAL-1234")
+        composeTestRule.onNodeWithText("Connect QR Payload").performClick()
         repeat(10) { composeTestRule.mainClock.advanceTimeBy(50) }
-        assert(composeTestRule.onAllNodesWithText("Trust request sent to @nova_9120").fetchSemanticsNodes().isNotEmpty())
     }
 }

@@ -155,8 +155,7 @@ fun TrustDropRoot(store: TrustDropStore) {
                 onBackendUrlChange = store::updateBackendUrl,
                 onCheckUsername = store::isUsernameAvailable,
                 onGenerateUsername = store::regenerateUsername,
-                onComplete = { u, d, dev -> store.completeOnboarding(u, d, dev, previewOnly = false) },
-                onPreview = { u, d, dev -> store.completeOnboarding(u, d, dev, previewOnly = true) },
+                onComplete = { u, d, dev -> store.completeOnboarding(u, d, dev) },
             )
         } else {
             TrustDropShell(store = store)
@@ -435,7 +434,6 @@ fun TrustDropShell(store: TrustDropStore) {
                         AppRoute.Settings -> SettingsScreen(
                             store = store,
                             contentPadding = contentPadding,
-                            onPreviewOnboarding = { store.reopenOnboardingPreview() },
                         )
                     }
                 }

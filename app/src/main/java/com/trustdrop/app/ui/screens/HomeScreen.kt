@@ -304,54 +304,65 @@ fun HomeScreen(
                 actionLabel = "Manage",
                 onAction = onOpenDevices,
             )
-            GroupedCard {
-                myOnlineDevices.forEachIndexed { idx, dev ->
-                    if (idx > 0) GroupedDivider()
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { onSendToMyDevice(dev) }
-                            .padding(horizontal = 14.dp, vertical = 13.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Box(
+            if (myOnlineDevices.isEmpty()) {
+                GroupedCard {
+                    Text(
+                        text = "No other devices paired yet. Tap Manage to pair an Android TV or second device.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(16.dp),
+                    )
+                }
+            } else {
+                GroupedCard {
+                    myOnlineDevices.forEachIndexed { idx, dev ->
+                        if (idx > 0) GroupedDivider()
+                        Row(
                             modifier = Modifier
-                                .size(38.dp)
-                                .clip(RoundedCornerShape(11.dp))
-                                .background(MaterialTheme.colorScheme.surfaceContainerHigh),
-                            contentAlignment = Alignment.Center,
+                                .fillMaxWidth()
+                                .clickable { onSendToMyDevice(dev) }
+                                .padding(horizontal = 14.dp, vertical = 13.dp),
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Icon(
-                                imageVector = when (dev.type) {
-                                    DeviceType.PHONE -> Icons.Rounded.PhoneAndroid
-                                    DeviceType.ANDROID_TV -> Icons.Rounded.Tv
-                                    DeviceType.DESKTOP -> Icons.Rounded.Computer
-                                },
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.onBackground,
-                                modifier = Modifier.size(20.dp),
-                            )
-                        }
-                        Spacer(Modifier.width(12.dp))
-                        Column(Modifier.weight(1f)) {
-                            Text(dev.name, style = MaterialTheme.typography.titleMedium, fontSize = 15.sp)
-                            Text(
-                                dev.lastSeen,
-                                style = MaterialTheme.typography.bodyMedium,
-                                fontSize = 12.sp,
-                                color = if (dev.isOnline) TrustDropColors.Online else MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                        Box(
-                            modifier = Modifier
-                                .clip(CircleShape)
-                                .background(MaterialTheme.colorScheme.surfaceContainerHigh)
-                                .padding(horizontal = 12.dp, vertical = 6.dp),
-                        ) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = null, modifier = Modifier.size(14.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("Drop", style = MaterialTheme.typography.labelMedium)
+                            Box(
+                                modifier = Modifier
+                                    .size(38.dp)
+                                    .clip(RoundedCornerShape(11.dp))
+                                    .background(MaterialTheme.colorScheme.surfaceContainerHigh),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    imageVector = when (dev.type) {
+                                        DeviceType.PHONE -> Icons.Rounded.PhoneAndroid
+                                        DeviceType.ANDROID_TV -> Icons.Rounded.Tv
+                                        DeviceType.DESKTOP -> Icons.Rounded.Computer
+                                    },
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onBackground,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                            }
+                            Spacer(Modifier.width(12.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text(dev.name, style = MaterialTheme.typography.titleMedium, fontSize = 15.sp)
+                                Text(
+                                    dev.lastSeen,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontSize = 12.sp,
+                                    color = if (dev.isOnline) TrustDropColors.Online else MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = null, modifier = Modifier.size(14.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Drop", style = MaterialTheme.typography.labelMedium)
+                                }
                             }
                         }
                     }
@@ -411,48 +422,59 @@ fun HomeScreen(
             Spacer(Modifier.height(18.dp))
             SectionHeader(
                 title = "Recent Activity",
-                actionLabel = "Test Incoming",
-                onAction = { store.triggerSimulatedIncomingRequest() },
+                actionLabel = "View all",
+                onAction = onOpenTransfers,
             )
-            GroupedCard {
-                store.transferHistory.take(3).forEachIndexed { idx, item ->
-                    if (idx > 0) GroupedDivider()
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable(onClick = onOpenTransfers)
-                            .padding(horizontal = 14.dp, vertical = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Verified,
-                            contentDescription = null,
-                            tint = if (item.sha256Verified) TrustDropColors.TransferSuccess else MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(20.dp),
-                        )
-                        Spacer(Modifier.width(12.dp))
-                        Column(Modifier.weight(1f)) {
-                            Text(
-                                item.fileName,
-                                style = MaterialTheme.typography.titleMedium,
-                                fontSize = 14.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
+            if (store.transferHistory.isEmpty()) {
+                GroupedCard {
+                    Text(
+                        text = "No transfer history yet.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(16.dp),
+                    )
+                }
+            } else {
+                GroupedCard {
+                    store.transferHistory.take(3).forEachIndexed { idx, item ->
+                        if (idx > 0) GroupedDivider()
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable(onClick = onOpenTransfers)
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Verified,
+                                contentDescription = null,
+                                tint = if (item.sha256Verified) TrustDropColors.TransferSuccess else MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(20.dp),
                             )
+                            Spacer(Modifier.width(12.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    item.fileName,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontSize = 14.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    "${item.peerName} (${item.deviceName}) · ${item.fileSizeLabel}",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontSize = 12.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
                             Text(
-                                "${item.peerName} (${item.deviceName}) · ${item.fileSizeLabel}",
-                                style = MaterialTheme.typography.bodyMedium,
-                                fontSize = 12.sp,
+                                item.timestamp,
+                                style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
                             )
                         }
-                        Text(
-                            item.timestamp,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
                     }
                 }
             }
