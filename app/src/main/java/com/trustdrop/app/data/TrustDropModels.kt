@@ -163,6 +163,7 @@ data class TransferHistoryItem(
     val state: TransferState,
     val sha256Verified: Boolean,
     val timestamp: String,
+    val localUri: String? = null,
 )
 
 data class IncomingTransferRequest(

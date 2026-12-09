@@ -36,6 +36,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Devices
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Groups
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.SwapVert
@@ -45,6 +46,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -58,7 +60,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.trustdrop.app.notifications.TransferNotificationBridge
 import com.trustdrop.app.notifications.TrustDropNotifications
 import com.trustdrop.app.state.TrustDropStore
@@ -201,9 +207,22 @@ fun TrustDropShell(store: TrustDropStore) {
         backStack.removeAt(backStack.lastIndex)
     }
 
-    LaunchedEffect(store.statusBanner) {
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                store.onAppResumed()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
+    LaunchedEffect(store.statusBanner, store.statusBannerIsError) {
         if (store.statusBanner != null) {
-            delay(2600L)
+            delay(if (store.statusBannerIsError) 3800L else 2600L)
             store.dismissStatusBanner()
         }
     }
@@ -334,12 +353,20 @@ fun TrustDropShell(store: TrustDropStore) {
                                     store = store,
                                     contentPadding = contentPadding,
                                     onOpenSendFile = {
-                                        val firstContact = store.contacts.firstOrNull { it.status == com.trustdrop.app.data.ContactStatus.ACCEPTED }
+                                        val firstContact = store.contacts.firstOrNull {
+                                            it.status == com.trustdrop.app.data.ContactStatus.ACCEPTED && it.devices.isNotEmpty()
+                                        } ?: store.contacts.firstOrNull {
+                                            it.status == com.trustdrop.app.data.ContactStatus.ACCEPTED
+                                        }
+                                        val ownOther = store.myDevices.firstOrNull { !it.isCurrentDevice && !it.isRevoked }
                                         push(
                                             AppRoute.SendFile(
                                                 recipientName = firstContact?.effectiveName ?: "My Devices",
                                                 recipientUsername = firstContact?.username ?: store.userProfile.username,
-                                                deviceName = firstContact?.devices?.firstOrNull()?.name ?: "Living Room Android TV",
+                                                deviceName = firstContact?.devices?.firstOrNull { it.isOnline }?.name
+                                                    ?: firstContact?.devices?.firstOrNull()?.name
+                                                    ?: ownOther?.name
+                                                    ?: "No Paired Device",
                                             ),
                                         )
                                     },
@@ -481,6 +508,7 @@ fun TrustDropShell(store: TrustDropStore) {
                         .padding(bottom = bottomPadding + 8.dp, start = PAGE_GUTTER, end = PAGE_GUTTER),
                 ) {
                     store.statusBanner?.let { msg ->
+                        val isError = store.statusBannerIsError
                         Row(
                             modifier = Modifier
                                 .liquidGlass(CircleShape)
@@ -489,13 +517,19 @@ fun TrustDropShell(store: TrustDropStore) {
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Icon(
-                                Icons.Rounded.CheckCircle,
+                                imageVector = if (isError) Icons.Rounded.ErrorOutline else Icons.Rounded.CheckCircle,
                                 contentDescription = null,
-                                tint = TrustDropColors.Online,
+                                tint = if (isError) TrustDropColors.Error else TrustDropColors.Online,
                                 modifier = Modifier.size(16.dp),
                             )
                             Spacer(Modifier.width(8.dp))
-                            Text(msg, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onBackground)
+                            Text(
+                                text = msg,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onBackground,
+                                maxLines = 3,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                         }
                     }
                 }

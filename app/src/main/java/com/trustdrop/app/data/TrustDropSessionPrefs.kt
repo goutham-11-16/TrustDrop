@@ -92,4 +92,31 @@ class TrustDropSessionPrefs(context: Context?) {
             ?.remove("device_id")
             ?.apply()
     }
+
+    fun saveHistoryUri(transferId: String, uriString: String) {
+        val p = prefs ?: return
+        if (transferId.isBlank() || uriString.isBlank()) return
+        val existing = runCatching {
+            org.json.JSONObject(p.getString("history_uris_json", "{}") ?: "{}")
+        }.getOrElse { org.json.JSONObject() }
+        existing.put(transferId, uriString)
+        // Keep map bounded to latest 150 entries
+        while (existing.length() > 150) {
+            val firstKey = existing.keys().asSequence().firstOrNull() ?: break
+            existing.remove(firstKey)
+        }
+        p.edit().putString("history_uris_json", existing.toString()).apply()
+    }
+
+    fun getHistoryUriMap(): Map<String, String> {
+        val p = prefs ?: return emptyMap()
+        val raw = p.getString("history_uris_json", null) ?: return emptyMap()
+        val obj = runCatching { org.json.JSONObject(raw) }.getOrNull() ?: return emptyMap()
+        val out = LinkedHashMap<String, String>()
+        obj.keys().forEach { k ->
+            val v = obj.optString(k)
+            if (k.isNotBlank() && v.isNotBlank()) out[k] = v
+        }
+        return out
+    }
 }

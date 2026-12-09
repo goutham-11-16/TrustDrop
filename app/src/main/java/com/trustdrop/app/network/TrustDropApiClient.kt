@@ -114,7 +114,15 @@ class TrustDropApiClient {
                 if (raw.isBlank()) JSONObject() else JSONObject(raw)
             }.getOrElse { JSONObject() }
             if (!resp.isSuccessful) {
-                val msg = obj.optString("error").ifBlank { "HTTP ${resp.code}" }
+                val parsedErr = obj.optString("error").trim()
+                val msg = when {
+                    parsedErr.isNotEmpty() && !parsedErr.equals("something went wrong", ignoreCase = true) -> parsedErr
+                    resp.code == 401 -> "Session expired — refreshing credentials"
+                    resp.code == 429 -> "Too many requests — please wait a moment"
+                    resp.code == 502 || resp.code == 503 || resp.code == 504 ->
+                        "Server is waking up or temporarily unavailable (HTTP ${resp.code})"
+                    else -> "Server request failed (HTTP ${resp.code})"
+                }
                 throw ApiException(resp.code, msg)
             }
             obj

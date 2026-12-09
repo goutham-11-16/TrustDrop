@@ -1,5 +1,6 @@
 package com.trustdrop.app.ui.screens
 
+import android.content.Intent
 import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -16,6 +17,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -26,6 +28,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Archive
 import androidx.compose.material.icons.rounded.ArrowDownward
@@ -83,6 +86,7 @@ import com.trustdrop.app.ui.components.SecondaryCapsuleButton
 import com.trustdrop.app.ui.components.SectionHeader
 import com.trustdrop.app.ui.components.StatusBadgePill
 import com.trustdrop.app.ui.components.bouncyPress
+import com.trustdrop.app.ui.components.frostedGlassCard
 import com.trustdrop.app.ui.theme.TrustDropColors
 import kotlin.random.Random
 
@@ -180,7 +184,10 @@ fun TransfersScreen(
                     GroupedCard {
                         filteredHistory.forEachIndexed { idx, item ->
                             if (idx > 0) GroupedDivider()
-                            HistoryRow(item)
+                            HistoryRow(
+                                item = item,
+                                onClick = { store.openHistoryFile(item) },
+                            )
                         }
                     }
                 }
@@ -371,10 +378,14 @@ private fun TransferStat(
 }
 
 @Composable
-private fun HistoryRow(item: TransferHistoryItem) {
+private fun HistoryRow(
+    item: TransferHistoryItem,
+    onClick: () -> Unit,
+) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .clickable(onClick = onClick)
             .padding(horizontal = 14.dp, vertical = 13.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -410,6 +421,13 @@ private fun HistoryRow(item: TransferHistoryItem) {
                     Icon(Icons.Rounded.Verified, contentDescription = null, tint = TrustDropColors.TransferSuccess, modifier = Modifier.size(13.dp))
                     Spacer(Modifier.width(3.dp))
                     Text("SHA-256", style = MaterialTheme.typography.labelSmall, color = TrustDropColors.TransferSuccess)
+                    Spacer(Modifier.width(5.dp))
+                    Icon(
+                        Icons.AutoMirrored.Rounded.OpenInNew,
+                        contentDescription = "Open file",
+                        tint = TrustDropColors.AccentSoft,
+                        modifier = Modifier.size(13.dp),
+                    )
                 }
             } else {
                 StatusBadgePill(item.state.label, TrustDropColors.Error)
@@ -443,6 +461,9 @@ fun SendFileScreen(
     ) { uris: List<Uri> ->
         if (uris.isNotEmpty()) {
             val picked = uris.mapIndexed { idx, uri ->
+                runCatching {
+                    context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
                 val cursor = context.contentResolver.query(uri, null, null, null, null)
                 var name = "Selected_File_${idx + 1}"
                 var size = 1_200_000L
@@ -492,13 +513,50 @@ fun SendFileScreen(
                 title = "Send Files",
                 subtitle = "Recipient: $initialRecipientName ($initialDeviceName)",
             )
-            Spacer(Modifier.height(10.dp))
+            Spacer(Modifier.height(12.dp))
             Box(Modifier.padding(horizontal = PAGE_GUTTER)) {
-                SecondaryCapsuleButton(
-                    label = "Pick Files from Device Storage",
-                    onClick = { openDocsLauncher.launch(arrayOf("*/*")) },
-                    leading = { Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp)) },
-                )
+                val heroShape = RoundedCornerShape(22.dp)
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .defaultMinSize(minHeight = if (availableFiles.isEmpty()) 144.dp else 104.dp)
+                        .bouncyPress(onClick = { openDocsLauncher.launch(arrayOf("*/*")) })
+                        .frostedGlassCard(shape = heroShape, accentGlow = TrustDropColors.Accent)
+                        .border(1.2.dp, TrustDropColors.AccentSoft.copy(alpha = 0.45f), heroShape)
+                        .padding(horizontal = 20.dp, vertical = 20.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(52.dp)
+                            .clip(CircleShape)
+                            .background(TrustDropColors.Accent.copy(alpha = 0.22f)),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.FolderOpen,
+                            contentDescription = null,
+                            tint = TrustDropColors.AccentSoft,
+                            modifier = Modifier.size(28.dp),
+                        )
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    Text(
+                        text = if (availableFiles.isEmpty()) "Pick Files from Device Storage" else "Add More Files from Device Storage",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.W700,
+                        fontSize = 17.sp,
+                        color = MaterialTheme.colorScheme.onBackground,
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = "Browse photos, videos, PDFs, APKs, or any folder",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
             }
             Spacer(Modifier.height(14.dp))
             PillSegmentedControl(

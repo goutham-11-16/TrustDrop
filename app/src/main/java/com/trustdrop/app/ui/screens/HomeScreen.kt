@@ -29,7 +29,6 @@ import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.PersonAdd
 import androidx.compose.material.icons.rounded.PhoneAndroid
-import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.Tv
 import androidx.compose.material.icons.rounded.Verified
@@ -52,6 +51,7 @@ import androidx.compose.ui.unit.sp
 import com.trustdrop.app.data.ContactStatus
 import com.trustdrop.app.data.DeviceType
 import com.trustdrop.app.data.TransferDirection
+import com.trustdrop.app.data.TransferState
 import com.trustdrop.app.data.TrustedContact
 import com.trustdrop.app.data.UserDevice
 import com.trustdrop.app.state.TrustDropStore
@@ -61,6 +61,7 @@ import com.trustdrop.app.ui.components.GroupedCard
 import com.trustdrop.app.ui.components.GroupedDivider
 import com.trustdrop.app.ui.components.LargePageHeader
 import com.trustdrop.app.ui.components.PAGE_GUTTER
+import com.trustdrop.app.ui.components.RefreshIconButton
 import com.trustdrop.app.ui.components.SearchField
 import com.trustdrop.app.ui.components.SectionHeader
 import com.trustdrop.app.ui.components.StatusBadgePill
@@ -122,20 +123,10 @@ fun HomeScreen(
                     modifier = Modifier.weight(1f),
                 )
                 Spacer(Modifier.width(8.dp))
-                Box(
-                    modifier = Modifier
-                        .size(46.dp)
-                        .bouncyPress(onClick = onOpenScanQr)
-                        .frostedGlassCard(RoundedCornerShape(14.dp)),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.QrCodeScanner,
-                        contentDescription = "Scan QR Code",
-                        tint = TrustDropColors.AccentSoft,
-                        modifier = Modifier.size(21.dp),
-                    )
-                }
+                RefreshIconButton(
+                    isRefreshing = store.isRefreshing,
+                    onClick = { store.manualRefresh() },
+                )
                 Spacer(Modifier.width(8.dp))
                 Box(
                     modifier = Modifier
@@ -441,7 +432,13 @@ fun HomeScreen(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clickable(onClick = onOpenTransfers)
+                                .clickable {
+                                    if (item.state == TransferState.COMPLETED) {
+                                        store.openHistoryFile(item)
+                                    } else {
+                                        onOpenTransfers()
+                                    }
+                                }
                                 .padding(horizontal = 14.dp, vertical = 12.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {

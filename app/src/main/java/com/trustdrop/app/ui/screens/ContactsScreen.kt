@@ -78,6 +78,7 @@ import com.trustdrop.app.ui.components.PillSegmentedControl
 import com.trustdrop.app.ui.components.PrimaryCapsuleButton
 import com.trustdrop.app.ui.components.QrCode
 import com.trustdrop.app.ui.components.QrScannerPanel
+import com.trustdrop.app.ui.components.RefreshIconButton
 import com.trustdrop.app.ui.components.SearchField
 import com.trustdrop.app.ui.components.SecondaryCapsuleButton
 import com.trustdrop.app.ui.components.SectionHeader
@@ -145,20 +146,10 @@ fun ContactsScreen(
                     modifier = Modifier.weight(1f),
                 )
                 Spacer(Modifier.width(8.dp))
-                Box(
-                    modifier = Modifier
-                        .size(46.dp)
-                        .bouncyPress(onClick = onOpenScanQr)
-                        .frostedGlassCard(RoundedCornerShape(14.dp)),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.QrCodeScanner,
-                        contentDescription = "Scan QR Code",
-                        tint = TrustDropColors.AccentSoft,
-                        modifier = Modifier.size(21.dp),
-                    )
-                }
+                RefreshIconButton(
+                    isRefreshing = store.isRefreshing,
+                    onClick = { store.manualRefresh() },
+                )
                 Spacer(Modifier.width(8.dp))
                 Box(
                     modifier = Modifier

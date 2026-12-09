@@ -4,6 +4,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
@@ -51,13 +52,18 @@ class MainActivityLaunchTest {
 
         assertTrue(composeTestRule.onAllNodesWithText("Trusted Online").fetchSemanticsNodes().isNotEmpty())
         assertTrue(composeTestRule.onAllNodesWithText("Design Partner").fetchSemanticsNodes().isEmpty())
+        assertTrue(composeTestRule.onAllNodesWithContentDescription("Scan QR Code").fetchSemanticsNodes().isEmpty())
+        assertTrue(composeTestRule.onAllNodesWithContentDescription("Refresh").fetchSemanticsNodes().isNotEmpty())
 
         composeTestRule.onNodeWithText("Devices").performClick()
         repeat(6) { composeTestRule.mainClock.advanceTimeBy(50) }
+        assertTrue(composeTestRule.onAllNodesWithContentDescription("Scan QR Code").fetchSemanticsNodes().isEmpty())
+        assertTrue(composeTestRule.onAllNodesWithContentDescription("Refresh").fetchSemanticsNodes().isNotEmpty())
 
         composeTestRule.onNodeWithText("Groups").performClick()
         repeat(6) { composeTestRule.mainClock.advanceTimeBy(50) }
         assertTrue(composeTestRule.onAllNodesWithText("Project Team").fetchSemanticsNodes().isEmpty())
+        assertTrue(composeTestRule.onAllNodesWithContentDescription("Refresh").fetchSemanticsNodes().isNotEmpty())
 
         composeTestRule.onNodeWithText("Transfers").performClick()
         repeat(6) { composeTestRule.mainClock.advanceTimeBy(50) }

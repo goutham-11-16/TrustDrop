@@ -1,17 +1,22 @@
 package com.trustdrop.app.state
 
+import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import android.util.Base64
+import android.webkit.MimeTypeMap
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.core.content.FileProvider
 import com.trustdrop.app.crypto.DeviceKeyManager
 import com.trustdrop.app.data.*
+import com.trustdrop.app.network.ApiException
 import com.trustdrop.app.network.TrustDropApiClient
 import com.trustdrop.app.notifications.TransferForegroundService
 import com.trustdrop.app.notifications.TransferNotificationBridge
@@ -25,12 +30,17 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.WebSocket
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.net.ConnectException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.roundToInt
@@ -130,10 +140,19 @@ class TrustDropStore(
     var statusBanner by mutableStateOf<String?>(null)
         private set
 
+    var statusBannerIsError by mutableStateOf(false)
+        private set
+
+    var isRefreshing by mutableStateOf(false)
+        private set
+
     private var liveWs: WebSocket? = null
     private var reconnectJob: Job? = null
+    private var periodicSyncJob: Job? = null
     private var reconnectAttempt: Int = 0
     private var intentionalClose: Boolean = false
+    private val tokenRefreshMutex = Mutex()
+    private var tokenIssuedAtMs: Long = 0L
 
     private enum class OfferOutcome {
         ACCEPTED,
@@ -142,6 +161,11 @@ class TrustDropStore(
         FAILED,
         TIMEOUT,
     }
+
+    private data class SavedFileInfo(
+        val locationLabel: String,
+        val contentUri: String?,
+    )
 
     private val outgoingAcceptWaiters = ConcurrentHashMap<String, CompletableDeferred<OfferOutcome>>()
     private val incomingStates = ConcurrentHashMap<String, IncomingSessionState>()
@@ -182,10 +206,56 @@ class TrustDropStore(
 
     fun dismissStatusBanner() {
         statusBanner = null
+        statusBannerIsError = false
     }
 
     fun showMessage(msg: String) {
+        statusBannerIsError = false
         statusBanner = msg
+    }
+
+    fun showError(msg: String?) {
+        statusBannerIsError = true
+        statusBanner = friendlyErrorText(msg)
+    }
+
+    private fun friendlyErrorText(raw: String?): String {
+        val trimmed = raw?.trim().orEmpty()
+        return when {
+            trimmed.isEmpty() || trimmed.equals("something went wrong", ignoreCase = true) ->
+                "Action could not be completed — tap Refresh and try again"
+            else -> trimmed
+        }
+    }
+
+    private fun friendlyThrowable(t: Throwable, fallback: String = "Connection failed — check internet and tap Refresh"): String {
+        return when (t) {
+            is UnknownHostException -> "No internet connection or server address not found"
+            is SocketTimeoutException -> "Server timed out — tap Refresh to retry"
+            is ConnectException -> "Cannot reach TrustDrop server right now"
+            is ApiException -> friendlyErrorText(t.message)
+            else -> {
+                val msg = t.message?.trim().orEmpty()
+                if (msg.isBlank() || msg.equals("something went wrong", ignoreCase = true)) fallback else msg
+            }
+        }
+    }
+
+    private fun isRealtimeServerUrl(url: String): Boolean {
+        val clean = url.trim()
+        return clean.isNotEmpty() && !clean.contains(".vercel.app", ignoreCase = true)
+    }
+
+    private suspend fun restoreRealtimePrimaryIfStuckOnVercel(): Boolean {
+        val current = settings.backendUrl.trim().trimEnd('/')
+        val backup = settings.backupBackendUrl.trim().trimEnd('/')
+        if (isRealtimeServerUrl(current) || !isRealtimeServerUrl(backup)) return false
+        val ok = runCatching { api.checkHealth(backup) }.getOrDefault(false)
+        if (!ok) return false
+        settings = settings.copy(backendUrl = backup, backupBackendUrl = current)
+        sessionPrefs.saveServerUrl(backup)
+        sessionPrefs.saveBackupServerUrl(current)
+        return true
     }
 
     fun updateBackendUrl(newUrl: String) {
@@ -211,10 +281,11 @@ class TrustDropStore(
         reconnectOrSync()
     }
 
-    private suspend fun tryPromoteBackupServer(): Boolean {
+    private suspend fun tryPromoteBackupServer(allowHttpOnlyServer: Boolean = false): Boolean {
         val backup = settings.backupBackendUrl.trim().trimEnd('/')
         val current = settings.backendUrl.trim().trimEnd('/')
         if (backup.isBlank() || backup == current) return false
+        if (!allowHttpOnlyServer && !isRealtimeServerUrl(backup)) return false
         val ok = runCatching { api.checkHealth(backup) }.getOrDefault(false)
         if (!ok) return false
         settings = settings.copy(backendUrl = backup, backupBackendUrl = current)
@@ -226,17 +297,18 @@ class TrustDropStore(
 
     fun testBackendConnection() {
         scope.launch {
+            restoreRealtimePrimaryIfStuckOnVercel()
             val url = settings.backendUrl
             val ok = runCatching { api.checkHealth(url) }.getOrDefault(false)
             if (ok) {
                 backendStatusText = if (isBackendConnected) "Connected ($url)" else "Reachable ($url)"
                 showMessage("Backend reachable at $url")
-            } else if (tryPromoteBackupServer()) {
+            } else if (tryPromoteBackupServer(allowHttpOnlyServer = true)) {
                 val active = settings.backendUrl
                 backendStatusText = if (isBackendConnected) "Connected ($active)" else "Reachable ($active)"
             } else {
                 backendStatusText = "Unreachable ($url)"
-                showMessage("Could not reach backend at $url")
+                showError("Could not reach backend at $url")
             }
         }
     }
@@ -261,10 +333,13 @@ class TrustDropStore(
         if (!currentToken.isNullOrBlank()) {
             scope.launch { runCatching { api.logout(url, currentToken) } }
         }
+        periodicSyncJob?.cancel()
+        periodicSyncJob = null
         closeWebSocket()
         sessionPrefs.clearAuth()
         authToken = null
         refreshToken = null
+        tokenIssuedAtMs = 0L
         currentDeviceId = ""
         isBackendConnected = false
         wsConnected = false
@@ -303,6 +378,7 @@ class TrustDropStore(
     }
 
     private suspend fun registerWithBackend(username: String, displayName: String, deviceName: String) {
+        restoreRealtimePrimaryIfStuckOnVercel()
         val url = settings.backendUrl
         backendStatusText = "Registering with $url…"
         val result = runCatching {
@@ -318,6 +394,7 @@ class TrustDropStore(
         result.onSuccess { auth ->
             authToken = auth.token
             refreshToken = auth.refreshToken
+            tokenIssuedAtMs = System.currentTimeMillis()
             userProfile = auth.user
             currentDeviceId = auth.device.deviceId
             myDevices = listOf(auth.device)
@@ -340,35 +417,36 @@ class TrustDropStore(
             groups = emptyList()
             refreshAllFromBackend()
             connectWebSocket()
+            startPeriodicSyncIfNeeded()
             showMessage("Registered as ${auth.user.username}")
         }.onFailure { err ->
-            if (tryPromoteBackupServer()) {
+            if (tryPromoteBackupServer(allowHttpOnlyServer = true)) {
                 registerWithBackend(username, displayName, deviceName)
                 return
             }
             isBackendConnected = false
-            backendStatusText = "Offline (${err.message ?: "connection failed"})"
-            showMessage("Backend unavailable (${err.message}); check server URL in Settings")
+            backendStatusText = "Offline (${friendlyThrowable(err)})"
+            showError("Backend unavailable: ${friendlyThrowable(err)}")
         }
     }
 
-    private suspend fun resumeAuthenticatedSession() {
-        var url = settings.backendUrl
-        val token = authToken
-        backendStatusText = "Syncing with $url…"
-        val initialCheck = runCatching { api.checkHealth(url) }.getOrDefault(false)
-        if (!initialCheck && tryPromoteBackupServer()) {
-            url = settings.backendUrl
-            backendStatusText = "Syncing with backup $url…"
-        }
-        val meAttempt = if (!token.isNullOrBlank()) runCatching { api.getMe(url, token) } else Result.failure(IllegalStateException("Missing access token"))
-        val resolved = meAttempt.recoverCatching {
+    private suspend fun ensureFreshToken(forceRefresh: Boolean = false): String? {
+        return tokenRefreshMutex.withLock {
+            val current = authToken
+            val url = settings.backendUrl
+            val isFreshEnough = !forceRefresh &&
+                !current.isNullOrBlank() &&
+                tokenIssuedAtMs > 0L &&
+                (System.currentTimeMillis() - tokenIssuedAtMs) < 11 * 60_000L
+            if (isFreshEnough) return@withLock current
+
             val savedRt = refreshToken
             if (!savedRt.isNullOrBlank()) {
                 val refreshed = runCatching { api.refreshTokens(url, savedRt) }.getOrNull()
                 if (refreshed != null) {
                     authToken = refreshed.token
                     refreshToken = refreshed.refreshToken
+                    tokenIssuedAtMs = System.currentTimeMillis()
                     sessionPrefs.saveSession(
                         serverUrl = url,
                         authToken = refreshed.token,
@@ -379,53 +457,212 @@ class TrustDropStore(
                         displayName = userProfile.displayName,
                         inviteCode = userProfile.inviteCode,
                     )
-                    return@recoverCatching api.getMe(url, refreshed.token)
+                    return@withLock refreshed.token
                 }
             }
-            val reAuth = api.challengeAndVerify(url, currentDeviceId, keyManager::signChallengeNonce)
-            authToken = reAuth.token
-            refreshToken = reAuth.refreshToken
-            sessionPrefs.saveSession(
-                serverUrl = url,
-                authToken = reAuth.token,
-                refreshToken = reAuth.refreshToken,
-                userId = reAuth.user.userId,
-                deviceId = reAuth.device.deviceId,
-                username = reAuth.user.username,
-                displayName = reAuth.user.displayName,
-                inviteCode = reAuth.user.inviteCode,
-            )
-            api.getMe(url, reAuth.token)
+
+            if (currentDeviceId.isNotBlank()) {
+                val reAuth = runCatching {
+                    api.challengeAndVerify(url, currentDeviceId, keyManager::signChallengeNonce)
+                }.getOrNull()
+                if (reAuth != null) {
+                    authToken = reAuth.token
+                    refreshToken = reAuth.refreshToken
+                    tokenIssuedAtMs = System.currentTimeMillis()
+                    userProfile = reAuth.user
+                    sessionPrefs.saveSession(
+                        serverUrl = url,
+                        authToken = reAuth.token,
+                        refreshToken = reAuth.refreshToken,
+                        userId = reAuth.user.userId,
+                        deviceId = reAuth.device.deviceId,
+                        username = reAuth.user.username,
+                        displayName = reAuth.user.displayName,
+                        inviteCode = reAuth.user.inviteCode,
+                    )
+                    return@withLock reAuth.token
+                }
+            }
+
+            current
+        }
+    }
+
+    private suspend fun <T> executeAuthed(block: suspend (String) -> T): T {
+        val url = settings.backendUrl
+        val token = ensureFreshToken(forceRefresh = false)
+            ?: throw ApiException(401, "Not signed in — please reconnect")
+        return try {
+            block(token)
+        } catch (err: ApiException) {
+            if (err.statusCode == 401) {
+                val renewed = ensureFreshToken(forceRefresh = true)
+                    ?: throw err
+                block(renewed)
+            } else {
+                throw err
+            }
+        }
+    }
+
+    private suspend fun resumeAuthenticatedSession() {
+        restoreRealtimePrimaryIfStuckOnVercel()
+        var url = settings.backendUrl
+        backendStatusText = "Syncing with $url…"
+        val initialCheck = runCatching { api.checkHealth(url) }.getOrDefault(false)
+        if (!initialCheck && tryPromoteBackupServer(allowHttpOnlyServer = true)) {
+            url = settings.backendUrl
+            backendStatusText = "Syncing with backup $url…"
+        }
+        val token = authToken
+        val meAttempt = if (!token.isNullOrBlank()) runCatching { api.getMe(url, token) } else Result.failure(IllegalStateException("Missing access token"))
+        val resolved = meAttempt.recoverCatching {
+            val fresh = ensureFreshToken(forceRefresh = true)
+                ?: throw IllegalStateException("Session expired — please sign in again")
+            api.getMe(url, fresh)
         }
 
         resolved.onSuccess { (user, devs) ->
             userProfile = user
             myDevices = devs
+            if (tokenIssuedAtMs == 0L) tokenIssuedAtMs = System.currentTimeMillis()
             isBackendConnected = true
             backendStatusText = "Connected ($url)"
             refreshAllFromBackend()
             connectWebSocket()
+            startPeriodicSyncIfNeeded()
         }.onFailure { err ->
             isBackendConnected = false
             wsConnected = false
-            backendStatusText = "Offline (${err.message ?: "connection failed"})"
-            showMessage("Could not connect to $url (${err.message})")
+            backendStatusText = "Offline (${friendlyThrowable(err)})"
+            showError("Could not connect to server: ${friendlyThrowable(err)}")
+        }
+    }
+
+    private fun startPeriodicSyncIfNeeded() {
+        if (periodicSyncJob?.isActive == true) return
+        periodicSyncJob = scope.launch {
+            while (isActive) {
+                delay(45_000L)
+                if (isBackendConnected && !showOnboarding) {
+                    restoreRealtimePrimaryIfStuckOnVercel()
+                    refreshAllFromBackend()
+                    if (!wsConnected) {
+                        connectWebSocketAsync()
+                    }
+                }
+            }
+        }
+    }
+
+    fun onAppResumed() {
+        if (showOnboarding) return
+        if (authToken.isNullOrBlank() && refreshToken.isNullOrBlank()) return
+        scope.launch {
+            restoreRealtimePrimaryIfStuckOnVercel()
+            if (!isBackendConnected) {
+                resumeAuthenticatedSession()
+                return@launch
+            }
+            ensureFreshToken(forceRefresh = false)
+            refreshAllFromBackend()
+            if (!wsConnected) {
+                connectWebSocketAsync()
+            }
+        }
+    }
+
+    fun manualRefresh() {
+        if (isRefreshing) return
+        isRefreshing = true
+        scope.launch {
+            try {
+                restoreRealtimePrimaryIfStuckOnVercel()
+                if (showOnboarding) {
+                    showMessage("Create an account first to sync with TrustDrop")
+                    return@launch
+                }
+                if (!isBackendConnected || (authToken.isNullOrBlank() && refreshToken.isNullOrBlank())) {
+                    reconnectOrSync()
+                    delay(400L)
+                    return@launch
+                }
+                val url = settings.backendUrl
+                val ok = runCatching { api.checkHealth(url) }.getOrDefault(false)
+                if (!ok) {
+                    showError("Server is unreachable right now — please check your internet")
+                    return@launch
+                }
+                ensureFreshToken(forceRefresh = false)
+                val hadError = refreshAllFromBackendReturningError()
+                if (!wsConnected && isRealtimeServerUrl(settings.backendUrl)) {
+                    connectWebSocketAsync()
+                }
+                if (hadError == null) {
+                    showMessage("Devices, contacts & transfers refreshed")
+                } else {
+                    showError(hadError)
+                }
+            } finally {
+                isRefreshing = false
+            }
         }
     }
 
     suspend fun refreshAllFromBackend() {
+        refreshAllFromBackendReturningError()
+    }
+
+    private suspend fun refreshAllFromBackendReturningError(): String? {
+        if (authToken.isNullOrBlank() && refreshToken.isNullOrBlank()) return null
         val url = settings.backendUrl
-        val token = authToken ?: return
-        runCatching { api.getDevices(url, token) }.onSuccess { myDevices = it }
-        runCatching { api.getContacts(url, token) }.onSuccess { contacts = it }
-        runCatching { api.getGroups(url, token) }.onSuccess { groups = it }
-        runCatching { api.getHistory(url, token) }.onSuccess { transferHistory = it }
-        runCatching { api.getNotifications(url, token) }.onSuccess { notifications = it }
+        var firstError: String? = null
+        runCatching { executeAuthed { tok -> api.getDevices(url, tok) } }
+            .onSuccess { myDevices = it }
+            .onFailure { firstError = firstError ?: friendlyThrowable(it) }
+        runCatching { executeAuthed { tok -> api.getContacts(url, tok) } }
+            .onSuccess { contacts = it }
+            .onFailure { firstError = firstError ?: friendlyThrowable(it) }
+        runCatching { executeAuthed { tok -> api.getGroups(url, tok) } }
+            .onSuccess { groups = it }
+            .onFailure { firstError = firstError ?: friendlyThrowable(it) }
+        runCatching { executeAuthed { tok -> api.getHistory(url, tok) } }
+            .onSuccess { remoteHistory ->
+                transferHistory = mergeHistoryWithLocalUris(remoteHistory)
+            }
+            .onFailure { firstError = firstError ?: friendlyThrowable(it) }
+        runCatching { executeAuthed { tok -> api.getNotifications(url, tok) } }
+            .onSuccess { notifications = it }
+            .onFailure { firstError = firstError ?: friendlyThrowable(it) }
+        return firstError
+    }
+
+    private fun mergeHistoryWithLocalUris(remote: List<TransferHistoryItem>): List<TransferHistoryItem> {
+        val persistedUris = sessionPrefs.getHistoryUriMap()
+        val existingById = transferHistory.associateBy { it.transferId }
+        val mergedRemote = remote.map { item ->
+            val cachedUri = existingById[item.transferId]?.localUri ?: persistedUris[item.transferId]
+            if (cachedUri != null) item.copy(localUri = cachedUri) else item
+        }
+        val remoteIds = mergedRemote.map { it.transferId }.toSet()
+        val pendingLocalJustNow = transferHistory.filter {
+            it.transferId !in remoteIds && it.timestamp == "Just now"
+        }
+        return pendingLocalJustNow + mergedRemote
     }
 
     private fun connectWebSocket() {
+        scope.launch { connectWebSocketAsync() }
+    }
+
+    private suspend fun connectWebSocketAsync() {
+        restoreRealtimePrimaryIfStuckOnVercel()
         val url = settings.backendUrl
-        val token = authToken ?: return
+        if (!isRealtimeServerUrl(url)) {
+            wsConnected = false
+            return
+        }
+        val token = ensureFreshToken(forceRefresh = false) ?: return
         reconnectJob?.cancel()
         intentionalClose = false
         runCatching { liveWs?.close(1000, "Replacing socket") }
@@ -450,7 +687,7 @@ class TrustDropStore(
                     failPendingTransfersOnDisconnect("Connection closed: $reason")
                     if (code == 4001) {
                         isBackendConnected = false
-                        showMessage("Session disconnected: $reason")
+                        showError("Session disconnected: $reason")
                     } else if (!intentionalClose && isBackendConnected) {
                         scheduleWsReconnect()
                     }
@@ -459,7 +696,7 @@ class TrustDropStore(
             onFailure = { err ->
                 scope.launch(Dispatchers.Main) {
                     wsConnected = false
-                    failPendingTransfersOnDisconnect(err.message ?: "Network connection lost")
+                    failPendingTransfersOnDisconnect(friendlyThrowable(err, "Network connection lost"))
                     if (!intentionalClose && isBackendConnected) {
                         scheduleWsReconnect()
                     }
@@ -469,7 +706,7 @@ class TrustDropStore(
     }
 
     private fun scheduleWsReconnect() {
-        if (reconnectJob?.isActive == true || !isBackendConnected || authToken.isNullOrBlank()) return
+        if (reconnectJob?.isActive == true || !isBackendConnected || (authToken.isNullOrBlank() && refreshToken.isNullOrBlank())) return
         val delaysMs = longArrayOf(1000L, 2000L, 4000L, 8000L, 15000L, 30000L, 60000L)
         val waitMs = delaysMs[reconnectAttempt.coerceAtMost(delaysMs.lastIndex)]
         reconnectAttempt += 1
@@ -477,10 +714,8 @@ class TrustDropStore(
         reconnectJob = scope.launch {
             delay(waitMs)
             if (isBackendConnected && !intentionalClose) {
-                if (reconnectAttempt >= 2) {
-                    tryPromoteBackupServer()
-                }
-                connectWebSocket()
+                ensureFreshToken(forceRefresh = true)
+                connectWebSocketAsync()
             }
         }
     }
@@ -811,7 +1046,10 @@ class TrustDropStore(
         }
         delay(250L)
 
-        val savedLocation = saveReceivedBytes(state.fileName, assembled)
+        val savedInfo = saveReceivedBytes(state.fileName, assembled)
+        if (!savedInfo?.contentUri.isNullOrBlank()) {
+            sessionPrefs.saveHistoryUri(state.transferId, savedInfo!!.contentUri!!)
+        }
         activeTransfers = activeTransfers.filterNot { it.transferId == state.transferId }
         syncTransferNotification(force = true)
         val item = TransferHistoryItem(
@@ -825,19 +1063,20 @@ class TrustDropStore(
             state = if (verified) TransferState.COMPLETED else TransferState.FAILED,
             sha256Verified = verified,
             timestamp = "Just now",
+            localUri = savedInfo?.contentUri,
         )
         transferHistory = listOf(item) + transferHistory
         val summaryMsg = if (verified) {
-            "Received ${state.fileName} (${savedLocation ?: "verified SHA-256"})"
+            "Received ${state.fileName} (${savedInfo?.locationLabel ?: "verified SHA-256"})"
         } else {
             "Checksum mismatch on ${state.fileName}"
         }
-        showMessage(summaryMsg)
+        if (verified) showMessage(summaryMsg) else showError(summaryMsg)
         recordInAppNotification(
             kind = if (verified) NotificationKind.TRANSFER_DONE else NotificationKind.DEVICE_ALERT,
             title = if (verified) "File received · ${state.fileName}" else "Verification failed · ${state.fileName}",
             body = if (verified) {
-                "From ${state.senderName} (${state.senderDeviceName}) · Saved ${savedLocation ?: "securely"}"
+                "From ${state.senderName} (${state.senderDeviceName}) · Saved ${savedInfo?.locationLabel ?: "securely"}"
             } else {
                 "SHA-256 checksum mismatch from ${state.senderName}"
             },
@@ -852,27 +1091,124 @@ class TrustDropStore(
             },
             isError = !verified,
         )
+        delay(450L)
         refreshAllFromBackend()
     }
 
-    private suspend fun saveReceivedBytes(fileName: String, bytes: ByteArray): String? = withContext(Dispatchers.IO) {
+    private fun inferMimeType(fileName: String): String {
+        val ext = fileName.substringAfterLast('.', "").lowercase()
+        if (ext.isBlank()) return "application/octet-stream"
+        return MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
+    }
+
+    private suspend fun saveReceivedBytes(fileName: String, bytes: ByteArray): SavedFileInfo? = withContext(Dispatchers.IO) {
         val ctx = appContext ?: return@withContext null
+        val mime = inferMimeType(fileName)
         runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 val values = ContentValues().apply {
                     put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                    put(MediaStore.Downloads.MIME_TYPE, mime)
                     put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/TrustDrop")
                 }
                 val uri = ctx.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
                 if (uri != null) {
                     ctx.contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
-                    return@runCatching "Downloads/TrustDrop/$fileName"
+                    return@runCatching SavedFileInfo("Downloads/TrustDrop/$fileName", uri.toString())
                 }
             }
             val dir = File(ctx.filesDir, "received").apply { mkdirs() }
-            File(dir, fileName).writeBytes(bytes)
-            return@runCatching "TrustDrop/${fileName}"
+            val outFile = File(dir, fileName)
+            outFile.writeBytes(bytes)
+            val providerUri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", outFile)
+            return@runCatching SavedFileInfo("TrustDrop/$fileName", providerUri.toString())
         }.getOrNull()
+    }
+
+    fun openHistoryFile(item: TransferHistoryItem) {
+        val ctx = appContext
+        if (ctx == null) {
+            showError("Unable to open file in this environment")
+            return
+        }
+        scope.launch {
+            val resolvedUri = withContext(Dispatchers.IO) { resolveHistoryUri(ctx, item) }
+            if (resolvedUri == null) {
+                showError("Saved file copy not found on this device (${item.fileName})")
+                return@launch
+            }
+            val mime = ctx.contentResolver.getType(resolvedUri)?.takeIf { it.isNotBlank() }
+                ?: inferMimeType(item.fileName)
+            val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(resolvedUri, mime)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            val opened = runCatching {
+                ctx.startActivity(viewIntent)
+                true
+            }.getOrElse {
+                val genericIntent = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(resolvedUri, "*/*")
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                runCatching {
+                    ctx.startActivity(
+                        Intent.createChooser(genericIntent, "Open ${item.fileName}")
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                    )
+                    true
+                }.getOrDefault(false)
+            }
+            if (!opened) {
+                showError("No installed app can open ${item.fileName}")
+            }
+        }
+    }
+
+    private fun resolveHistoryUri(ctx: Context, item: TransferHistoryItem): Uri? {
+        val persistedMap = sessionPrefs.getHistoryUriMap()
+        val candidateStr = item.localUri ?: persistedMap[item.transferId]
+        if (!candidateStr.isNullOrBlank()) {
+            val uri = Uri.parse(candidateStr)
+            val readable = runCatching {
+                ctx.contentResolver.openInputStream(uri)?.use { true } ?: false
+            }.getOrDefault(false)
+            if (readable) return uri
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            runCatching {
+                ctx.contentResolver.query(
+                    MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                    arrayOf(MediaStore.Downloads._ID, MediaStore.Downloads.RELATIVE_PATH),
+                    "${MediaStore.Downloads.DISPLAY_NAME} = ?",
+                    arrayOf(item.fileName),
+                    "${MediaStore.Downloads.DATE_MODIFIED} DESC",
+                )?.use { cursor ->
+                    val idCol = cursor.getColumnIndex(MediaStore.Downloads._ID)
+                    val pathCol = cursor.getColumnIndex(MediaStore.Downloads.RELATIVE_PATH)
+                    var fallbackId: Long? = null
+                    while (cursor.moveToNext()) {
+                        if (idCol < 0) continue
+                        val id = cursor.getLong(idCol)
+                        val relPath = if (pathCol >= 0) cursor.getString(pathCol).orEmpty() else ""
+                        if (relPath.contains("TrustDrop", ignoreCase = true)) {
+                            return ContentUris.withAppendedId(MediaStore.Downloads.EXTERNAL_CONTENT_URI, id)
+                        }
+                        if (fallbackId == null) fallbackId = id
+                    }
+                    if (fallbackId != null) {
+                        return ContentUris.withAppendedId(MediaStore.Downloads.EXTERNAL_CONTENT_URI, fallbackId)
+                    }
+                }
+            }
+        }
+        val receivedFile = File(File(ctx.filesDir, "received"), item.fileName)
+        if (receivedFile.exists()) {
+            return runCatching {
+                FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", receivedFile)
+            }.getOrNull()
+        }
+        return null
     }
 
     private fun sendWsRelay(
@@ -915,14 +1251,13 @@ class TrustDropStore(
         val previous = userProfile.username
         userProfile = userProfile.copy(username = clean)
         if (isBackendConnected) {
-            val token = authToken ?: return true
             scope.launch {
-                runCatching { api.updateProfile(settings.backendUrl, token, username = clean) }
+                runCatching { executeAuthed { tok -> api.updateProfile(settings.backendUrl, tok, username = clean) } }
                     .onSuccess { updated ->
                         userProfile = updated
                         sessionPrefs.saveSession(
                             serverUrl = settings.backendUrl,
-                            authToken = token,
+                            authToken = authToken,
                             refreshToken = refreshToken,
                             userId = updated.userId,
                             deviceId = currentDeviceId,
@@ -934,7 +1269,7 @@ class TrustDropStore(
                     }
                     .onFailure { err ->
                         userProfile = userProfile.copy(username = previous)
-                        showMessage("Username update failed: ${err.message}")
+                        showError("Username update failed: ${friendlyThrowable(err)}")
                     }
             }
         } else {
@@ -948,24 +1283,34 @@ class TrustDropStore(
         if (trimmed.isEmpty()) return
         userProfile = userProfile.copy(displayName = trimmed)
         if (isBackendConnected) {
-            val token = authToken ?: return
             scope.launch {
-                runCatching { api.updateProfile(settings.backendUrl, token, displayName = trimmed) }
-                    .onSuccess { userProfile = it }
+                runCatching { executeAuthed { tok -> api.updateProfile(settings.backendUrl, tok, displayName = trimmed) } }
+                    .onSuccess { updated ->
+                        userProfile = updated
+                        sessionPrefs.saveSession(
+                            serverUrl = settings.backendUrl,
+                            authToken = authToken,
+                            refreshToken = refreshToken,
+                            userId = updated.userId,
+                            deviceId = currentDeviceId,
+                            username = updated.username,
+                            displayName = updated.displayName,
+                            inviteCode = updated.inviteCode,
+                        )
+                    }
             }
         }
     }
 
     fun rotateInviteCode() {
         if (!isBackendConnected) return
-        val token = authToken ?: return
         scope.launch {
-            runCatching { api.rotateInviteCode(settings.backendUrl, token) }
+            runCatching { executeAuthed { tok -> api.rotateInviteCode(settings.backendUrl, tok) } }
                 .onSuccess { newCode ->
                     userProfile = userProfile.copy(inviteCode = newCode)
                     showMessage("Invite code rotated to $newCode")
                 }
-                .onFailure { showMessage("Failed to rotate code: ${it.message}") }
+                .onFailure { showError("Failed to rotate code: ${friendlyThrowable(it)}") }
         }
     }
 
@@ -985,11 +1330,10 @@ class TrustDropStore(
             if (it.deviceId == deviceId) it.copy(name = clean) else it
         }
         if (isBackendConnected) {
-            val token = authToken ?: return
             scope.launch {
-                runCatching { api.renameDevice(settings.backendUrl, token, deviceId, clean) }
+                runCatching { executeAuthed { tok -> api.renameDevice(settings.backendUrl, tok, deviceId, clean) } }
                     .onSuccess { showMessage("Device renamed to $clean") }
-                    .onFailure { showMessage("Rename failed: ${it.message}") }
+                    .onFailure { showError("Rename failed: ${friendlyThrowable(it)}") }
             }
         } else {
             showMessage("Device renamed to $clean")
@@ -1001,13 +1345,12 @@ class TrustDropStore(
             if (it.deviceId == deviceId) it.copy(isRevoked = true, isOnline = false, lastSeen = "Revoked") else it
         }
         if (isBackendConnected) {
-            val token = authToken ?: return
             scope.launch {
-                runCatching { api.revokeDevice(settings.backendUrl, token, deviceId) }
+                runCatching { executeAuthed { tok -> api.revokeDevice(settings.backendUrl, tok, deviceId) } }
                     .onSuccess { showMessage("Device access revoked") }
                     .onFailure {
                         refreshAllFromBackend()
-                        showMessage("Revoke failed: ${it.message}")
+                        showError("Revoke failed: ${friendlyThrowable(it)}")
                     }
             }
         } else {
@@ -1018,13 +1361,12 @@ class TrustDropStore(
     fun removeDevice(deviceId: String) {
         myDevices = myDevices.filterNot { it.deviceId == deviceId && !it.isCurrentDevice }
         if (isBackendConnected) {
-            val token = authToken ?: return
             scope.launch {
-                runCatching { api.deleteDevice(settings.backendUrl, token, deviceId) }
+                runCatching { executeAuthed { tok -> api.deleteDevice(settings.backendUrl, tok, deviceId) } }
                     .onSuccess { showMessage("Device removed from account") }
                     .onFailure {
                         refreshAllFromBackend()
-                        showMessage("Remove failed: ${it.message}")
+                        showError("Remove failed: ${friendlyThrowable(it)}")
                     }
             }
         } else {
@@ -1034,22 +1376,21 @@ class TrustDropStore(
 
     fun pairTv(tvName: String, pairToken: String? = null) {
         val clean = tvName.trim().ifBlank { "Android TV" }
-        val token = authToken
-        if (!isBackendConnected || token.isNullOrBlank()) {
-            showMessage("Connect to backend first to pair Android TV")
+        if (!isBackendConnected || (authToken.isNullOrBlank() && refreshToken.isNullOrBlank())) {
+            showError("Connect to backend first to pair Android TV")
             return
         }
         if (pairToken.isNullOrBlank()) {
-            showMessage("Scan a valid TV pairing QR token (tvpair_...)")
+            showError("Scan a valid TV pairing QR token (tvpair_...)")
             return
         }
         scope.launch {
-            runCatching { api.claimTvPair(settings.backendUrl, token, pairToken, clean) }
+            runCatching { executeAuthed { tok -> api.claimTvPair(settings.backendUrl, tok, pairToken, clean) } }
                 .onSuccess { dev ->
                     myDevices = myDevices + dev
                     showMessage("${dev.name} paired via QR")
                 }
-                .onFailure { showMessage("TV QR claim failed: ${it.message}") }
+                .onFailure { showError("TV QR claim failed: ${friendlyThrowable(it)}") }
         }
     }
 
@@ -1059,10 +1400,11 @@ class TrustDropStore(
             if (it.contactId == contactId) it.copy(nickname = clean) else it
         }
         if (isBackendConnected) {
-            val token = authToken ?: return
             scope.launch {
                 runCatching {
-                    api.patchContact(settings.backendUrl, token, contactId, nickname = clean, includeNickname = true)
+                    executeAuthed { tok ->
+                        api.patchContact(settings.backendUrl, tok, contactId, nickname = clean, includeNickname = true)
+                    }
                 }
             }
         }
@@ -1078,16 +1420,17 @@ class TrustDropStore(
             }
         }
         if (isBackendConnected) {
-            val token = authToken ?: return
             scope.launch {
                 runCatching {
-                    api.patchContact(settings.backendUrl, token, contactId, transferPermission = permission)
+                    executeAuthed { tok ->
+                        api.patchContact(settings.backendUrl, tok, contactId, transferPermission = permission)
+                    }
                 }.onSuccess {
                     refreshAllFromBackend()
                     showMessage("Trust policy updated: ${permission.label}")
                 }.onFailure {
                     refreshAllFromBackend()
-                    showMessage("Update failed: ${it.message}")
+                    showError("Update failed: ${friendlyThrowable(it)}")
                 }
             }
         } else {
@@ -1106,9 +1449,8 @@ class TrustDropStore(
             }
         }
         if (isBackendConnected) {
-            val token = authToken ?: return
             scope.launch {
-                runCatching { api.patchContact(settings.backendUrl, token, contactId, isFavourite = nextFav) }
+                runCatching { executeAuthed { tok -> api.patchContact(settings.backendUrl, tok, contactId, isFavourite = nextFav) } }
             }
         }
     }
@@ -1119,14 +1461,13 @@ class TrustDropStore(
         }
         notifications = notifications.filterNot { it.relatedContactId == contactId }
         if (isBackendConnected) {
-            val token = authToken ?: return
             scope.launch {
-                runCatching { api.acceptContact(settings.backendUrl, token, contactId) }
+                runCatching { executeAuthed { tok -> api.acceptContact(settings.backendUrl, tok, contactId) } }
                     .onSuccess {
                         refreshAllFromBackend()
                         showMessage("Added to trusted devices")
                     }
-                    .onFailure { showMessage("Accept failed: ${it.message}") }
+                    .onFailure { showError("Accept failed: ${friendlyThrowable(it)}") }
             }
         } else {
             showMessage("Added to trusted devices")
@@ -1137,9 +1478,8 @@ class TrustDropStore(
         contacts = contacts.filterNot { it.contactId == contactId }
         notifications = notifications.filterNot { it.relatedContactId == contactId }
         if (isBackendConnected) {
-            val token = authToken ?: return
             scope.launch {
-                runCatching { api.rejectContact(settings.backendUrl, token, contactId) }
+                runCatching { executeAuthed { tok -> api.rejectContact(settings.backendUrl, tok, contactId) } }
                     .onSuccess { showMessage("Request declined") }
             }
         } else {
@@ -1150,9 +1490,8 @@ class TrustDropStore(
     fun removeContact(contactId: String) {
         contacts = contacts.filterNot { it.contactId == contactId }
         if (isBackendConnected) {
-            val token = authToken ?: return
             scope.launch {
-                runCatching { api.deleteContact(settings.backendUrl, token, contactId) }
+                runCatching { executeAuthed { tok -> api.deleteContact(settings.backendUrl, tok, contactId) } }
                     .onSuccess { showMessage("Device contact removed") }
             }
         } else {
@@ -1164,19 +1503,18 @@ class TrustDropStore(
         val raw = usernameOrCode.trim()
         if (raw.isEmpty()) return
 
-        val token = authToken
-        if (!isBackendConnected || token.isNullOrBlank()) {
-            showMessage("Connect to backend in Settings before adding peers")
+        if (!isBackendConnected || (authToken.isNullOrBlank() && refreshToken.isNullOrBlank())) {
+            showError("Connect to backend in Settings before adding peers")
             return
         }
         scope.launch {
-            runCatching { api.sendContactRequest(settings.backendUrl, token, raw) }
+            runCatching { executeAuthed { tok -> api.sendContactRequest(settings.backendUrl, tok, raw) } }
                 .onSuccess { newContact ->
                     contacts = listOf(newContact) + contacts
                     showMessage("Trust request sent to ${newContact.username}")
                 }
                 .onFailure { err ->
-                    showMessage(err.message ?: "Request failed")
+                    showError(friendlyThrowable(err, "Trust request failed"))
                 }
         }
     }
@@ -1211,25 +1549,26 @@ class TrustDropStore(
         if (clean.isEmpty()) return
         val selectedContacts = contacts.filter { it.contactId in memberContactIds }
 
-        val token = authToken
-        if (!isBackendConnected || token.isNullOrBlank()) {
-            showMessage("Connect to backend first to create groups")
+        if (!isBackendConnected || (authToken.isNullOrBlank() && refreshToken.isNullOrBlank())) {
+            showError("Connect to backend first to create groups")
             return
         }
         scope.launch {
             runCatching {
-                api.createGroup(
-                    settings.backendUrl,
-                    token,
-                    clean,
-                    description.trim(),
-                    selectedContacts.map { it.userId },
-                )
+                executeAuthed { tok ->
+                    api.createGroup(
+                        settings.backendUrl,
+                        tok,
+                        clean,
+                        description.trim(),
+                        selectedContacts.map { it.userId },
+                    )
+                }
             }.onSuccess { created ->
                 groups = listOf(created) + groups
                 showMessage("Group \"${created.name}\" created")
             }.onFailure { err ->
-                showMessage("Create group failed: ${err.message}")
+                showError("Create group failed: ${friendlyThrowable(err)}")
             }
         }
     }
@@ -1239,9 +1578,8 @@ class TrustDropStore(
         if (clean.isEmpty()) return
         groups = groups.map { if (it.groupId == groupId) it.copy(name = clean) else it }
         if (isBackendConnected) {
-            val token = authToken ?: return
             scope.launch {
-                runCatching { api.renameGroup(settings.backendUrl, token, groupId, clean) }
+                runCatching { executeAuthed { tok -> api.renameGroup(settings.backendUrl, tok, groupId, clean) } }
                     .onSuccess { showMessage("Group renamed to $clean") }
             }
         } else {
@@ -1250,18 +1588,17 @@ class TrustDropStore(
     }
 
     fun addMemberToGroup(groupId: String, contact: TrustedContact) {
-        val token = authToken
-        if (!isBackendConnected || token.isNullOrBlank()) {
-            showMessage("Connect to backend first to manage group members")
+        if (!isBackendConnected || (authToken.isNullOrBlank() && refreshToken.isNullOrBlank())) {
+            showError("Connect to backend first to manage group members")
             return
         }
         scope.launch {
-            runCatching { api.addGroupMember(settings.backendUrl, token, groupId, contact.userId) }
+            runCatching { executeAuthed { tok -> api.addGroupMember(settings.backendUrl, tok, groupId, contact.userId) } }
                 .onSuccess { updated ->
                     groups = groups.map { if (it.groupId == groupId) updated else it }
                     showMessage("${contact.effectiveName} added to group")
                 }
-                .onFailure { showMessage("Failed to add member: ${it.message}") }
+                .onFailure { showError("Failed to add member: ${friendlyThrowable(it)}") }
         }
     }
 
@@ -1271,9 +1608,8 @@ class TrustDropStore(
             else group.copy(members = group.members.filterNot { it.userId == userId && it.role != GroupRole.OWNER })
         }
         if (isBackendConnected) {
-            val token = authToken ?: return
             scope.launch {
-                runCatching { api.removeGroupMember(settings.backendUrl, token, groupId, userId) }
+                runCatching { executeAuthed { tok -> api.removeGroupMember(settings.backendUrl, tok, groupId, userId) } }
             }
         }
     }
@@ -1281,9 +1617,8 @@ class TrustDropStore(
     fun leaveOrDeleteGroup(groupId: String) {
         groups = groups.filterNot { it.groupId == groupId }
         if (isBackendConnected) {
-            val token = authToken ?: return
             scope.launch {
-                runCatching { api.removeGroupMember(settings.backendUrl, token, groupId, userProfile.userId) }
+                runCatching { executeAuthed { tok -> api.removeGroupMember(settings.backendUrl, tok, groupId, userProfile.userId) } }
                     .onSuccess { showMessage("Left group") }
             }
         } else {
@@ -1299,33 +1634,87 @@ class TrustDropStore(
         path: TransferPath,
     ) {
         if (files.isEmpty()) return
-        if (!isBackendConnected) {
-            showMessage("Connect to backend in Settings before sending files")
+        if (!isBackendConnected && authToken.isNullOrBlank() && refreshToken.isNullOrBlank()) {
+            showError("Connect to backend in Settings before sending files")
             return
         }
-        if (!wsConnected) {
-            connectWebSocket()
-            showMessage("Reconnecting live channel… try sending again in a moment")
-            return
+        scope.launch {
+            restoreRealtimePrimaryIfStuckOnVercel()
+            if (!isBackendConnected) {
+                resumeAuthenticatedSession()
+            } else {
+                ensureFreshToken(forceRefresh = false)
+            }
+            if (!wsConnected) {
+                connectWebSocketAsync()
+                val deadline = System.currentTimeMillis() + 5_000L
+                while (!wsConnected && System.currentTimeMillis() < deadline) {
+                    delay(120L)
+                }
+            }
+            if (!wsConnected) {
+                showError("Live transfer channel unavailable — tap Refresh and check network")
+                return@launch
+            }
+            if (contacts.isEmpty() || resolveTargetDevice(recipientUsername, deviceName) == null) {
+                refreshAllFromBackend()
+            }
+            val groupTargets = resolveGroupTargetDevices(recipientName, recipientUsername, deviceName)
+            if (groupTargets != null) {
+                if (groupTargets.isEmpty()) {
+                    showError("No online trusted devices in $recipientName right now")
+                    return@launch
+                }
+                groupTargets.forEach { (peerName, peerUsername, dev) ->
+                    files.forEach { file ->
+                        launchLiveFileSend(file, peerName, peerUsername, dev, path)
+                    }
+                }
+                showMessage("Sending ${files.size} file(s) to ${groupTargets.size} device(s)")
+                return@launch
+            }
+            val targetDevice = resolveTargetDevice(recipientUsername, deviceName)
+            if (targetDevice == null) {
+                showError("No active target device found for $recipientName — tap Refresh")
+                return@launch
+            }
+            files.forEach { file ->
+                launchLiveFileSend(file, recipientName, recipientUsername, targetDevice, path)
+            }
+            showMessage("Sending ${files.size} file(s) to ${targetDevice.name}")
         }
-        val targetDevice = resolveTargetDevice(recipientUsername, deviceName)
-        if (targetDevice == null) {
-            showMessage("No active target device found for $recipientName")
-            return
+    }
+
+    private fun resolveGroupTargetDevices(
+        recipientName: String,
+        recipientUsername: String,
+        deviceName: String,
+    ): List<Triple<String, String, UserDevice>>? {
+        if (!recipientUsername.endsWith(" members") && deviceName != "All permitted online devices") {
+            return null
         }
-        files.forEach { file ->
-            launchLiveFileSend(file, recipientName, recipientUsername, targetDevice, path)
+        val group = groups.firstOrNull { it.name.equals(recipientName, ignoreCase = true) } ?: return emptyList()
+        val result = mutableListOf<Triple<String, String, UserDevice>>()
+        group.members.filter { it.userId != userProfile.userId }.forEach { member ->
+            val contact = contacts.firstOrNull { it.userId == member.userId } ?: return@forEach
+            val onlineDev = contact.devices.firstOrNull { it.isOnline && !it.isRevoked }
+                ?: contact.devices.firstOrNull { !it.isRevoked }
+            if (onlineDev != null) {
+                result.add(Triple(contact.effectiveName, contact.username, onlineDev))
+            }
         }
-        showMessage("Sending ${files.size} file(s) to ${targetDevice.name}")
+        return result
     }
 
     private fun resolveTargetDevice(recipientUsername: String, deviceName: String): UserDevice? {
         if (recipientUsername.equals(userProfile.username, ignoreCase = true)) {
             return myDevices.firstOrNull { it.name == deviceName && !it.isRevoked }
+                ?: myDevices.firstOrNull { !it.isCurrentDevice && !it.isRevoked && it.isOnline }
                 ?: myDevices.firstOrNull { !it.isCurrentDevice && !it.isRevoked }
         }
         val contact = contacts.firstOrNull { it.username.equals(recipientUsername, ignoreCase = true) }
         return contact?.devices?.firstOrNull { it.name == deviceName && !it.isRevoked }
+            ?: contact?.devices?.firstOrNull { it.isOnline && !it.isRevoked }
             ?: contact?.devices?.firstOrNull { !it.isRevoked }
     }
 
@@ -1495,8 +1884,25 @@ class TrustDropStore(
                 failActiveTransfer(txId, "Could not finalize transfer (connection lost)", "Transfer failed")
                 return@launch
             }
+            if (!file.contentUri.isNullOrBlank()) {
+                sessionPrefs.saveHistoryUri(txId, file.contentUri)
+            }
             activeTransfers = activeTransfers.filterNot { it.transferId == txId }
             syncTransferNotification(force = true)
+            val sentHistoryItem = TransferHistoryItem(
+                transferId = txId,
+                fileName = file.name,
+                fileSizeLabel = formatHumanBytes(fileBytes.size.toLong()),
+                direction = TransferDirection.SENDING,
+                peerName = recipientName,
+                deviceName = targetDevice.name,
+                path = path,
+                state = TransferState.COMPLETED,
+                sha256Verified = true,
+                timestamp = "Just now",
+                localUri = file.contentUri,
+            )
+            transferHistory = listOf(sentHistoryItem) + transferHistory.filterNot { it.transferId == txId }
             showMessage("Delivered ${file.name} (SHA-256 verified)")
             recordInAppNotification(
                 kind = NotificationKind.TRANSFER_DONE,
@@ -1509,6 +1915,7 @@ class TrustDropStore(
                 body = "Delivered to $recipientName (${targetDevice.name}) · SHA-256 verified",
                 isError = false,
             )
+            delay(450L)
             refreshAllFromBackend()
         }
         sendJobs[txId] = job
@@ -1612,11 +2019,11 @@ class TrustDropStore(
                 ),
             ) + transferHistory
             val detail = "${target.fileName}: $reason (${target.peerName} · ${target.deviceName})"
-            showMessage(detail)
+            showError(detail)
             recordInAppNotification(NotificationKind.DEVICE_ALERT, notifTitle, detail)
             postEventOsNotification(transferId, notifTitle, detail, isError = true)
         } else {
-            showMessage(reason)
+            showError(reason)
         }
     }
 
@@ -1698,9 +2105,8 @@ class TrustDropStore(
     fun markAllNotificationsRead() {
         notifications = notifications.map { it.copy(unread = false) }
         if (isBackendConnected) {
-            val token = authToken ?: return
             scope.launch {
-                runCatching { api.markAllNotificationsRead(settings.backendUrl, token) }
+                runCatching { executeAuthed { tok -> api.markAllNotificationsRead(settings.backendUrl, tok) } }
             }
         }
     }
