@@ -10,6 +10,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTextReplacement
 import com.trustdrop.app.state.TrustDropStore
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -38,6 +39,9 @@ class MainActivityLaunchTest {
 
         composeTestRule.onNodeWithText("Create Account").performClick()
         repeat(12) { composeTestRule.mainClock.advanceTimeBy(50) }
+
+        composeTestRule.onNodeWithText("TrustDrop User").performTextReplacement("Goutham Reddy")
+        repeat(4) { composeTestRule.mainClock.advanceTimeBy(50) }
 
         composeTestRule.onNodeWithText("Continue").performClick()
         repeat(12) { composeTestRule.mainClock.advanceTimeBy(50) }

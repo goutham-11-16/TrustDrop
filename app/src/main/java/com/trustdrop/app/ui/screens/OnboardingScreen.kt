@@ -151,24 +151,22 @@ fun OnboardingScreen(
                 .systemBarsPadding()
                 .imePadding(),
         ) { current ->
+            val scrollState = rememberScrollState()
             BoxWithConstraints(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
-                val scrollable = maxHeight < 640.dp
                 Column(
                     Modifier
                         .fillMaxWidth()
                         .widthIn(max = 520.dp)
-                        .then(
-                            if (scrollable) {
-                                Modifier.verticalScroll(rememberScrollState())
-                            } else {
-                                Modifier.fillMaxHeight()
-                            },
-                        )
+                        .heightIn(min = maxHeight)
+                        .verticalScroll(scrollState)
                         .padding(horizontal = 26.dp, vertical = 16.dp),
                 ) {
                     when (current) {
                         0 -> WelcomeStep(
-                            onContinue = { page = 1 },
+                            onContinue = {
+                                runCatching { focusManager.clearFocus(force = true) }
+                                page = 1
+                            },
                         )
                         1 -> IdentityStep(
                             username = username,
@@ -178,7 +176,10 @@ fun OnboardingScreen(
                             onUsernameChange = { username = it.take(24) },
                             onDisplayNameChange = { displayName = it.take(32) },
                             onRegenerate = { username = onGenerateUsername() },
-                            onBack = { page = 0 },
+                            onBack = {
+                                runCatching { focusManager.clearFocus(force = true) }
+                                page = 0
+                            },
                             onNext = {
                                 runCatching { focusManager.clearFocus(force = true) }
                                 page = 2
@@ -192,7 +193,10 @@ fun OnboardingScreen(
                                 backendUrl = it.take(120)
                                 onBackendUrlChange(backendUrl)
                             },
-                            onBack = { page = 1 },
+                            onBack = {
+                                runCatching { focusManager.clearFocus(force = true) }
+                                page = 1
+                            },
                             onFinish = {
                                 runCatching { focusManager.clearFocus(force = true) }
                                 onBackendUrlChange(backendUrl)
