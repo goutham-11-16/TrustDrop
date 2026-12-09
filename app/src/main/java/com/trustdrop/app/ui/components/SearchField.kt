@@ -51,7 +51,8 @@ fun SearchField(
     val keyboardController = LocalSoftwareKeyboardController.current
     val submit = {
         onSubmit()
-        focusManager.clearFocus()
+        keyboardController?.hide()
+        runCatching { focusManager.clearFocus(force = true) }
     }
 
     Row(

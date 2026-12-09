@@ -16,7 +16,6 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -121,8 +120,7 @@ fun OnboardingScreen(
     Box(
         modifier = modifier
             .fillMaxSize()
-            .background(Color.Black)
-            .pointerInput(Unit) { detectTapGestures { focusManager.clearFocus() } },
+            .background(Color.Black),
     ) {
         MeshGradientBackground(palette = palette)
         Box(
@@ -182,7 +180,7 @@ fun OnboardingScreen(
                             onRegenerate = { username = onGenerateUsername() },
                             onBack = { page = 0 },
                             onNext = {
-                                focusManager.clearFocus()
+                                runCatching { focusManager.clearFocus(force = true) }
                                 page = 2
                             },
                         )
@@ -196,7 +194,7 @@ fun OnboardingScreen(
                             },
                             onBack = { page = 1 },
                             onFinish = {
-                                focusManager.clearFocus()
+                                runCatching { focusManager.clearFocus(force = true) }
                                 onBackendUrlChange(backendUrl)
                                 onComplete(username, displayName, deviceName)
                             },
@@ -340,7 +338,11 @@ private fun ColumnScope.IdentityStep(
         Spacer(Modifier.width(8.dp))
         Text(
             text = if (isAvailable) {
-                "Available · Permanent ID $permanentUserId stays fixed if you rename later."
+                if (permanentUserId.isNotBlank()) {
+                    "Available · Permanent ID $permanentUserId stays fixed if you rename later."
+                } else {
+                    "Available · Permanent ID is assigned on registration and stays fixed if you rename later."
+                }
             } else {
                 "Enter at least 4 characters using letters, numbers, or _."
             },
