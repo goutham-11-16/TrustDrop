@@ -1,0 +1,26 @@
+services:
+  - type: web
+    name: trustdrop-secondary
+    runtime: docker
+    dockerfilePath: ./backend/Dockerfile
+    dockerContext: ./backend
+    plan: free
+    healthCheckPath: /api/v1/health
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: "3000"
+      - key: TRUST_PROXY
+        value: "1"
+      - key: PG_POOL_MAX
+        value: "8"
+      - key: TOKEN_SECRET
+        sync: false
+      - key: DATABASE_URL
+        sync: false
+      - key: PG_CA_CERT
+        sync: false
+      - key: CORS_ORIGINS
+        sync: false

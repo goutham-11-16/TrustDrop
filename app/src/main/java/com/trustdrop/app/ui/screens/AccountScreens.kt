@@ -798,20 +798,29 @@ fun SettingsScreen(
 
     if (showServerDialog) {
         var urlInput by remember { mutableStateOf(store.settings.backendUrl) }
+        var backupInput by remember { mutableStateOf(store.settings.backupBackendUrl) }
         AlertDialog(
             onDismissRequest = { showServerDialog = false },
-            title = { Text("Backend Server URL") },
+            title = { Text("Backend Servers & Failover") },
             text = {
                 Column {
                     OutlinedTextField(
                         value = urlInput,
                         onValueChange = { urlInput = it },
-                        label = { Text("URL (e.g. http://127.0.0.1:3000)") },
+                        label = { Text("Primary Server URL") },
+                        singleLine = true,
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    OutlinedTextField(
+                        value = backupInput,
+                        onValueChange = { backupInput = it },
+                        label = { Text("Backup / Failover URL (optional)") },
+                        placeholder = { Text("https://second-server.example.com") },
                         singleLine = true,
                     )
                     Spacer(Modifier.height(8.dp))
                     Text(
-                        "USB ADB: http://127.0.0.1:3000 (after adb reverse tcp:3000 tcp:3000)\nWi-Fi LAN: http://<host-ip>:3000",
+                        "When both servers share one PostgreSQL DB + TOKEN_SECRET, TrustDrop fails over seamlessly without re-login.",
                         style = MaterialTheme.typography.bodyMedium,
                         fontSize = 12.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -822,13 +831,26 @@ fun SettingsScreen(
                 TextButton(
                     onClick = {
                         store.updateBackendUrl(urlInput)
+                        store.updateBackupBackendUrl(backupInput)
                         store.testBackendConnection()
                         showServerDialog = false
                     },
                 ) { Text("Save & Test") }
             },
             dismissButton = {
-                TextButton(onClick = { showServerDialog = false }) { Text("Cancel") }
+                Row {
+                    if (backupInput.isNotBlank()) {
+                        TextButton(
+                            onClick = {
+                                store.updateBackendUrl(urlInput)
+                                store.updateBackupBackendUrl(backupInput)
+                                store.swapServersAndReconnect()
+                                showServerDialog = false
+                            },
+                        ) { Text("Swap") }
+                    }
+                    TextButton(onClick = { showServerDialog = false }) { Text("Cancel") }
+                }
             },
         )
     }

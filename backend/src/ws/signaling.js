@@ -71,10 +71,14 @@ const WS_MAX_PAYLOAD_BYTES = 128 * 1024;
 const WS_MSG_WINDOW_MS = 5000;
 const WS_MSG_MAX_PER_WINDOW = 250;
 
-export function createSignalingHub({ config, db }) {
+export function createSignalingHub({ config, db, pubSubFactory = null }) {
+  const serverId = newId('srv');
   const wss = new WebSocketServer({ noServer: true, maxPayload: WS_MAX_PAYLOAD_BYTES });
   const deviceSockets = new Map(); // deviceId -> Set<WebSocket>
   const userOnlineDevices = new Map(); // userId -> Set<deviceId>
+  const remoteOnlineDevices = new Map(); // deviceId -> { userId, serverId }
+  let bus = null;
+  let presenceRefreshTimer = null;
 
   wss.on('error', (err) => {
     console.error('[trustdrop-ws] WebSocketServer error:', err.message);
@@ -90,33 +94,7 @@ export function createSignalingHub({ config, db }) {
     }
   }
 
-  function isDeviceOnline(deviceId) {
-    const set = deviceSockets.get(deviceId);
-    return Boolean(set && set.size > 0);
-  }
-
-  function onlineDeviceCount() {
-    let count = 0;
-    for (const set of deviceSockets.values()) {
-      if (set.size > 0) count += 1;
-    }
-    return count;
-  }
-
-  function broadcastUserEvent(userId, payload, excludeDeviceId = null) {
-    const devs = userOnlineDevices.get(userId);
-    if (!devs) return;
-    for (const devId of devs) {
-      if (excludeDeviceId && devId === excludeDeviceId) continue;
-      const sockets = deviceSockets.get(devId);
-      if (!sockets) continue;
-      for (const ws of sockets) {
-        sendJson(ws, payload);
-      }
-    }
-  }
-
-  function sendToDevice(deviceId, payload) {
+  function deliverLocal(deviceId, payload) {
     const sockets = deviceSockets.get(deviceId);
     if (!sockets) return false;
     let delivered = false;
@@ -127,6 +105,144 @@ export function createSignalingHub({ config, db }) {
       }
     }
     return delivered;
+  }
+
+  function deliverLocalUser(userId, payload, excludeDeviceId = null) {
+    const devs = userOnlineDevices.get(userId);
+    if (!devs) return;
+    for (const devId of devs) {
+      if (excludeDeviceId && devId === excludeDeviceId) continue;
+      deliverLocal(devId, payload);
+    }
+  }
+
+  function disconnectLocalDevice(deviceId, reason = 'Session closed') {
+    const sockets = deviceSockets.get(deviceId);
+    if (!sockets) return;
+    for (const ws of sockets) {
+      try {
+        sendJson(ws, { type: 'session:revoked', reason });
+        ws.close(4001, reason);
+      } catch {
+        // ignore close failures
+      }
+    }
+  }
+
+  async function publishCluster(msg) {
+    if (!bus) return;
+    try {
+      await bus.publish({ origin: serverId, ...msg });
+    } catch {
+      // ignore transient publish errors
+    }
+  }
+
+  async function handleClusterEvent(msg) {
+    if (!msg || msg.origin === serverId) return;
+    if (msg.kind === 'presence') {
+      if (msg.online) {
+        remoteOnlineDevices.set(msg.deviceId, { userId: msg.userId, serverId: msg.origin });
+      } else {
+        const cur = remoteOnlineDevices.get(msg.deviceId);
+        if (!cur || cur.serverId === msg.origin) {
+          remoteOnlineDevices.delete(msg.deviceId);
+        }
+      }
+    } else if (msg.kind === 'relay') {
+      deliverLocal(msg.targetDeviceId, msg.envelope);
+    } else if (msg.kind === 'relay_ref') {
+      if (!deviceSockets.has(msg.targetDeviceId)) return;
+      try {
+        const row = await db.get('SELECT payload_json FROM ws_relay_queue WHERE msg_id = $1', [msg.msgId]);
+        if (row?.payload_json) {
+          await db.run('DELETE FROM ws_relay_queue WHERE msg_id = $1', [msg.msgId]).catch(() => {});
+          deliverLocal(msg.targetDeviceId, JSON.parse(row.payload_json));
+        }
+      } catch {
+        // ignore malformed or already consumed queue entry
+      }
+    } else if (msg.kind === 'broadcast_user') {
+      deliverLocalUser(msg.userId, msg.payload, msg.excludeDeviceId || null);
+    } else if (msg.kind === 'disconnect_device') {
+      disconnectLocalDevice(msg.deviceId, msg.reason || 'Session closed');
+    }
+  }
+
+  async function initCluster() {
+    const createSub = pubSubFactory || (typeof db.createPubSub === 'function' ? db.createPubSub.bind(db) : null);
+    if (!createSub) return;
+    try {
+      const existing = await db.all(
+        'SELECT device_id, user_id, server_id FROM ws_online_devices WHERE server_id != $1',
+        [serverId],
+      );
+      for (const row of existing) {
+        remoteOnlineDevices.set(row.device_id, { userId: row.user_id, serverId: row.server_id });
+      }
+      bus = await createSub('trustdrop_ws_bus', (ev) => {
+        handleClusterEvent(ev).catch(() => {});
+      });
+      presenceRefreshTimer = setInterval(() => {
+        if (deviceSockets.size === 0) return;
+        const now = new Date().toISOString();
+        db.run('UPDATE ws_online_devices SET updated_at = $1 WHERE server_id = $2', [now, serverId]).catch(() => {});
+      }, 60_000);
+      presenceRefreshTimer.unref?.();
+    } catch (err) {
+      console.error('[trustdrop-ws] cluster sync init warning:', err.message);
+    }
+  }
+
+  function isDeviceOnline(deviceId) {
+    const set = deviceSockets.get(deviceId);
+    if (Boolean(set && set.size > 0)) return true;
+    return remoteOnlineDevices.has(deviceId);
+  }
+
+  function onlineDeviceCount() {
+    const seen = new Set(remoteOnlineDevices.keys());
+    for (const [devId, set] of deviceSockets.entries()) {
+      if (set.size > 0) seen.add(devId);
+    }
+    return seen.size;
+  }
+
+  function broadcastUserEvent(userId, payload, excludeDeviceId = null) {
+    deliverLocalUser(userId, payload, excludeDeviceId);
+    if (bus) {
+      publishCluster({ kind: 'broadcast_user', userId, payload, excludeDeviceId }).catch(() => {});
+    }
+  }
+
+  async function sendToDevice(deviceId, payload) {
+    if (deliverLocal(deviceId, payload)) return true;
+    if (!bus) return false;
+
+    let remoteOnline = remoteOnlineDevices.has(deviceId);
+    if (!remoteOnline) {
+      const row = await db.get('SELECT user_id, server_id FROM ws_online_devices WHERE device_id = $1', [deviceId]).catch(() => null);
+      if (row && row.server_id !== serverId) {
+        remoteOnlineDevices.set(deviceId, { userId: row.user_id, serverId: row.server_id });
+        remoteOnline = true;
+      }
+    }
+    if (!remoteOnline) return false;
+
+    const encoded = JSON.stringify(payload);
+    if (Buffer.byteLength(encoded, 'utf8') < 7000) {
+      await publishCluster({ kind: 'relay', targetDeviceId: deviceId, envelope: payload });
+    } else {
+      const msgId = newId('qmsg');
+      const expiresAt = new Date(Date.now() + 2 * 60_000).toISOString();
+      await db.run(
+        `INSERT INTO ws_relay_queue (msg_id, target_device_id, payload_json, expires_at)
+         VALUES ($1, $2, $3, $4)`,
+        [msgId, deviceId, encoded, expiresAt],
+      );
+      await publishCluster({ kind: 'relay_ref', targetDeviceId: deviceId, msgId });
+    }
+    return true;
   }
 
   async function notifyPresenceChange(userId, deviceId, isOnline) {
@@ -155,15 +271,9 @@ export function createSignalingHub({ config, db }) {
   }
 
   function disconnectDevice(deviceId, reason = 'Session closed') {
-    const sockets = deviceSockets.get(deviceId);
-    if (!sockets) return;
-    for (const ws of sockets) {
-      try {
-        sendJson(ws, { type: 'session:revoked', reason });
-        ws.close(4001, reason);
-      } catch {
-        // ignore close failures
-      }
+    disconnectLocalDevice(deviceId, reason);
+    if (bus) {
+      publishCluster({ kind: 'disconnect_device', deviceId, reason }).catch(() => {});
     }
   }
 
@@ -256,7 +366,7 @@ export function createSignalingHub({ config, db }) {
       }
     }
 
-    const delivered = sendToDevice(targetDeviceId, envelope);
+    const delivered = await sendToDevice(targetDeviceId, envelope);
     if (!delivered) {
       sendJson(ws, {
         type: 'peer:offline',
@@ -311,6 +421,16 @@ export function createSignalingHub({ config, db }) {
 
     const now = new Date().toISOString();
     await db.run('UPDATE devices SET last_seen = $1 WHERE device_id = $2', [now, deviceId]).catch(() => {});
+    if (bus && !wasOnline) {
+      await db.run(
+        `INSERT INTO ws_online_devices (device_id, user_id, server_id, updated_at)
+         VALUES ($1, $2, $3, $4)
+         ON CONFLICT (device_id) DO UPDATE SET user_id = EXCLUDED.user_id, server_id = EXCLUDED.server_id, updated_at = EXCLUDED.updated_at`,
+        [deviceId, userId, serverId, now],
+      ).catch(() => {});
+      remoteOnlineDevices.delete(deviceId);
+      publishCluster({ kind: 'presence', deviceId, userId, online: true }).catch(() => {});
+    }
 
     sendJson(ws, {
       type: 'session:ready',
@@ -385,6 +505,10 @@ export function createSignalingHub({ config, db }) {
           }
           const closedAt = new Date().toISOString();
           db.run('UPDATE devices SET last_seen = $1 WHERE device_id = $2', [closedAt, deviceId]).catch(() => {});
+          if (bus) {
+            db.run('DELETE FROM ws_online_devices WHERE device_id = $1 AND server_id = $2', [deviceId, serverId]).catch(() => {});
+            publishCluster({ kind: 'presence', deviceId, userId, online: false }).catch(() => {});
+          }
           notifyPresenceChange(userId, deviceId, false).catch(() => {});
         }
       }
@@ -466,8 +590,14 @@ export function createSignalingHub({ config, db }) {
     }
   }
 
-  function close() {
+  async function close() {
     clearInterval(heartbeat);
+    if (presenceRefreshTimer) clearInterval(presenceRefreshTimer);
+    if (bus) {
+      await db.run('DELETE FROM ws_online_devices WHERE server_id = $1', [serverId]).catch(() => {});
+      await bus.close().catch(() => {});
+      bus = null;
+    }
     for (const client of wss.clients) {
       try {
         client.close();
@@ -479,6 +609,7 @@ export function createSignalingHub({ config, db }) {
   }
 
   return {
+    initCluster,
     handleUpgrade,
     isDeviceOnline,
     onlineDeviceCount,

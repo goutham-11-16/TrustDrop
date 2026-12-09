@@ -1,10 +1,17 @@
 package com.trustdrop.app
 
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
@@ -50,7 +57,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import com.trustdrop.app.notifications.TransferNotificationBridge
+import com.trustdrop.app.notifications.TrustDropNotifications
 import com.trustdrop.app.state.TrustDropStore
 import com.trustdrop.app.ui.components.BottomFadeScrim
 import com.trustdrop.app.ui.components.BottomTab
@@ -106,10 +116,24 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        TrustDropNotifications.ensureChannels(applicationContext)
+        handleIntentExtras(intent)
         setContent {
             val scope = rememberCoroutineScope()
             val store = remember { TrustDropStore(scope, applicationContext) }
             TrustDropRoot(store = store)
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIntentExtras(intent)
+    }
+
+    private fun handleIntentExtras(intent: Intent?) {
+        if (intent?.getBooleanExtra(TrustDropNotifications.EXTRA_OPEN_TRANSFERS, false) == true) {
+            TransferNotificationBridge.onOpenTransfersTabRequested?.invoke()
         }
     }
 }
@@ -147,6 +171,29 @@ fun TrustDropShell(store: TrustDropStore) {
     var showAddContactSheet by remember { mutableStateOf(false) }
     var showMyQrSheet by remember { mutableStateOf(false) }
     var qrSheetInitialTab by remember { mutableIntStateOf(0) }
+    val context = LocalContext.current
+
+    TransferNotificationBridge.onOpenTransfersTabRequested = {
+        backStack.clear()
+        backStack.add(AppRoute.Root)
+        selectedTab = 3
+    }
+
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        val notifLauncher = rememberLauncherForActivityResult(
+            contract = ActivityResultContracts.RequestPermission(),
+        ) { }
+        LaunchedEffect(Unit) {
+            val act = context as? ComponentActivity ?: return@LaunchedEffect
+            val granted = ContextCompat.checkSelfPermission(
+                act,
+                Manifest.permission.POST_NOTIFICATIONS,
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                runCatching { notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS) }
+            }
+        }
+    }
 
     val currentRoute = backStack.lastOrNull() ?: AppRoute.Root
     val isRoot = currentRoute == AppRoute.Root

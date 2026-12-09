@@ -57,14 +57,21 @@ class TrustDropApiClient {
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
 
     private val client = OkHttpClient.Builder()
-        .connectTimeout(5, TimeUnit.SECONDS)
-        .readTimeout(12, TimeUnit.SECONDS)
-        .writeTimeout(12, TimeUnit.SECONDS)
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(25, TimeUnit.SECONDS)
+        .writeTimeout(25, TimeUnit.SECONDS)
         .pingInterval(25, TimeUnit.SECONDS)
         .build()
 
+    // Secondary PaaS hosts (e.g. Render Free) take ~50s to cold-start from sleep.
+    private val wakeClient = client.newBuilder()
+        .connectTimeout(25, TimeUnit.SECONDS)
+        .readTimeout(70, TimeUnit.SECONDS)
+        .callTimeout(75, TimeUnit.SECONDS)
+        .build()
+
     private fun normalizeBase(serverUrl: String): String {
-        return serverUrl.trim().trimEnd('/').ifBlank { "http://127.0.0.1:3000" }
+        return serverUrl.trim().trimEnd('/').ifBlank { "https://3000-agrfsfzpytccx5pfvelbqk77cu.instabox.tech" }
     }
 
     private fun apiUrl(serverUrl: String, path: String): String {
@@ -88,6 +95,7 @@ class TrustDropApiClient {
         method: String = "GET",
         token: String? = null,
         body: JSONObject? = null,
+        httpClient: OkHttpClient = client,
     ): JSONObject = withContext(Dispatchers.IO) {
         val builder = Request.Builder().url(apiUrl(serverUrl, path))
         if (!token.isNullOrBlank()) {
@@ -100,7 +108,7 @@ class TrustDropApiClient {
             "DELETE" -> if (reqBody != null) builder.delete(reqBody) else builder.delete()
             else -> builder.get()
         }
-        client.newCall(builder.build()).execute().use { resp ->
+        httpClient.newCall(builder.build()).execute().use { resp ->
             val raw = resp.body?.string().orEmpty()
             val obj = runCatching {
                 if (raw.isBlank()) JSONObject() else JSONObject(raw)
@@ -114,7 +122,7 @@ class TrustDropApiClient {
     }
 
     suspend fun checkHealth(serverUrl: String): Boolean {
-        val res = executeJson(serverUrl, "/health")
+        val res = executeJson(serverUrl, "/health", httpClient = wakeClient)
         return res.optString("status") == "ok" && res.optBoolean("dbConnected", true)
     }
 

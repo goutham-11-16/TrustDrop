@@ -207,5 +207,6 @@ data class AppSettingsState(
     val autoAcceptOwnDevices: Boolean = true,
     val defaultPermission: TransferPermission = TransferPermission.ASK_EVERY_TIME,
     val notificationsEnabled: Boolean = true,
-    val backendUrl: String = "http://127.0.0.1:3000",
+    val backendUrl: String = "https://3000-agrfsfzpytccx5pfvelbqk77cu.instabox.tech",
+    val backupBackendUrl: String = "",
 )

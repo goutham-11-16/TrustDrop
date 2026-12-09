@@ -5,6 +5,7 @@ import com.trustdrop.app.ui.theme.ThemeMode
 
 data class PersistedSession(
     val serverUrl: String = DEFAULT_BACKEND_URL,
+    val backupServerUrl: String = "",
     val authToken: String? = null,
     val refreshToken: String? = null,
     val userId: String? = null,
@@ -18,7 +19,7 @@ data class PersistedSession(
         get() = (!authToken.isNullOrBlank() || !refreshToken.isNullOrBlank()) && !deviceId.isNullOrBlank()
 
     companion object {
-        const val DEFAULT_BACKEND_URL = "http://127.0.0.1:3000"
+        const val DEFAULT_BACKEND_URL = "https://3000-agrfsfzpytccx5pfvelbqk77cu.instabox.tech"
     }
 }
 
@@ -34,6 +35,7 @@ class TrustDropSessionPrefs(context: Context?) {
                 ?.trim()
                 ?.ifBlank { PersistedSession.DEFAULT_BACKEND_URL }
                 ?: PersistedSession.DEFAULT_BACKEND_URL,
+            backupServerUrl = prefs.getString("backup_server_url", "")?.trim().orEmpty(),
             authToken = prefs.getString("auth_token", null),
             refreshToken = prefs.getString("refresh_token", null),
             userId = prefs.getString("user_id", null),
@@ -69,6 +71,10 @@ class TrustDropSessionPrefs(context: Context?) {
 
     fun saveServerUrl(url: String) {
         prefs?.edit()?.putString("server_url", url.trim().trimEnd('/'))?.apply()
+    }
+
+    fun saveBackupServerUrl(url: String) {
+        prefs?.edit()?.putString("backup_server_url", url.trim().trimEnd('/'))?.apply()
     }
 
     fun saveThemeMode(mode: ThemeMode) {

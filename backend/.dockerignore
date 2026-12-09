@@ -1,0 +1,7 @@
+node_modules
+data
+pgdata
+backups
+.env
+test
+scripts

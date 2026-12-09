@@ -54,7 +54,8 @@ export async function createTrustDropBackend(configOverrides = {}) {
   });
   app.use(express.json({ limit: '512kb' }));
 
-  const hub = createSignalingHub({ config, db });
+  const hub = createSignalingHub({ config, db, pubSubFactory: configOverrides.pubSubFactory || null });
+  await hub.initCluster();
   const requireAuth = createAuthMiddleware({ config, db });
 
   const strictLimiter = rateLimits.limiter({
@@ -146,7 +147,7 @@ export async function createTrustDropBackend(configOverrides = {}) {
     async close() {
       clearInterval(cleanupTimer);
       rateLimits.close();
-      hub.close();
+      await hub.close();
       await new Promise((resolve) => server.close(resolve));
       await db.close();
     },

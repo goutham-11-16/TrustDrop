@@ -13,6 +13,9 @@ import androidx.compose.runtime.setValue
 import com.trustdrop.app.crypto.DeviceKeyManager
 import com.trustdrop.app.data.*
 import com.trustdrop.app.network.TrustDropApiClient
+import com.trustdrop.app.notifications.TransferForegroundService
+import com.trustdrop.app.notifications.TransferNotificationBridge
+import com.trustdrop.app.notifications.TrustDropNotifications
 import com.trustdrop.app.ui.theme.ThemeMode
 import com.trustdrop.app.ui.theme.TrustDropColors
 import kotlinx.coroutines.CompletableDeferred
@@ -86,6 +89,7 @@ class TrustDropStore(
         AppSettingsState(
             themeMode = initialPersisted.themeMode,
             backendUrl = initialPersisted.serverUrl,
+            backupBackendUrl = initialPersisted.backupServerUrl,
         ),
     )
         private set
@@ -166,7 +170,15 @@ class TrustDropStore(
     private var reconnectAttempt: Int = 0
     private var intentionalClose: Boolean = false
 
-    private val outgoingAcceptWaiters = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
+    private enum class OfferOutcome {
+        ACCEPTED,
+        REJECTED,
+        PEER_OFFLINE,
+        FAILED,
+        TIMEOUT,
+    }
+
+    private val outgoingAcceptWaiters = ConcurrentHashMap<String, CompletableDeferred<OfferOutcome>>()
     private val incomingStates = ConcurrentHashMap<String, IncomingSessionState>()
     private val sendJobs = ConcurrentHashMap<String, Job>()
 
@@ -187,6 +199,15 @@ class TrustDropStore(
     )
 
     init {
+        TransferNotificationBridge.onAcceptIncoming = {
+            scope.launch(Dispatchers.Main) { acceptIncomingTransfer() }
+        }
+        TransferNotificationBridge.onRejectIncoming = {
+            scope.launch(Dispatchers.Main) { rejectIncomingTransfer() }
+        }
+        TransferNotificationBridge.onCancelAllTransfers = {
+            scope.launch(Dispatchers.Main) { cancelAllActiveTransfers() }
+        }
         startTransferTicker()
         if (initialPersisted.hasSession) {
             scope.launch {
@@ -209,6 +230,36 @@ class TrustDropStore(
         sessionPrefs.saveServerUrl(clean)
     }
 
+    fun updateBackupBackendUrl(newUrl: String) {
+        val clean = newUrl.trim().trimEnd('/')
+        settings = settings.copy(backupBackendUrl = clean)
+        sessionPrefs.saveBackupServerUrl(clean)
+    }
+
+    fun swapServersAndReconnect() {
+        val backup = settings.backupBackendUrl.trim().trimEnd('/')
+        if (backup.isBlank()) return
+        val prevPrimary = settings.backendUrl
+        settings = settings.copy(backendUrl = backup, backupBackendUrl = prevPrimary)
+        sessionPrefs.saveServerUrl(backup)
+        sessionPrefs.saveBackupServerUrl(prevPrimary)
+        showMessage("Switched active server to $backup")
+        reconnectOrSync()
+    }
+
+    private suspend fun tryPromoteBackupServer(): Boolean {
+        val backup = settings.backupBackendUrl.trim().trimEnd('/')
+        val current = settings.backendUrl.trim().trimEnd('/')
+        if (backup.isBlank() || backup == current) return false
+        val ok = runCatching { api.checkHealth(backup) }.getOrDefault(false)
+        if (!ok) return false
+        settings = settings.copy(backendUrl = backup, backupBackendUrl = current)
+        sessionPrefs.saveServerUrl(backup)
+        sessionPrefs.saveBackupServerUrl(current)
+        showMessage("Primary unavailable · switched to backup server")
+        return true
+    }
+
     fun testBackendConnection() {
         scope.launch {
             val url = settings.backendUrl
@@ -216,6 +267,9 @@ class TrustDropStore(
             if (ok) {
                 backendStatusText = if (isBackendConnected) "Connected ($url)" else "Reachable ($url)"
                 showMessage("Backend reachable at $url")
+            } else if (tryPromoteBackupServer()) {
+                val active = settings.backendUrl
+                backendStatusText = if (isBackendConnected) "Connected ($active)" else "Reachable ($active)"
             } else {
                 backendStatusText = "Unreachable ($url)"
                 showMessage("Could not reach backend at $url")
@@ -329,6 +383,10 @@ class TrustDropStore(
             connectWebSocket()
             showMessage("Registered as ${auth.user.username}")
         }.onFailure { err ->
+            if (tryPromoteBackupServer()) {
+                registerWithBackend(username, displayName, deviceName)
+                return
+            }
             isBackendConnected = false
             backendStatusText = "Offline (${err.message ?: "connection failed"})"
             showMessage("Backend unavailable (${err.message}); check server URL in Settings")
@@ -336,9 +394,14 @@ class TrustDropStore(
     }
 
     private suspend fun resumeAuthenticatedSession() {
-        val url = settings.backendUrl
+        var url = settings.backendUrl
         val token = authToken
         backendStatusText = "Syncing with $url…"
+        val initialCheck = runCatching { api.checkHealth(url) }.getOrDefault(false)
+        if (!initialCheck && tryPromoteBackupServer()) {
+            url = settings.backendUrl
+            backendStatusText = "Syncing with backup $url…"
+        }
         val meAttempt = if (!token.isNullOrBlank()) runCatching { api.getMe(url, token) } else Result.failure(IllegalStateException("Missing access token"))
         val resolved = meAttempt.recoverCatching {
             val savedRt = refreshToken
@@ -425,6 +488,7 @@ class TrustDropStore(
             onClosed = { code, reason ->
                 scope.launch(Dispatchers.Main) {
                     wsConnected = false
+                    failPendingTransfersOnDisconnect("Connection closed: $reason")
                     if (code == 4001) {
                         isBackendConnected = false
                         showMessage("Session disconnected: $reason")
@@ -433,9 +497,10 @@ class TrustDropStore(
                     }
                 }
             },
-            onFailure = {
+            onFailure = { err ->
                 scope.launch(Dispatchers.Main) {
                     wsConnected = false
+                    failPendingTransfersOnDisconnect(err.message ?: "Network connection lost")
                     if (!intentionalClose && isBackendConnected) {
                         scheduleWsReconnect()
                     }
@@ -446,13 +511,16 @@ class TrustDropStore(
 
     private fun scheduleWsReconnect() {
         if (reconnectJob?.isActive == true || !isBackendConnected || authToken.isNullOrBlank()) return
-        val delaysMs = longArrayOf(1000L, 2000L, 4000L, 8000L, 15000L)
+        val delaysMs = longArrayOf(1000L, 2000L, 4000L, 8000L, 15000L, 30000L, 60000L)
         val waitMs = delaysMs[reconnectAttempt.coerceAtMost(delaysMs.lastIndex)]
         reconnectAttempt += 1
         backendStatusText = "Reconnecting… (${waitMs / 1000}s)"
         reconnectJob = scope.launch {
             delay(waitMs)
             if (isBackendConnected && !intentionalClose) {
+                if (reconnectAttempt >= 2) {
+                    tryPromoteBackupServer()
+                }
                 connectWebSocket()
             }
         }
@@ -540,7 +608,7 @@ class TrustDropStore(
                     beginReceivingSession(state)
                 } else {
                     val ext = fileName.substringAfterLast('.', "FILE").uppercase()
-                    pendingIncomingRequest = IncomingTransferRequest(
+                    val req = IncomingTransferRequest(
                         requestId = transferId,
                         senderName = fromDisplay,
                         senderUsername = fromUsername,
@@ -553,15 +621,50 @@ class TrustDropStore(
                         path = path,
                         sha256Expected = shaExpected.ifBlank { "sha256:pending" },
                     )
+                    pendingIncomingRequest = req
+                    recordInAppNotification(
+                        kind = NotificationKind.INCOMING_TRANSFER,
+                        title = "Incoming file from $fromDisplay",
+                        body = "$fileName (${req.fileSizeLabel}) from $fromDeviceName",
+                    )
+                    appContext?.let { ctx ->
+                        TrustDropNotifications.postIncomingTransferNotification(ctx, req, settings.notificationsEnabled)
+                    }
                 }
             }
             "transfer:accept" -> {
                 val txId = frame.optString("transferId")
-                outgoingAcceptWaiters[txId]?.complete(true)
+                outgoingAcceptWaiters[txId]?.complete(OfferOutcome.ACCEPTED)
             }
             "transfer:reject" -> {
                 val txId = frame.optString("transferId")
-                outgoingAcceptWaiters[txId]?.complete(false)
+                outgoingAcceptWaiters[txId]?.complete(OfferOutcome.REJECTED)
+            }
+            "peer:offline" -> {
+                val txId = frame.optString("transferId")
+                val targetDevId = frame.optString("targetDeviceId")
+                if (targetDevId.isNotBlank()) {
+                    myDevices = myDevices.map { if (it.deviceId == targetDevId) it.copy(isOnline = false, lastSeen = "Offline") else it }
+                    contacts = contacts.map { c ->
+                        c.copy(devices = c.devices.map { if (it.deviceId == targetDevId) it.copy(isOnline = false, lastSeen = "Offline") else it })
+                    }
+                }
+                if (txId.isNotBlank()) {
+                    val waiter = outgoingAcceptWaiters[txId]
+                    if (waiter != null) {
+                        waiter.complete(OfferOutcome.PEER_OFFLINE)
+                    } else {
+                        sendJobs.remove(txId)?.cancel()
+                        incomingStates.remove(txId)
+                        failActiveTransfer(
+                            transferId = txId,
+                            reason = "Peer device is offline",
+                            notifTitle = "Transfer failed · Device offline",
+                        )
+                    }
+                } else {
+                    showMessage("Peer device is offline")
+                }
             }
             "transfer:chunk" -> {
                 val txId = frame.optString("transferId")
@@ -595,6 +698,7 @@ class TrustDropStore(
                         etaLabel = formatEta(remBytes, bps),
                     )
                 }
+                syncTransferNotification()
                 sendWsRelay(
                     type = "transfer:chunk-ack",
                     targetDeviceId = state.senderDeviceId,
@@ -619,6 +723,7 @@ class TrustDropStore(
                     if (tx.transferId != txId) tx
                     else tx.copy(state = TransferState.PAUSED, speedLabel = "0.0 MB/s", etaLabel = "Paused")
                 }
+                syncTransferNotification(force = true)
             }
             "transfer:resume" -> {
                 val txId = frame.optString("transferId")
@@ -626,12 +731,41 @@ class TrustDropStore(
                     if (tx.transferId != txId) tx
                     else tx.copy(state = TransferState.TRANSFERRING, etaLabel = "Resuming…")
                 }
+                syncTransferNotification(force = true)
             }
             "transfer:cancel" -> {
                 val txId = frame.optString("transferId")
                 incomingStates.remove(txId)
                 sendJobs.remove(txId)?.cancel()
+                if (pendingIncomingRequest?.requestId == txId) {
+                    pendingIncomingRequest = null
+                    appContext?.let { TrustDropNotifications.cancelIncomingTransferNotification(it) }
+                }
+                val cancelledTx = activeTransfers.firstOrNull { it.transferId == txId }
                 activeTransfers = activeTransfers.filterNot { it.transferId == txId }
+                syncTransferNotification(force = true)
+                if (cancelledTx != null) {
+                    transferHistory = listOf(
+                        TransferHistoryItem(
+                            transferId = cancelledTx.transferId,
+                            fileName = cancelledTx.fileName,
+                            fileSizeLabel = cancelledTx.fileSizeLabel,
+                            direction = cancelledTx.direction,
+                            peerName = cancelledTx.peerName,
+                            deviceName = cancelledTx.deviceName,
+                            path = cancelledTx.path,
+                            state = TransferState.CANCELLED,
+                            sha256Verified = false,
+                            timestamp = "Just now",
+                        ),
+                    ) + transferHistory
+                    postEventOsNotification(
+                        transferId = txId,
+                        title = "Transfer cancelled",
+                        body = "${cancelledTx.peerName} cancelled ${cancelledTx.fileName}",
+                        isError = false,
+                    )
+                }
                 showMessage("Transfer cancelled")
             }
             "transfer:complete" -> {
@@ -642,13 +776,27 @@ class TrustDropStore(
                 }
             }
             "error" -> {
-                val msg = frame.optString("message").ifBlank { frame.optString("code") }
+                val txId = frame.optString("transferId")
+                val code = frame.optString("code")
+                val msg = frame.optString("message").ifBlank { code.ifBlank { "Transfer error" } }
+                if (txId.isNotBlank()) {
+                    val waiter = outgoingAcceptWaiters[txId]
+                    if (waiter != null) {
+                        waiter.complete(OfferOutcome.FAILED)
+                    } else if (activeTransfers.any { it.transferId == txId }) {
+                        sendJobs.remove(txId)?.cancel()
+                        incomingStates.remove(txId)
+                        failActiveTransfer(txId, msg, "Transfer failed")
+                        return
+                    }
+                }
                 showMessage("Server: $msg")
             }
         }
     }
 
     private fun beginReceivingSession(state: IncomingSessionState) {
+        appContext?.let { TrustDropNotifications.cancelIncomingTransferNotification(it) }
         val tx = ActiveTransfer(
             transferId = state.transferId,
             fileName = state.fileName,
@@ -667,6 +815,7 @@ class TrustDropStore(
             sha256Preview = state.expectedHash.take(20).ifBlank { "verifying" },
         )
         activeTransfers = listOf(tx) + activeTransfers.filterNot { it.transferId == state.transferId }
+        syncTransferNotification(force = true)
         sendWsRelay(
             type = "transfer:accept",
             targetDeviceId = state.senderDeviceId,
@@ -685,6 +834,7 @@ class TrustDropStore(
                 etaLabel = "Verifying…",
             )
         }
+        syncTransferNotification(force = true)
         val assembled = withContext(Dispatchers.IO) {
             val out = ByteArrayOutputStream(state.receivedBytes.toInt().coerceAtLeast(0))
             for (i in 0 until state.totalChunks) {
@@ -704,6 +854,7 @@ class TrustDropStore(
 
         val savedLocation = saveReceivedBytes(state.fileName, assembled)
         activeTransfers = activeTransfers.filterNot { it.transferId == state.transferId }
+        syncTransferNotification(force = true)
         val item = TransferHistoryItem(
             transferId = state.transferId,
             fileName = state.fileName,
@@ -717,12 +868,30 @@ class TrustDropStore(
             timestamp = "Just now",
         )
         transferHistory = listOf(item) + transferHistory
-        showMessage(
-            if (verified) {
-                "Received ${state.fileName} (${savedLocation ?: "verified SHA-256"})"
+        val summaryMsg = if (verified) {
+            "Received ${state.fileName} (${savedLocation ?: "verified SHA-256"})"
+        } else {
+            "Checksum mismatch on ${state.fileName}"
+        }
+        showMessage(summaryMsg)
+        recordInAppNotification(
+            kind = if (verified) NotificationKind.TRANSFER_DONE else NotificationKind.DEVICE_ALERT,
+            title = if (verified) "File received · ${state.fileName}" else "Verification failed · ${state.fileName}",
+            body = if (verified) {
+                "From ${state.senderName} (${state.senderDeviceName}) · Saved ${savedLocation ?: "securely"}"
             } else {
-                "Checksum mismatch on ${state.fileName}"
+                "SHA-256 checksum mismatch from ${state.senderName}"
             },
+        )
+        postEventOsNotification(
+            transferId = state.transferId,
+            title = if (verified) "Received ${state.fileName}" else "Transfer failed · Checksum mismatch",
+            body = if (verified) {
+                "From ${state.senderName} (${state.senderDeviceName}) · SHA-256 verified"
+            } else {
+                "Checksum mismatch for ${state.fileName} from ${state.senderName}"
+            },
+            isError = !verified,
         )
         refreshAllFromBackend()
     }
@@ -1319,6 +1488,7 @@ class TrustDropStore(
             )
         }
         activeTransfers = newTransfers + activeTransfers
+        syncTransferNotification(force = true)
         showMessage("Sending ${files.size} file(s) to $deviceName")
     }
 
@@ -1361,8 +1531,9 @@ class TrustDropStore(
                 sha256Preview = hash.removePrefix("sha256:").take(16),
             )
             activeTransfers = listOf(initial) + activeTransfers
+            syncTransferNotification(force = true)
 
-            val acceptDeferred = CompletableDeferred<Boolean>()
+            val acceptDeferred = CompletableDeferred<OfferOutcome>()
             outgoingAcceptWaiters[txId] = acceptDeferred
 
             val sentOffer = sendWsRelay(
@@ -1377,16 +1548,50 @@ class TrustDropStore(
             )
             if (!sentOffer) {
                 outgoingAcceptWaiters.remove(txId)
-                activeTransfers = activeTransfers.filterNot { it.transferId == txId }
-                showMessage("WebSocket not connected")
+                failActiveTransfer(txId, "WebSocket not connected", "Transfer failed · Offline")
                 return@launch
             }
 
-            val accepted = withTimeoutOrNull(30_000L) { acceptDeferred.await() } ?: false
+            val outcome = withTimeoutOrNull(30_000L) { acceptDeferred.await() } ?: OfferOutcome.TIMEOUT
             outgoingAcceptWaiters.remove(txId)
-            if (!accepted) {
-                activeTransfers = activeTransfers.filterNot { it.transferId == txId }
-                showMessage("${file.name} declined or timed out")
+            if (outcome != OfferOutcome.ACCEPTED) {
+                when (outcome) {
+                    OfferOutcome.REJECTED -> {
+                        val rejectedTx = activeTransfers.firstOrNull { it.transferId == txId }
+                        activeTransfers = activeTransfers.filterNot { it.transferId == txId }
+                        syncTransferNotification(force = true)
+                        if (rejectedTx != null) {
+                            transferHistory = listOf(
+                                TransferHistoryItem(
+                                    transferId = rejectedTx.transferId,
+                                    fileName = rejectedTx.fileName,
+                                    fileSizeLabel = rejectedTx.fileSizeLabel,
+                                    direction = TransferDirection.SENDING,
+                                    peerName = recipientName,
+                                    deviceName = targetDevice.name,
+                                    path = path,
+                                    state = TransferState.CANCELLED,
+                                    sha256Verified = false,
+                                    timestamp = "Just now",
+                                ),
+                            ) + transferHistory
+                        }
+                        val msg = "$recipientName declined ${file.name}"
+                        showMessage(msg)
+                        recordInAppNotification(NotificationKind.DEVICE_ALERT, "Transfer declined", msg)
+                        postEventOsNotification(txId, "Transfer declined", msg, isError = true)
+                    }
+                    OfferOutcome.PEER_OFFLINE -> {
+                        failActiveTransfer(txId, "${targetDevice.name} is offline", "Transfer failed · Device offline")
+                    }
+                    OfferOutcome.FAILED -> {
+                        failActiveTransfer(txId, "Transfer rejected by server or peer", "Transfer failed")
+                    }
+                    OfferOutcome.TIMEOUT -> {
+                        failActiveTransfer(txId, "$recipientName did not respond in time", "Transfer timed out")
+                    }
+                    OfferOutcome.ACCEPTED -> Unit
+                }
                 return@launch
             }
 
@@ -1399,6 +1604,7 @@ class TrustDropStore(
                     val cur = activeTransfers.firstOrNull { it.transferId == txId }
                     if (cur == null || cur.state == TransferState.CANCELLED) {
                         sendWsRelay("transfer:cancel", targetDevice.deviceId, txId)
+                        syncTransferNotification(force = true)
                         return@launch
                     }
                     if (cur.state != TransferState.PAUSED) break
@@ -1410,7 +1616,7 @@ class TrustDropStore(
                 val slice = if (fileBytes.isEmpty()) ByteArray(0) else fileBytes.copyOfRange(from, to)
                 val b64 = Base64.encodeToString(slice, Base64.NO_WRAP)
 
-                sendWsRelay(
+                val sentChunk = sendWsRelay(
                     type = "transfer:chunk",
                     targetDeviceId = targetDevice.deviceId,
                     transferId = txId,
@@ -1419,6 +1625,10 @@ class TrustDropStore(
                         .put("totalChunks", totalChunks)
                         .put("dataB64", b64),
                 )
+                if (!sentChunk) {
+                    failActiveTransfer(txId, "Connection lost mid-transfer", "Transfer failed · Disconnected")
+                    return@launch
+                }
 
                 val doneBytes = to.toLong()
                 val progress = if (fileBytes.isEmpty()) 1f else doneBytes.toFloat() / fileBytes.size
@@ -1435,10 +1645,11 @@ class TrustDropStore(
                         etaLabel = formatEta(remBytes, bps),
                     )
                 }
+                syncTransferNotification()
                 delay(16L)
             }
 
-            sendWsRelay(
+            val sentComplete = sendWsRelay(
                 type = "transfer:complete",
                 targetDeviceId = targetDevice.deviceId,
                 transferId = txId,
@@ -1449,8 +1660,24 @@ class TrustDropStore(
                     .put("transferPath", path.name)
                     .put("sha256Verified", true),
             )
+            if (!sentComplete) {
+                failActiveTransfer(txId, "Could not finalize transfer (connection lost)", "Transfer failed")
+                return@launch
+            }
             activeTransfers = activeTransfers.filterNot { it.transferId == txId }
+            syncTransferNotification(force = true)
             showMessage("Delivered ${file.name} (SHA-256 verified)")
+            recordInAppNotification(
+                kind = NotificationKind.TRANSFER_DONE,
+                title = "Sent ${file.name}",
+                body = "Delivered to $recipientName (${targetDevice.name}) · SHA-256 verified",
+            )
+            postEventOsNotification(
+                transferId = txId,
+                title = "Sent ${file.name}",
+                body = "Delivered to $recipientName (${targetDevice.name}) · SHA-256 verified",
+                isError = false,
+            )
             refreshAllFromBackend()
         }
         sendJobs[txId] = job
@@ -1514,12 +1741,17 @@ class TrustDropStore(
                 transferId = transferId,
             )
         }
+        syncTransferNotification(force = true)
+    }
+
+    fun cancelAllActiveTransfers() {
+        activeTransfers.map { it.transferId }.forEach { cancelTransfer(it) }
     }
 
     fun cancelTransfer(transferId: String) {
         val target = activeTransfers.firstOrNull { it.transferId == transferId } ?: return
         sendJobs.remove(transferId)?.cancel()
-        outgoingAcceptWaiters.remove(transferId)?.complete(false)
+        outgoingAcceptWaiters.remove(transferId)?.complete(OfferOutcome.FAILED)
         incomingStates.remove(transferId)
         if (isBackendConnected && wsConnected) {
             val peerDev = resolveTargetDevice(target.peerUsername, target.deviceName)
@@ -1528,6 +1760,7 @@ class TrustDropStore(
             }
         }
         activeTransfers = activeTransfers.filterNot { it.transferId == transferId }
+        syncTransferNotification(force = true)
         transferHistory = listOf(
             TransferHistoryItem(
                 transferId = target.transferId,
@@ -1544,9 +1777,88 @@ class TrustDropStore(
         ) + transferHistory
     }
 
+    private fun failActiveTransfer(transferId: String, reason: String, notifTitle: String) {
+        val target = activeTransfers.firstOrNull { it.transferId == transferId }
+        activeTransfers = activeTransfers.filterNot { it.transferId == transferId }
+        syncTransferNotification(force = true)
+        if (target != null) {
+            transferHistory = listOf(
+                TransferHistoryItem(
+                    transferId = target.transferId,
+                    fileName = target.fileName,
+                    fileSizeLabel = target.fileSizeLabel,
+                    direction = target.direction,
+                    peerName = target.peerName,
+                    deviceName = target.deviceName,
+                    path = target.path,
+                    state = TransferState.FAILED,
+                    sha256Verified = false,
+                    timestamp = "Just now",
+                ),
+            ) + transferHistory
+            val detail = "${target.fileName}: $reason (${target.peerName} · ${target.deviceName})"
+            showMessage(detail)
+            recordInAppNotification(NotificationKind.DEVICE_ALERT, notifTitle, detail)
+            postEventOsNotification(transferId, notifTitle, detail, isError = true)
+        } else {
+            showMessage(reason)
+        }
+    }
+
+    private fun failPendingTransfersOnDisconnect(reason: String) {
+        outgoingAcceptWaiters.entries.toList().forEach { (txId, waiter) ->
+            waiter.complete(OfferOutcome.FAILED)
+            outgoingAcceptWaiters.remove(txId)
+        }
+        incomingStates.entries.toList().forEach { (txId, _) ->
+            incomingStates.remove(txId)
+            failActiveTransfer(txId, reason, "Transfer interrupted")
+        }
+    }
+
+    private fun syncTransferNotification(force: Boolean = false) {
+        val ctx = appContext ?: return
+        TransferForegroundService.sync(ctx, activeTransfers, force = force)
+    }
+
+    private fun postEventOsNotification(
+        transferId: String,
+        title: String,
+        body: String,
+        isError: Boolean,
+    ) {
+        val ctx = appContext ?: return
+        TrustDropNotifications.postTransferEventNotification(
+            context = ctx,
+            transferId = transferId,
+            title = title,
+            body = body,
+            isError = isError,
+            enabled = settings.notificationsEnabled,
+        )
+    }
+
+    private fun recordInAppNotification(
+        kind: NotificationKind,
+        title: String,
+        body: String,
+        contactId: String? = null,
+    ) {
+        val item = AppNotification(
+            id = "notif_${System.currentTimeMillis()}_${Random.nextInt(100, 999)}",
+            kind = kind,
+            title = title,
+            body = body,
+            timestamp = "Just now",
+            unread = true,
+            relatedContactId = contactId,
+        )
+        notifications = listOf(item) + notifications
+    }
+
     fun triggerSimulatedIncomingRequest() {
         val sender = contacts.firstOrNull { it.status == ContactStatus.ACCEPTED }
-        pendingIncomingRequest = IncomingTransferRequest(
+        val req = IncomingTransferRequest(
             requestId = "req_${Random.nextInt(100, 999)}",
             senderName = sender?.effectiveName ?: "Ananya",
             senderUsername = sender?.username ?: "@ananya_k",
@@ -1558,11 +1870,16 @@ class TrustDropStore(
             path = TransferPath.LAN_DIRECT,
             sha256Expected = "9f86d081884c...7a2b44e0",
         )
+        pendingIncomingRequest = req
+        appContext?.let { ctx ->
+            TrustDropNotifications.postIncomingTransferNotification(ctx, req, settings.notificationsEnabled)
+        }
     }
 
     fun acceptIncomingTransfer() {
         val req = pendingIncomingRequest ?: return
         pendingIncomingRequest = null
+        appContext?.let { TrustDropNotifications.cancelIncomingTransferNotification(it) }
         val liveState = incomingStates[req.requestId]
         if (liveState != null) {
             beginReceivingSession(liveState)
@@ -1588,12 +1905,14 @@ class TrustDropStore(
             sha256Preview = req.sha256Expected,
         )
         activeTransfers = listOf(tx) + activeTransfers
+        syncTransferNotification(force = true)
         showMessage("Receiving ${req.fileName}")
     }
 
     fun rejectIncomingTransfer() {
         val req = pendingIncomingRequest ?: return
         pendingIncomingRequest = null
+        appContext?.let { TrustDropNotifications.cancelIncomingTransferNotification(it) }
         val state = incomingStates.remove(req.requestId)
         if (state != null) {
             sendWsRelay("transfer:reject", state.senderDeviceId, state.transferId)
@@ -1650,6 +1969,7 @@ class TrustDropStore(
                     }
                 }
                 activeTransfers = nextList
+                syncTransferNotification()
                 if (completed.isNotEmpty()) {
                     val newHistory = completed.map { tx ->
                         TransferHistoryItem(
@@ -1666,6 +1986,15 @@ class TrustDropStore(
                         )
                     }
                     transferHistory = newHistory + transferHistory
+                    completed.forEach { tx ->
+                        postEventOsNotification(
+                            transferId = tx.transferId,
+                            title = if (tx.direction == TransferDirection.SENDING) "Sent ${tx.fileName}" else "Received ${tx.fileName}",
+                            body = "${tx.peerName} (${tx.deviceName}) · SHA-256 verified",
+                            isError = false,
+                        )
+                    }
+                    syncTransferNotification(force = true)
                 }
             }
         }

@@ -9,7 +9,9 @@ export function loadConfig(overrides = {}) {
   const nodeEnv = String(overrides.nodeEnv ?? env.NODE_ENV ?? 'development').trim();
   const port = Number(overrides.port ?? env.PORT ?? 3000);
   const databaseUrl = String(overrides.databaseUrl ?? env.DATABASE_URL ?? '').trim();
-  const sqlitePath = String(overrides.sqlitePath ?? env.SQLITE_PATH ?? './data/trustdrop.db').trim();
+  const sqlitePath = String(
+    overrides.sqlitePath ?? env.SQLITE_PATH ?? (env.VERCEL ? '/tmp/trustdrop.db' : './data/trustdrop.db'),
+  ).trim();
   const rawSecret = overrides.tokenSecret ?? env.TOKEN_SECRET;
   const tokenSecret = String(
     rawSecret !== undefined ? rawSecret : 'trustdrop-dev-secret-change-in-production',
@@ -60,7 +62,11 @@ export function loadConfig(overrides = {}) {
     throw new Error('FATAL: REFRESH_TOKEN_TTL_SECONDS must be a positive number');
   }
 
-  const pgCaCert = String(overrides.pgCaCert ?? env.PG_CA_CERT ?? '').trim();
+  const pgCaCert = String(overrides.pgCaCert ?? env.PG_CA_CERT ?? '')
+    .replace(/\\n/g, '\n')
+    .trim();
+  const rawPoolMax = Number(overrides.pgPoolMax ?? env.PG_POOL_MAX ?? 8);
+  const pgPoolMax = Number.isFinite(rawPoolMax) && rawPoolMax >= 1 && rawPoolMax <= 50 ? Math.floor(rawPoolMax) : 8;
   const disableRateLimit = Boolean(
     overrides.disableRateLimit ?? (String(env.DISABLE_RATE_LIMIT || '').toLowerCase() === 'true'),
   );
@@ -70,8 +76,8 @@ export function loadConfig(overrides = {}) {
   );
 
   // Default OFF so X-Forwarded-For spoofing cannot bypass IP rate limits when exposed directly.
-  // Set TRUST_PROXY=1 (or hop count / subnet) only behind a sanitizing reverse proxy.
-  const rawTrustProxy = overrides.trustProxy ?? env.TRUST_PROXY ?? false;
+  // Enable automatically when running behind Vercel's edge proxy unless explicitly disabled.
+  const rawTrustProxy = overrides.trustProxy ?? env.TRUST_PROXY ?? (env.VERCEL ? 1 : false);
   let trustProxy = false;
   if (rawTrustProxy === true || String(rawTrustProxy).toLowerCase() === 'true') {
     trustProxy = 1;
@@ -88,6 +94,7 @@ export function loadConfig(overrides = {}) {
     databaseUrl,
     sqlitePath,
     pgCaCert,
+    pgPoolMax,
     tokenSecret,
     tokenTtlSeconds,
     refreshTokenTtlSeconds,

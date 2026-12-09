@@ -26,6 +26,30 @@ function isLocalPgUrl(urlStr) {
   }
 }
 
+export function buildPgConnectionOptions(config) {
+  const rawUrl = config.databaseUrl;
+  const requireSsl = !isLocalPgUrl(rawUrl) && !/sslmode=disable/i.test(rawUrl);
+  let connectionString = rawUrl;
+  if (requireSsl) {
+    try {
+      const parsed = new URL(rawUrl);
+      // pg-connection-string ignores passed `ssl.ca` if `sslmode=require` stays in the URL
+      parsed.searchParams.delete('sslmode');
+      parsed.searchParams.delete('uselibpqcompat');
+      connectionString = parsed.toString();
+    } catch {
+      // keep raw connectionString if URL parsing fails
+    }
+  }
+  const sslConfig = requireSsl
+    ? {
+        rejectUnauthorized: true,
+        ...(config.pgCaCert ? { ca: config.pgCaCert } : {}),
+      }
+    : false;
+  return { connectionString, sslConfig };
+}
+
 async function applySafeColumnMigrations(runner, dialect) {
   const safeStatements =
     dialect === 'postgres'
@@ -59,25 +83,22 @@ export async function createDatabase(config) {
   const usePostgres = Boolean(config.databaseUrl && /^postgres(ql)?:\/\//i.test(config.databaseUrl));
 
   if (usePostgres) {
-    const requireSsl = !isLocalPgUrl(config.databaseUrl) && !/sslmode=disable/i.test(config.databaseUrl);
-    const sslConfig = requireSsl
-      ? {
-          rejectUnauthorized: true,
-          ...(config.pgCaCert ? { ca: config.pgCaCert } : {}),
-        }
-      : false;
+    const { connectionString, sslConfig } = buildPgConnectionOptions(config);
 
     const pool = new pg.Pool({
-      connectionString: config.databaseUrl,
+      connectionString,
       ssl: sslConfig,
-      max: 20,
+      max: config.pgPoolMax ?? 8,
       idleTimeoutMillis: 30_000,
       connectionTimeoutMillis: 10_000,
     });
     pool.on('error', (err) => {
       console.error('[trustdrop-db] Unexpected PostgreSQL pool error:', err);
     });
-    await pool.query(schemaSql);
+    await pool.query(schemaSql).catch((err) => {
+      // Ignore concurrent CREATE TABLE IF NOT EXISTS race on pg_type during parallel worker boot
+      if (err?.code !== '23505') throw err;
+    });
 
     const runner = {
       dialect: 'postgres',
@@ -97,12 +118,61 @@ export async function createDatabase(config) {
         await pool.query('SELECT 1 AS ok');
         return true;
       },
+      async createPubSub(channel, onMessage) {
+        const safeChannel = String(channel).replace(/[^a-zA-Z0-9_]/g, '');
+        let subClient = null;
+        let closed = false;
+
+        async function connectSub() {
+          if (closed) return;
+          const client = new pg.Client({ connectionString, ssl: sslConfig });
+          client.on('error', (err) => {
+            if (!closed) {
+              console.error('[trustdrop-pubsub] listener error:', err.message);
+            }
+          });
+          client.on('end', () => {
+            if (!closed) {
+              setTimeout(() => connectSub().catch(() => {}), 2000).unref?.();
+            }
+          });
+          client.on('notification', (msg) => {
+            if (msg.channel === safeChannel && msg.payload) {
+              try {
+                onMessage(JSON.parse(msg.payload));
+              } catch {
+                // ignore malformed bus payload
+              }
+            }
+          });
+          await client.connect();
+          await client.query(`LISTEN ${safeChannel}`);
+          subClient = client;
+        }
+
+        await connectSub();
+        return {
+          async publish(payloadObj) {
+            await pool.query('SELECT pg_notify($1, $2)', [safeChannel, JSON.stringify(payloadObj)]);
+          },
+          async close() {
+            closed = true;
+            if (subClient) {
+              await subClient.end().catch(() => {});
+              subClient = null;
+            }
+          },
+        };
+      },
       async cleanupExpired() {
         const now = new Date().toISOString();
+        const stalePresence = new Date(Date.now() - 5 * 60_000).toISOString();
         await pool.query('DELETE FROM auth_challenges WHERE expires_at < $1', [now]);
         await pool.query('DELETE FROM tv_pair_sessions WHERE expires_at < $1', [now]);
         await pool.query('DELETE FROM refresh_tokens WHERE expires_at < $1', [now]);
         await pool.query('DELETE FROM revoked_tokens WHERE expires_at < $1', [now]);
+        await pool.query('DELETE FROM ws_relay_queue WHERE expires_at < $1', [now]);
+        await pool.query('DELETE FROM ws_online_devices WHERE updated_at < $1', [stalePresence]);
         await pool.query(
           "DELETE FROM contacts WHERE status IN ('PENDING_INCOMING', 'PENDING_OUTGOING') AND expires_at IS NOT NULL AND expires_at < $1",
           [now],
@@ -176,10 +246,13 @@ export async function createDatabase(config) {
     },
     async cleanupExpired() {
       const now = new Date().toISOString();
+      const stalePresence = new Date(Date.now() - 5 * 60_000).toISOString();
       await txRunner.run('DELETE FROM auth_challenges WHERE expires_at < $1', [now]);
       await txRunner.run('DELETE FROM tv_pair_sessions WHERE expires_at < $1', [now]);
       await txRunner.run('DELETE FROM refresh_tokens WHERE expires_at < $1', [now]);
       await txRunner.run('DELETE FROM revoked_tokens WHERE expires_at < $1', [now]);
+      await txRunner.run('DELETE FROM ws_relay_queue WHERE expires_at < $1', [now]);
+      await txRunner.run('DELETE FROM ws_online_devices WHERE updated_at < $1', [stalePresence]);
       await txRunner.run(
         "DELETE FROM contacts WHERE status IN ('PENDING_INCOMING', 'PENDING_OUTGOING') AND expires_at IS NOT NULL AND expires_at < $1",
         [now],

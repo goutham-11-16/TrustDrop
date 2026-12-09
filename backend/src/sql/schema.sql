@@ -142,3 +142,21 @@ CREATE TABLE IF NOT EXISTS notifications (
 );
 
 CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications(user_id, unread, created_at);
+
+CREATE TABLE IF NOT EXISTS ws_online_devices (
+  device_id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  server_id TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_ws_online_server ON ws_online_devices(server_id);
+
+CREATE TABLE IF NOT EXISTS ws_relay_queue (
+  msg_id TEXT PRIMARY KEY,
+  target_device_id TEXT NOT NULL,
+  payload_json TEXT NOT NULL,
+  expires_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_ws_relay_expires ON ws_relay_queue(expires_at);
