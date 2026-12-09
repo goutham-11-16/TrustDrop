@@ -176,6 +176,7 @@ export async function createDatabase(config) {
         await pool.query('DELETE FROM refresh_tokens WHERE expires_at < $1', [now]);
         await pool.query('DELETE FROM revoked_tokens WHERE expires_at < $1', [now]);
         await pool.query('DELETE FROM ws_relay_queue WHERE expires_at < $1', [now]);
+        await pool.query('DELETE FROM quick_drop_sessions WHERE expires_at < $1', [now]);
         await pool.query('DELETE FROM ws_online_devices WHERE updated_at < $1', [stalePresence]);
         await pool.query(
           "DELETE FROM contacts WHERE status IN ('PENDING_INCOMING', 'PENDING_OUTGOING') AND expires_at IS NOT NULL AND expires_at < $1",
@@ -256,6 +257,7 @@ export async function createDatabase(config) {
       await txRunner.run('DELETE FROM refresh_tokens WHERE expires_at < $1', [now]);
       await txRunner.run('DELETE FROM revoked_tokens WHERE expires_at < $1', [now]);
       await txRunner.run('DELETE FROM ws_relay_queue WHERE expires_at < $1', [now]);
+      await txRunner.run('DELETE FROM quick_drop_sessions WHERE expires_at < $1', [now]);
       await txRunner.run('DELETE FROM ws_online_devices WHERE updated_at < $1', [stalePresence]);
       await txRunner.run(
         "DELETE FROM contacts WHERE status IN ('PENDING_INCOMING', 'PENDING_OUTGOING') AND expires_at IS NOT NULL AND expires_at < $1",

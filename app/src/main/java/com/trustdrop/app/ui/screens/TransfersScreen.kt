@@ -1,8 +1,6 @@
 package com.trustdrop.app.ui.screens
 
-import android.content.Intent
 import android.net.Uri
-import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.animateContentSize
@@ -28,11 +26,12 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.OpenInNew
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Archive
 import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.ArrowUpward
+import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Description
@@ -61,7 +60,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -90,13 +88,13 @@ import com.trustdrop.app.ui.components.TrustDropPullToRefresh
 import com.trustdrop.app.ui.components.bouncyPress
 import com.trustdrop.app.ui.components.frostedGlassCard
 import com.trustdrop.app.ui.theme.TrustDropColors
-import kotlin.random.Random
 
 @Composable
 fun TransfersScreen(
     store: TrustDropStore,
     contentPadding: PaddingValues,
     onOpenSendFile: () -> Unit,
+    onOpenHistoryDetails: (String) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     var tabIndex by remember { mutableIntStateOf(0) }
@@ -198,7 +196,7 @@ fun TransfersScreen(
                             if (idx > 0) GroupedDivider()
                             HistoryRow(
                                 item = item,
-                                onClick = { store.openHistoryFile(item) },
+                                onClick = { onOpenHistoryDetails(item.transferId) },
                             )
                         }
                     }
@@ -434,12 +432,12 @@ private fun HistoryRow(
                     Icon(Icons.Rounded.Verified, contentDescription = null, tint = TrustDropColors.TransferSuccess, modifier = Modifier.size(13.dp))
                     Spacer(Modifier.width(3.dp))
                     Text("SHA-256", style = MaterialTheme.typography.labelSmall, color = TrustDropColors.TransferSuccess)
-                    Spacer(Modifier.width(5.dp))
+                    Spacer(Modifier.width(4.dp))
                     Icon(
-                        Icons.AutoMirrored.Rounded.OpenInNew,
-                        contentDescription = "Open file",
-                        tint = TrustDropColors.AccentSoft,
-                        modifier = Modifier.size(13.dp),
+                        Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                        contentDescription = "Transfer details",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(16.dp),
                     )
                 }
             } else {
@@ -459,54 +457,20 @@ fun SendFileScreen(
     contentPadding: PaddingValues,
     onBackAfterSend: () -> Unit,
 ) {
-    val context = LocalContext.current
     var categoryIndex by remember { mutableIntStateOf(0) }
     var availableFiles by remember { mutableStateOf(emptyList<PickedFileItem>()) }
     var selectedFileIds by remember { mutableStateOf(emptySet<String>()) }
-    var selectedPath by remember {
-        mutableStateOf(
-            if (store.settings.preferLanDirect) TransferPath.LAN_DIRECT else TransferPath.WEBRTC_P2P,
-        )
-    }
+    val autoPath = store.resolveAutoTransferPath()
 
     val openDocsLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenMultipleDocuments(),
     ) { uris: List<Uri> ->
         if (uris.isNotEmpty()) {
-            val picked = uris.mapIndexed { idx, uri ->
-                runCatching {
-                    context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                }
-                val cursor = context.contentResolver.query(uri, null, null, null, null)
-                var name = "Selected_File_${idx + 1}"
-                var size = 1_200_000L
-                cursor?.use { c ->
-                    val nameIdx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                    val sizeIdx = c.getColumnIndex(OpenableColumns.SIZE)
-                    if (c.moveToFirst()) {
-                        if (nameIdx >= 0) name = c.getString(nameIdx) ?: name
-                        if (sizeIdx >= 0 && !c.isNull(sizeIdx)) size = c.getLong(sizeIdx)
-                    }
-                }
-                val ext = name.substringAfterLast('.', "FILE").uppercase()
-                val category = when (ext) {
-                    "JPG", "JPEG", "PNG", "WEBP" -> FileCategory.IMAGE
-                    "MP4", "MKV", "MOV" -> FileCategory.VIDEO
-                    "PDF", "DOC", "DOCX", "TXT" -> FileCategory.DOCUMENT
-                    else -> FileCategory.ARCHIVE
-                }
-                PickedFileItem(
-                    id = "picked_${Random.nextInt(1000, 9999)}_$idx",
-                    name = name,
-                    sizeBytes = size.coerceAtLeast(1024L),
-                    sizeLabel = formatBytes(size.coerceAtLeast(1024L)),
-                    category = category,
-                    mimeLabel = ext,
-                    contentUri = uri.toString(),
-                )
+            val picked = store.pickFilesFromUris(uris, copyToCache = false)
+            if (picked.isNotEmpty()) {
+                availableFiles = picked + availableFiles
+                selectedFileIds = selectedFileIds + picked.map { it.id }
             }
-            availableFiles = picked + availableFiles
-            selectedFileIds = selectedFileIds + picked.map { it.id }
         }
     }
 
@@ -642,14 +606,27 @@ fun SendFileScreen(
 
         item {
             Spacer(Modifier.height(16.dp))
-            SectionHeader(title = "Connection Path")
-            PillSegmentedControl(
-                options = TransferPath.entries.map { it.label },
-                selectedIndex = TransferPath.entries.indexOf(selectedPath),
-                onSelect = { selectedPath = TransferPath.entries[it] },
-                modifier = Modifier.padding(horizontal = PAGE_GUTTER),
-            )
-            Spacer(Modifier.height(18.dp))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = PAGE_GUTTER),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Bolt,
+                    contentDescription = null,
+                    tint = TrustDropColors.AccentSoft,
+                    modifier = Modifier.size(16.dp),
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = "Automatic connection (${autoPath.label} -> Encrypted Relay fallback)",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Spacer(Modifier.height(14.dp))
             Box(Modifier.padding(horizontal = PAGE_GUTTER)) {
                 PrimaryCapsuleButton(
                     label = "Send ${chosenFiles.size} File(s)",
@@ -662,7 +639,6 @@ fun SendFileScreen(
                             recipientName = initialRecipientName,
                             recipientUsername = initialRecipientUsername,
                             deviceName = initialDeviceName,
-                            path = selectedPath,
                         )
                         onBackAfterSend()
                     },

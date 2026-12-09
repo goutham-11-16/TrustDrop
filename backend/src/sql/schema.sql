@@ -172,3 +172,13 @@ CREATE TABLE IF NOT EXISTS ws_relay_queue (
 );
 
 CREATE INDEX IF NOT EXISTS idx_ws_relay_expires ON ws_relay_queue(expires_at);
+
+CREATE TABLE IF NOT EXISTS quick_drop_sessions (
+  quick_token TEXT PRIMARY KEY,
+  receiver_user_id TEXT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+  receiver_device_id TEXT NOT NULL REFERENCES devices(device_id) ON DELETE CASCADE,
+  expires_at TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_quick_drop_expires ON quick_drop_sessions(expires_at);

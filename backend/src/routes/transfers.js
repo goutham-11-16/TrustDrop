@@ -1,14 +1,17 @@
+import crypto from 'node:crypto';
 import express from 'express';
 import { z } from 'zod';
 import { buildIceServers, isRealSha256Hash, newId } from '../security/crypto.js';
 
 const MAX_TRANSFER_BYTES = 50 * 1024 * 1024 * 1024; // 50 GiB max single transfer metadata cap
+const QUICK_DROP_TTL_MS = 10 * 60_000;
 
 const historySchema = z
   .object({
     transferId: z.string().min(1).max(80).optional(),
     senderDeviceId: z.string().min(4),
     receiverDeviceId: z.string().min(4),
+    quickToken: z.string().min(6).max(80).optional(),
     fileName: z.string().min(1).max(260),
     fileSizeBytes: z.number().int().min(0).max(MAX_TRANSFER_BYTES),
     sha256Hash: z.string().min(8).max(128),
@@ -21,8 +24,98 @@ const historySchema = z
     { message: 'A real sha256Hash is required when sha256Verified is true' },
   );
 
-export function createTransfersRouter({ config, db, requireAuth }) {
+export function createTransfersRouter({ config, db, requireAuth, hub }) {
   const router = express.Router();
+
+  router.post('/transfers/quick-session', requireAuth, async (req, res, next) => {
+    try {
+      const quickToken = `tdq_${crypto.randomBytes(12).toString('base64url')}`;
+      const now = new Date();
+      const expiresAt = new Date(now.getTime() + QUICK_DROP_TTL_MS).toISOString();
+
+      await db.run(
+        'DELETE FROM quick_drop_sessions WHERE receiver_device_id = $1 AND expires_at < $2',
+        [req.auth.deviceId, now.toISOString()],
+      );
+      await db.run(
+        `INSERT INTO quick_drop_sessions (quick_token, receiver_user_id, receiver_device_id, expires_at, created_at)
+         VALUES ($1, $2, $3, $4, $5)`,
+        [quickToken, req.auth.userId, req.auth.deviceId, expiresAt, now.toISOString()],
+      );
+
+      const userRow = await db.get(
+        'SELECT display_name, username FROM users WHERE user_id = $1',
+        [req.auth.userId],
+      );
+      const devRow = await db.get(
+        'SELECT device_name FROM devices WHERE device_id = $1',
+        [req.auth.deviceId],
+      );
+      const displayName = userRow?.display_name || 'TrustDrop User';
+      const deviceName = devRow?.device_name || 'Device';
+      const qrPayload =
+        `trustdrop://quick-drop/${quickToken}?name=${encodeURIComponent(displayName)}&device=${encodeURIComponent(deviceName)}`;
+
+      return res.status(201).json({
+        quickToken,
+        deviceId: req.auth.deviceId,
+        deviceName,
+        displayName,
+        username: userRow?.username || '',
+        expiresAt,
+        qrPayload,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.get('/transfers/quick-session/:quickToken', requireAuth, async (req, res, next) => {
+    try {
+      const quickToken = String(req.params.quickToken || '').trim();
+      if (quickToken.length < 6 || quickToken.length > 80) {
+        return res.status(400).json({ error: 'Invalid Quick Transfer token' });
+      }
+      const row = await db.get(
+        `SELECT q.quick_token, q.receiver_user_id, q.receiver_device_id, q.expires_at,
+                u.display_name, u.username, d.device_name, d.revoked_at
+         FROM quick_drop_sessions q
+         JOIN users u ON u.user_id = q.receiver_user_id
+         JOIN devices d ON d.device_id = q.receiver_device_id
+         WHERE q.quick_token = $1`,
+        [quickToken],
+      );
+      if (!row || row.revoked_at !== null) {
+        return res.status(404).json({ error: 'Quick Transfer session not found or unavailable' });
+      }
+      if (new Date(row.expires_at).getTime() <= Date.now()) {
+        await db.run('DELETE FROM quick_drop_sessions WHERE quick_token = $1', [quickToken]).catch(() => {});
+        return res.status(410).json({ error: 'Quick Transfer QR expired. Ask receiver to show a fresh QR.' });
+      }
+      if (row.receiver_user_id !== req.auth.userId) {
+        const blockCheck = await db.get(
+          `SELECT status, transfer_permission FROM contacts
+           WHERE owner_user_id = $1 AND contact_user_id = $2`,
+          [row.receiver_user_id, req.auth.userId],
+        );
+        if (blockCheck && (blockCheck.status === 'BLOCKED' || blockCheck.transfer_permission === 'BLOCK')) {
+          return res.status(403).json({ error: 'You are blocked by this user' });
+        }
+      }
+      return res.json({
+        quickToken: row.quick_token,
+        userId: row.receiver_user_id,
+        displayName: row.display_name,
+        username: row.username,
+        deviceId: row.receiver_device_id,
+        deviceName: row.device_name,
+        isOnline: hub ? hub.isDeviceOnline(row.receiver_device_id) : true,
+        expiresAt: row.expires_at,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
 
   router.get('/ice-servers', requireAuth, (req, res) => {
     res.json({
@@ -110,15 +203,28 @@ export function createTransfersRouter({ config, db, requireAuth }) {
         return res.status(403).json({ error: 'Not authorized to log transfer for these devices' });
       }
 
-      // Verify trusted relationship if between different users
+      // Verify trusted relationship or valid Quick Drop session if between different users
       if (senderDev.user_id !== receiverDev.user_id) {
-        const contact = await db.get(
-          `SELECT status, transfer_permission FROM contacts
-           WHERE owner_user_id = $1 AND contact_user_id = $2`,
-          [receiverDev.user_id, senderDev.user_id],
-        );
-        if (!contact || contact.status !== 'ACCEPTED' || contact.transfer_permission === 'BLOCK') {
-          return res.status(403).json({ error: 'Transfer blocked: sender and receiver are not trusted contacts' });
+        let quickAuthorized = false;
+        if (d.quickToken) {
+          const quickRow = await db.get(
+            `SELECT quick_token, receiver_device_id, expires_at FROM quick_drop_sessions
+             WHERE quick_token = $1 AND receiver_device_id = $2`,
+            [d.quickToken, receiverDev.device_id],
+          );
+          if (quickRow && new Date(quickRow.expires_at).getTime() > Date.now()) {
+            quickAuthorized = true;
+          }
+        }
+        if (!quickAuthorized) {
+          const contact = await db.get(
+            `SELECT status, transfer_permission FROM contacts
+             WHERE owner_user_id = $1 AND contact_user_id = $2`,
+            [receiverDev.user_id, senderDev.user_id],
+          );
+          if (!contact || contact.status !== 'ACCEPTED' || contact.transfer_permission === 'BLOCK') {
+            return res.status(403).json({ error: 'Transfer blocked: sender and receiver are not trusted contacts' });
+          }
         }
       }
 

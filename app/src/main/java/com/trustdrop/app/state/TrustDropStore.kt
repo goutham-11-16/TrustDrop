@@ -8,6 +8,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import android.provider.OpenableColumns
 import android.util.Base64
 import android.webkit.MimeTypeMap
 import androidx.compose.runtime.getValue
@@ -155,6 +156,21 @@ class TrustDropStore(
         private set
 
     var activeShareQrPayload by mutableStateOf<String?>(null)
+        private set
+
+    var quickDropSession by mutableStateOf<QuickDropSession?>(null)
+        private set
+
+    var quickDropBusy by mutableStateOf(false)
+        private set
+
+    var quickDropError by mutableStateOf<String?>(null)
+        private set
+
+    var pendingSharedFiles by mutableStateOf<List<PickedFileItem>>(emptyList())
+        private set
+
+    var pendingQuickSendFromShare by mutableStateOf(false)
         private set
 
     private var liveWs: WebSocket? = null
@@ -860,6 +876,7 @@ class TrustDropStore(
                 val fileName = payload.optString("fileName", "incoming_file.bin")
                 val sizeBytes = payload.optLong("fileSizeBytes", 0L)
                 val shaExpected = payload.optString("sha256Expected", "")
+                val quickToken = payload.optString("quickToken")
                 val path = runCatching { TransferPath.valueOf(payload.optString("transferPath")) }
                     .getOrDefault(TransferPath.TURN_RELAY)
                 val autoHint = frame.optBoolean("autoAcceptHint", false)
@@ -877,7 +894,8 @@ class TrustDropStore(
                 )
                 incomingStates[transferId] = state
 
-                val shouldAutoAccept = autoHint && (fromUserId != userProfile.userId || settings.autoAcceptOwnDevices)
+                val isQuickDrop = quickToken.isNotBlank()
+                val shouldAutoAccept = isQuickDrop || (autoHint && (fromUserId != userProfile.userId || settings.autoAcceptOwnDevices))
                 if (shouldAutoAccept) {
                     beginReceivingSession(state)
                 } else {
@@ -1772,12 +1790,198 @@ class TrustDropStore(
         }
     }
 
+    fun resolveAutoTransferPath(): TransferPath {
+        return if (settings.preferLanDirect) TransferPath.LAN_DIRECT else TransferPath.WEBRTC_P2P
+    }
+
+    fun pickFilesFromUris(uris: List<Uri>, copyToCache: Boolean = false): List<PickedFileItem> {
+        val ctx = appContext ?: return emptyList()
+        return uris.mapIndexedNotNull { idx, uri ->
+            if (!copyToCache) {
+                runCatching {
+                    ctx.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+            }
+            var name = "Selected_File_${idx + 1}"
+            var size = 0L
+            runCatching {
+                ctx.contentResolver.query(uri, null, null, null, null)?.use { c ->
+                    val nameIdx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    val sizeIdx = c.getColumnIndex(OpenableColumns.SIZE)
+                    if (c.moveToFirst()) {
+                        if (nameIdx >= 0) name = c.getString(nameIdx)?.takeIf { it.isNotBlank() } ?: name
+                        if (sizeIdx >= 0 && !c.isNull(sizeIdx)) size = c.getLong(sizeIdx)
+                    }
+                }
+            }
+            val safeName = name.replace(Regex("[^a-zA-Z0-9._ -]"), "_").ifBlank { "Shared_File_${idx + 1}" }
+            var finalUriStr = uri.toString()
+            if (copyToCache) {
+                val cached = runCatching {
+                    val shareDir = File(ctx.cacheDir, "shared_outgoing").apply { mkdirs() }
+                    val outFile = File(shareDir, "${System.currentTimeMillis()}_${idx}_$safeName")
+                    ctx.contentResolver.openInputStream(uri)?.use { input ->
+                        outFile.outputStream().use { out -> input.copyTo(out) }
+                    } ?: return@runCatching null
+                    size = outFile.length()
+                    FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", outFile).toString()
+                }.getOrNull() ?: return@mapIndexedNotNull null
+                finalUriStr = cached
+            }
+            val ext = safeName.substringAfterLast('.', "FILE").uppercase()
+            val category = when (ext) {
+                "JPG", "JPEG", "PNG", "WEBP", "HEIC", "GIF" -> FileCategory.IMAGE
+                "MP4", "MKV", "MOV", "WEBM" -> FileCategory.VIDEO
+                "PDF", "DOC", "DOCX", "TXT", "XLSX", "PPTX", "CSV" -> FileCategory.DOCUMENT
+                else -> FileCategory.ARCHIVE
+            }
+            PickedFileItem(
+                id = "picked_${System.currentTimeMillis()}_${Random.nextInt(1000, 9999)}_$idx",
+                name = safeName,
+                sizeBytes = size.coerceAtLeast(0L),
+                sizeLabel = formatHumanBytes(size.coerceAtLeast(0L)),
+                category = category,
+                mimeLabel = ext,
+                contentUri = finalUriStr,
+            )
+        }
+    }
+
+    fun stageSharedUris(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        scope.launch {
+            val staged = withContext(Dispatchers.IO) { pickFilesFromUris(uris, copyToCache = true) }
+            if (staged.isNotEmpty()) {
+                pendingSharedFiles = staged
+                pendingQuickSendFromShare = true
+                if (!showOnboarding) {
+                    TransferNotificationBridge.onOpenQuickTransferSendRequested?.invoke()
+                }
+            } else {
+                showError("Could not read shared files from source app")
+            }
+        }
+    }
+
+    fun clearPendingSharedFiles() {
+        pendingSharedFiles = emptyList()
+        pendingQuickSendFromShare = false
+    }
+
+    fun consumeQuickSendNavigationFlag(): Boolean {
+        val current = pendingQuickSendFromShare
+        pendingQuickSendFromShare = false
+        return current
+    }
+
+    fun generateQuickDropSession() {
+        if (authToken.isNullOrBlank() && refreshToken.isNullOrBlank()) {
+            quickDropError = "Sign in or finish setup first"
+            return
+        }
+        scope.launch {
+            quickDropBusy = true
+            quickDropError = null
+            if (!isBackendConnected) resumeAuthenticatedSession()
+            val wsReady = ensureLiveWsReady()
+            if (!wsReady) {
+                quickDropBusy = false
+                quickDropError = "Live receive channel unavailable — check connection and retry"
+                return@launch
+            }
+            runCatching {
+                executeAuthed { tok -> api.createQuickDropSession(settings.backendUrl, tok) }
+            }.onSuccess { session ->
+                quickDropSession = session
+                quickDropBusy = false
+            }.onFailure { err ->
+                quickDropBusy = false
+                quickDropError = friendlyThrowable(err)
+            }
+        }
+    }
+
+    fun parseQuickTokenFromPayload(raw: String): String? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return null
+        if (trimmed.startsWith("tdq_")) return trimmed.substringBefore('?').substringBefore('&')
+        if (trimmed.startsWith("trustdrop://quick-drop/")) {
+            val after = trimmed.removePrefix("trustdrop://quick-drop/").substringBefore('?').trim('/')
+            return after.takeIf { it.length >= 6 }
+        }
+        return null
+    }
+
+    fun startQuickSendTransfer(
+        files: List<PickedFileItem>,
+        rawQrPayload: String,
+        onStarted: () -> Unit,
+        onFailure: (String) -> Unit,
+    ) {
+        if (files.isEmpty()) {
+            onFailure("Pick at least one file before scanning")
+            return
+        }
+        val quickToken = parseQuickTokenFromPayload(rawQrPayload)
+        if (quickToken == null) {
+            onFailure("Not a Quick Transfer QR code — ask receiver to open Quick Transfer → Receive")
+            return
+        }
+        scope.launch {
+            quickDropBusy = true
+            quickDropError = null
+            if (!isBackendConnected) resumeAuthenticatedSession()
+            if (!ensureLiveWsReady()) {
+                quickDropBusy = false
+                val msg = "Live transfer channel unavailable — tap Retry"
+                quickDropError = msg
+                onFailure(msg)
+                return@launch
+            }
+            val peerResult = runCatching {
+                executeAuthed { tok -> api.resolveQuickDropSession(settings.backendUrl, tok, quickToken) }
+            }
+            peerResult.onFailure { err ->
+                quickDropBusy = false
+                val msg = friendlyThrowable(err)
+                quickDropError = msg
+                onFailure(msg)
+            }.onSuccess { peer ->
+                quickDropBusy = false
+                val targetDevice = UserDevice(
+                    deviceId = peer.deviceId,
+                    name = peer.deviceName,
+                    type = DeviceType.PHONE,
+                    isOnline = peer.isOnline,
+                    lastSeen = if (peer.isOnline) "Online" else "Offline",
+                    registeredAt = "Quick Drop",
+                    publicKeyFingerprint = "QUICKDROP",
+                )
+                val autoPath = resolveAutoTransferPath()
+                files.forEach { file ->
+                    launchLiveFileSend(
+                        file = file,
+                        recipientName = peer.displayName,
+                        recipientUsername = peer.username.ifBlank { peer.displayName },
+                        targetDevice = targetDevice,
+                        path = autoPath,
+                        quickToken = peer.quickToken,
+                    )
+                }
+                pendingSharedFiles = emptyList()
+                pendingQuickSendFromShare = false
+                showMessage("Quick sending ${files.size} file(s) to ${peer.displayName}")
+                onStarted()
+            }
+        }
+    }
+
     fun startSendTransfer(
         files: List<PickedFileItem>,
         recipientName: String,
         recipientUsername: String,
         deviceName: String,
-        path: TransferPath,
+        path: TransferPath = resolveAutoTransferPath(),
     ) {
         if (files.isEmpty()) return
         if (!isBackendConnected && authToken.isNullOrBlank() && refreshToken.isNullOrBlank()) {
@@ -1862,6 +2066,7 @@ class TrustDropStore(
         recipientUsername: String,
         targetDevice: UserDevice,
         path: TransferPath,
+        quickToken: String? = null,
     ) {
         val txId = "tx_${System.currentTimeMillis()}_${Random.nextInt(100, 999)}"
         val job = scope.launch {
@@ -1894,15 +2099,19 @@ class TrustDropStore(
             val acceptDeferred = CompletableDeferred<OfferOutcome>()
             outgoingAcceptWaiters[txId] = acceptDeferred
 
+            val offerPayload = JSONObject()
+                .put("fileName", file.name)
+                .put("fileSizeBytes", fileSizeBytes)
+                .put("sha256Expected", hash)
+                .put("transferPath", path.name)
+            if (!quickToken.isNullOrBlank()) {
+                offerPayload.put("quickToken", quickToken)
+            }
             val sentOffer = sendWsRelay(
                 type = "transfer:offer",
                 targetDeviceId = targetDevice.deviceId,
                 transferId = txId,
-                payload = JSONObject()
-                    .put("fileName", file.name)
-                    .put("fileSizeBytes", fileSizeBytes)
-                    .put("sha256Expected", hash)
-                    .put("transferPath", path.name),
+                payload = offerPayload,
             )
             if (!sentOffer) {
                 outgoingAcceptWaiters.remove(txId)

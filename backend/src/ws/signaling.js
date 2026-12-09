@@ -42,6 +42,7 @@ const offerPayloadSchema = z
     fileSizeBytes: z.number().int().min(0).max(MAX_TRANSFER_BYTES),
     sha256Expected: z.string().min(1).max(128).optional(),
     transferPath: z.enum(['LAN_DIRECT', 'WEBRTC_P2P', 'TURN_RELAY']).optional(),
+    quickToken: z.string().min(6).max(80).optional(),
   })
   .passthrough();
 
@@ -78,6 +79,7 @@ export function createSignalingHub({ config, db, pubSubFactory = null }) {
   const userOnlineDevices = new Map(); // userId -> Set<deviceId>
   const remoteOnlineDevices = new Map(); // deviceId -> { userId, serverId }
   const relayPolicyCache = new Map(); // `${senderDev}:${targetDev}` -> { allowed, autoAcceptHint, expiresAt }
+  const activeQuickTransfers = new Map(); // transferId -> { senderDeviceId, receiverDeviceId, expiresAt }
   let bus = null;
   let presenceRefreshTimer = null;
 
@@ -386,7 +388,49 @@ export function createSignalingHub({ config, db, pubSubFactory = null }) {
         });
       }
 
-      const checked = await checkTrustPolicy(sender.userId, targetDev.user_id, targetDeviceId, sender.deviceId);
+      let usedQuickTransfer = false;
+      let checked = await checkTrustPolicy(sender.userId, targetDev.user_id, targetDeviceId, sender.deviceId);
+      if (!checked.allowed && msg.transferId) {
+        const quickTx = activeQuickTransfers.get(msg.transferId);
+        if (quickTx) {
+          if (quickTx.expiresAt <= nowMs) {
+            activeQuickTransfers.delete(msg.transferId);
+          } else {
+            const pairMatches =
+              (quickTx.senderDeviceId === sender.deviceId && quickTx.receiverDeviceId === targetDeviceId) ||
+              (quickTx.receiverDeviceId === sender.deviceId && quickTx.senderDeviceId === targetDeviceId);
+            if (pairMatches) {
+              usedQuickTransfer = true;
+              checked = { allowed: true, autoAcceptHint: true };
+            }
+          }
+        }
+      }
+      if (!checked.allowed && msg.type === 'transfer:offer' && typeof msg.payload?.quickToken === 'string' && msg.transferId) {
+        const quickToken = msg.payload.quickToken.trim();
+        const quickRow = await db.get(
+          `SELECT quick_token, receiver_user_id, receiver_device_id, expires_at
+           FROM quick_drop_sessions
+           WHERE quick_token = $1 AND receiver_device_id = $2`,
+          [quickToken, targetDeviceId],
+        );
+        if (quickRow && new Date(quickRow.expires_at).getTime() > nowMs) {
+          const blockCheck = await db.get(
+            `SELECT status, transfer_permission FROM contacts
+             WHERE owner_user_id = $1 AND contact_user_id = $2`,
+            [quickRow.receiver_user_id, sender.userId],
+          );
+          if (!blockCheck || (blockCheck.status !== 'BLOCKED' && blockCheck.transfer_permission !== 'BLOCK')) {
+            activeQuickTransfers.set(msg.transferId, {
+              senderDeviceId: sender.deviceId,
+              receiverDeviceId: targetDeviceId,
+              expiresAt: nowMs + 30 * 60_000,
+            });
+            usedQuickTransfer = true;
+            checked = { allowed: true, autoAcceptHint: true };
+          }
+        }
+      }
       if (!checked.allowed) {
         relayPolicyCache.delete(cacheKey);
         return sendJson(ws, {
@@ -402,7 +446,9 @@ export function createSignalingHub({ config, db, pubSubFactory = null }) {
         targetUserId: targetDev.user_id,
         expiresAt: nowMs + 10_000,
       };
-      relayPolicyCache.set(cacheKey, policy);
+      if (!usedQuickTransfer) {
+        relayPolicyCache.set(cacheKey, policy);
+      }
     }
 
     const envelope = {

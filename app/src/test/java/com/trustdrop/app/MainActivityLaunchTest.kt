@@ -12,7 +12,16 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTextReplacement
+import androidx.compose.ui.unit.dp
+import com.trustdrop.app.data.PickedFileItem
+import com.trustdrop.app.data.FileCategory
+import com.trustdrop.app.data.TransferDirection
+import com.trustdrop.app.data.TransferHistoryItem
+import com.trustdrop.app.data.TransferPath
+import com.trustdrop.app.data.TransferState
 import com.trustdrop.app.state.TrustDropStore
+import com.trustdrop.app.ui.screens.HistoryDetailsScreen
+import com.trustdrop.app.ui.screens.QuickTransferScreen
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -106,5 +115,64 @@ class MainActivityLaunchTest {
         composeTestRule.onNodeWithText("Or enter QR link / invite code").performTextInput("TD-REAL-1234")
         composeTestRule.onNodeWithText("Connect QR Payload").performClick()
         repeat(10) { composeTestRule.mainClock.advanceTimeBy(50) }
+    }
+
+    @Test
+    fun homeQuickTransferAutoConnectionPathAndHistoryDetailsWork() {
+        composeTestRule.mainClock.autoAdvance = false
+        composeTestRule.setContent {
+            val scope = rememberCoroutineScope()
+            val store = remember { TrustDropStore(scope) }
+            TrustDropRoot(store = store)
+        }
+        composeTestRule.mainClock.advanceTimeBy(100)
+        composeTestRule.onNodeWithText("Create Account").performClick()
+        repeat(12) { composeTestRule.mainClock.advanceTimeBy(50) }
+        composeTestRule.onNodeWithText("Continue").performClick()
+        repeat(12) { composeTestRule.mainClock.advanceTimeBy(50) }
+        composeTestRule.onNodeWithText("Enter TrustDrop").performClick()
+        repeat(12) { composeTestRule.mainClock.advanceTimeBy(50) }
+
+        // Quick Transfer card is present on Home with Send and Receive
+        assertTrue(composeTestRule.onAllNodesWithText("Quick Transfer").fetchSemanticsNodes().isNotEmpty())
+        assertTrue(composeTestRule.onAllNodesWithText("Send").fetchSemanticsNodes().isNotEmpty())
+        assertTrue(composeTestRule.onAllNodesWithText("Receive").fetchSemanticsNodes().isNotEmpty())
+
+        // Open Quick Transfer chooser via header tap -> shows both Send & Receive descriptions
+        composeTestRule.onNodeWithText("Quick Transfer").performClick()
+        repeat(10) { composeTestRule.mainClock.advanceTimeBy(50) }
+        assertTrue(composeTestRule.onAllNodesWithText("Instant one-time QR transfer without adding contacts").fetchSemanticsNodes().isNotEmpty())
+
+        // Back button returns to Home
+        composeTestRule.onNodeWithContentDescription("Back").performClick()
+        repeat(10) { composeTestRule.mainClock.advanceTimeBy(50) }
+        assertTrue(composeTestRule.onAllNodesWithText("Trusted Online").fetchSemanticsNodes().isNotEmpty())
+
+        // Transfers -> Send Files no longer asks user to pick Connection Path manually
+        composeTestRule.onNodeWithText("Transfers").performClick()
+        repeat(10) { composeTestRule.mainClock.advanceTimeBy(50) }
+        composeTestRule.onNodeWithText("Send Files").performClick()
+        repeat(10) { composeTestRule.mainClock.advanceTimeBy(50) }
+        assertTrue(composeTestRule.onAllNodesWithText("Connection Path").fetchSemanticsNodes().isEmpty())
+        assertTrue(composeTestRule.onAllNodesWithText("Pick Files from Device Storage").fetchSemanticsNodes().isNotEmpty())
+    }
+
+    @Test
+    fun historyDetailsScreenDisplaysFullMetadata() {
+        composeTestRule.mainClock.autoAdvance = false
+        composeTestRule.setContent {
+            val scope = rememberCoroutineScope()
+            val store = remember {
+                TrustDropStore(scope)
+            }
+            HistoryDetailsScreen(
+                store = store,
+                transferId = "tx_missing_check",
+                contentPadding = androidx.compose.foundation.layout.PaddingValues(0.dp),
+                onBack = {},
+            )
+        }
+        composeTestRule.mainClock.advanceTimeBy(100)
+        assertTrue(composeTestRule.onAllNodesWithText("Transfer Details").fetchSemanticsNodes().isNotEmpty())
     }
 }

@@ -106,7 +106,7 @@ export async function createTrustDropBackend(configOverrides = {}) {
   app.use('/api/v1', createDevicesRouter({ config, db, requireAuth, hub }));
   app.use('/api/v1', createContactsRouter({ config, db, requireAuth, hub }));
   app.use('/api/v1', createGroupsRouter({ db, requireAuth, hub }));
-  app.use('/api/v1', createTransfersRouter({ config, db, requireAuth }));
+  app.use('/api/v1', createTransfersRouter({ config, db, requireAuth, hub }));
 
   app.use((_req, res) => {
     res.status(404).json({ error: 'Route not found' });

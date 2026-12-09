@@ -221,3 +221,24 @@ data class AppSettingsState(
     val backendUrl: String = "https://3000-agrfsfzpytccx5pfvelbqk77cu.instabox.tech",
     val backupBackendUrl: String = "https://trustdrop-backend-three.vercel.app",
 )
+
+data class QuickDropSession(
+    val quickToken: String,
+    val deviceId: String,
+    val deviceName: String,
+    val displayName: String,
+    val username: String,
+    val expiresAt: String,
+    val qrPayload: String,
+)
+
+data class QuickDropPeer(
+    val quickToken: String,
+    val userId: String,
+    val displayName: String,
+    val username: String,
+    val deviceId: String,
+    val deviceName: String,
+    val isOnline: Boolean,
+    val expiresAt: String,
+)

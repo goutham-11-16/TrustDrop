@@ -6,6 +6,8 @@ import com.trustdrop.app.data.DeviceType
 import com.trustdrop.app.data.GroupMember
 import com.trustdrop.app.data.GroupRole
 import com.trustdrop.app.data.NotificationKind
+import com.trustdrop.app.data.QuickDropPeer
+import com.trustdrop.app.data.QuickDropSession
 import com.trustdrop.app.data.SharedDeviceMember
 import com.trustdrop.app.data.TransferDirection
 import com.trustdrop.app.data.TransferHistoryItem
@@ -483,6 +485,37 @@ class TrustDropApiClient {
 
     suspend fun markAllNotificationsRead(serverUrl: String, token: String) {
         executeJson(serverUrl, "/notifications/read-all", method = "POST", token = token)
+    }
+
+    suspend fun createQuickDropSession(serverUrl: String, token: String): QuickDropSession {
+        val res = executeJson(serverUrl, "/transfers/quick-session", method = "POST", token = token)
+        return QuickDropSession(
+            quickToken = res.getString("quickToken"),
+            deviceId = res.getString("deviceId"),
+            deviceName = res.optString("deviceName", "Device"),
+            displayName = res.optString("displayName", "TrustDrop User"),
+            username = res.optString("username", ""),
+            expiresAt = res.optString("expiresAt"),
+            qrPayload = res.getString("qrPayload"),
+        )
+    }
+
+    suspend fun resolveQuickDropSession(serverUrl: String, token: String, quickToken: String): QuickDropPeer {
+        val res = executeJson(
+            serverUrl,
+            "/transfers/quick-session/${android.net.Uri.encode(quickToken)}",
+            token = token,
+        )
+        return QuickDropPeer(
+            quickToken = res.getString("quickToken"),
+            userId = res.getString("userId"),
+            displayName = res.optString("displayName", "Quick Peer"),
+            username = res.optString("username", ""),
+            deviceId = res.getString("deviceId"),
+            deviceName = res.optString("deviceName", "Device"),
+            isOnline = res.optBoolean("isOnline", true),
+            expiresAt = res.optString("expiresAt"),
+        )
     }
 
     fun openWebSocket(

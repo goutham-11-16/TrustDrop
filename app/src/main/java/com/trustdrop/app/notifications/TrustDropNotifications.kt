@@ -32,6 +32,9 @@ object TransferNotificationBridge {
 
     @Volatile
     var onOpenTransfersTabRequested: (() -> Unit)? = null
+
+    @Volatile
+    var onOpenQuickTransferSendRequested: (() -> Unit)? = null
 }
 
 /**

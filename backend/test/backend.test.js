@@ -473,3 +473,132 @@ test('Shared Android TV (Option 2): multiple unrelated users pair one TV, share 
     await backend.close();
   }
 });
+
+test('Quick Transfer: two unconnected users exchange files immediately via scanned quickToken QR without contacts', async () => {
+  const backend = await createTrustDropBackend({
+    sqlitePath: ':memory:',
+    tokenSecret: 'quick-drop-test-secret-32-bytes-key!',
+  });
+  const port = await backend.listen(0);
+  const baseUrl = `http://127.0.0.1:${port}/api/v1`;
+  const wsUrl = `ws://127.0.0.1:${port}`;
+
+  try {
+    const senderReg = await api(baseUrl, '/auth/register', {
+      method: 'POST',
+      body: {
+        username: 'qsender',
+        displayName: 'Quick Sender',
+        deviceName: 'Pixel Phone',
+        deviceType: 'PHONE',
+        publicKey: genEd25519Keypair().publicKey.toString('base64'),
+      },
+    });
+    const receiverReg = await api(baseUrl, '/auth/register', {
+      method: 'POST',
+      body: {
+        username: 'qreceiver',
+        displayName: 'Quick Receiver',
+        deviceName: 'Tablet',
+        deviceType: 'PHONE',
+        publicKey: genEd25519Keypair().publicKey.toString('base64'),
+      },
+    });
+    assert.equal(senderReg.status, 201);
+    assert.equal(receiverReg.status, 201);
+
+    const senderToken = senderReg.data.token;
+    const senderDevId = senderReg.data.device.deviceId;
+    const receiverToken = receiverReg.data.token;
+    const receiverDevId = receiverReg.data.device.deviceId;
+
+    const senderWs = await connectWs(wsUrl, senderToken);
+    const receiverWs = await connectWs(wsUrl, receiverToken);
+    await waitForEvent(senderWs.inbox, (m) => m.type === 'session:ready');
+    await waitForEvent(receiverWs.inbox, (m) => m.type === 'session:ready');
+
+    // Receiver starts Quick Transfer -> gets temporary QR session
+    const sessionRes = await api(baseUrl, '/transfers/quick-session', {
+      method: 'POST',
+      token: receiverToken,
+    });
+    assert.equal(sessionRes.status, 201);
+    assert.match(sessionRes.data.quickToken, /^tdq_/);
+    assert.ok(sessionRes.data.qrPayload.includes(sessionRes.data.quickToken));
+
+    // Sender scans QR and resolves receiver metadata
+    const resolved = await api(baseUrl, `/transfers/quick-session/${sessionRes.data.quickToken}`, {
+      token: senderToken,
+    });
+    assert.equal(resolved.status, 200);
+    assert.equal(resolved.data.deviceId, receiverDevId);
+    assert.equal(resolved.data.isOnline, true);
+
+    // Without a quickToken, unconnected sender is blocked by TRUST_DENIED
+    senderWs.ws.send(JSON.stringify({
+      type: 'transfer:offer',
+      transferId: 'tx_no_quick_blocked',
+      targetDeviceId: receiverDevId,
+      payload: { fileName: 'secret.pdf', fileSizeBytes: 128 },
+    }));
+    await waitForEvent(senderWs.inbox, (m) => m.type === 'error' && m.code === 'TRUST_DENIED');
+
+    // With valid quickToken, offer succeeds with autoAcceptHint = true and full transfer completes
+    senderWs.ws.send(JSON.stringify({
+      type: 'transfer:offer',
+      transferId: 'tx_quick_ok_1',
+      targetDeviceId: receiverDevId,
+      payload: {
+        fileName: 'photo.jpg',
+        fileSizeBytes: 4096,
+        transferPath: 'WEBRTC_P2P',
+        quickToken: sessionRes.data.quickToken,
+      },
+    }));
+    const offerAtReceiver = await waitForEvent(
+      receiverWs.inbox,
+      (m) => m.type === 'transfer:offer' && m.transferId === 'tx_quick_ok_1',
+    );
+    assert.equal(offerAtReceiver.autoAcceptHint, true);
+
+    receiverWs.ws.send(JSON.stringify({
+      type: 'transfer:accept',
+      transferId: 'tx_quick_ok_1',
+      targetDeviceId: senderDevId,
+    }));
+    await waitForEvent(senderWs.inbox, (m) => m.type === 'transfer:accept' && m.transferId === 'tx_quick_ok_1');
+
+    senderWs.ws.send(JSON.stringify({
+      type: 'transfer:chunk',
+      transferId: 'tx_quick_ok_1',
+      targetDeviceId: receiverDevId,
+      payload: { index: 0, totalChunks: 1, dataB64: Buffer.from('hello').toString('base64') },
+    }));
+    await waitForEvent(receiverWs.inbox, (m) => m.type === 'transfer:chunk' && m.transferId === 'tx_quick_ok_1');
+
+    const sha = 'b'.repeat(64);
+    senderWs.ws.send(JSON.stringify({
+      type: 'transfer:complete',
+      transferId: 'tx_quick_ok_1',
+      targetDeviceId: receiverDevId,
+      payload: {
+        fileName: 'photo.jpg',
+        fileSizeBytes: 4096,
+        sha256Hash: `sha256:${sha}`,
+        sha256Verified: true,
+        transferPath: 'WEBRTC_P2P',
+      },
+    }));
+    await waitForEvent(receiverWs.inbox, (m) => m.type === 'transfer:complete' && m.transferId === 'tx_quick_ok_1');
+
+    // Both users see it in transfer history
+    const hist = await api(baseUrl, '/transfers/history', { token: receiverToken });
+    assert.equal(hist.status, 200);
+    assert.ok(hist.data.history.some((h) => h.transferId === 'tx_quick_ok_1' && h.sha256Verified));
+
+    senderWs.ws.close();
+    receiverWs.ws.close();
+  } finally {
+    await backend.close();
+  }
+});

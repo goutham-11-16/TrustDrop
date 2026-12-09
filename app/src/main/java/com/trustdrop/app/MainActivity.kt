@@ -3,6 +3,7 @@ package com.trustdrop.app
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -12,6 +13,9 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
+import androidx.core.content.IntentCompat
+import java.io.File
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
@@ -85,12 +89,14 @@ import com.trustdrop.app.ui.screens.DeviceManagementScreen
 import com.trustdrop.app.ui.screens.DeviceSelectionScreen
 import com.trustdrop.app.ui.screens.GroupDetailsScreen
 import com.trustdrop.app.ui.screens.GroupsScreen
+import com.trustdrop.app.ui.screens.HistoryDetailsScreen
 import com.trustdrop.app.ui.screens.HomeScreen
 import com.trustdrop.app.ui.screens.IncomingTransferSheet
 import com.trustdrop.app.ui.screens.MyQrSheet
 import com.trustdrop.app.ui.screens.NotificationsScreen
 import com.trustdrop.app.ui.screens.OnboardingScreen
 import com.trustdrop.app.ui.screens.ProfileScreen
+import com.trustdrop.app.ui.screens.QuickTransferScreen
 import com.trustdrop.app.ui.screens.SecurityScreen
 import com.trustdrop.app.ui.screens.SendFileScreen
 import com.trustdrop.app.ui.screens.SettingsScreen
@@ -111,6 +117,8 @@ sealed interface AppRoute {
         val recipientUsername: String,
         val deviceName: String,
     ) : AppRoute
+    data class QuickTransfer(val initialMode: Int? = null) : AppRoute
+    data class HistoryDetails(val transferId: String) : AppRoute
     data object Notifications : AppRoute
     data object Profile : AppRoute
     data object DeviceManagement : AppRoute
@@ -119,14 +127,26 @@ sealed interface AppRoute {
 }
 
 class MainActivity : ComponentActivity() {
+    private val pendingShareIntentState = mutableStateOf<Intent?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         TrustDropNotifications.ensureChannels(applicationContext)
         handleIntentExtras(intent)
+        captureShareIntentIfPresent(intent)
         setContent {
             val scope = rememberCoroutineScope()
             val store = remember { TrustDropStore(scope, applicationContext) }
+            val incomingShareIntent by pendingShareIntentState
+            LaunchedEffect(incomingShareIntent) {
+                val target = incomingShareIntent ?: return@LaunchedEffect
+                pendingShareIntentState.value = null
+                val uris = extractSharedUris(target)
+                if (uris.isNotEmpty()) {
+                    store.stageSharedUris(uris)
+                }
+            }
             TrustDropRoot(store = store)
         }
     }
@@ -135,12 +155,52 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         handleIntentExtras(intent)
+        captureShareIntentIfPresent(intent)
     }
 
     private fun handleIntentExtras(intent: Intent?) {
         if (intent?.getBooleanExtra(TrustDropNotifications.EXTRA_OPEN_TRANSFERS, false) == true) {
             TransferNotificationBridge.onOpenTransfersTabRequested?.invoke()
         }
+    }
+
+    private fun captureShareIntentIfPresent(intent: Intent?) {
+        val action = intent?.action
+        if (action == Intent.ACTION_SEND || action == Intent.ACTION_SEND_MULTIPLE) {
+            pendingShareIntentState.value = intent
+        }
+    }
+
+    private fun extractSharedUris(intent: Intent): List<Uri> {
+        val uris = mutableListOf<Uri>()
+        when (intent.action) {
+            Intent.ACTION_SEND -> {
+                IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)?.let(uris::add)
+            }
+            Intent.ACTION_SEND_MULTIPLE -> {
+                IntentCompat.getParcelableArrayListExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)?.let(uris::addAll)
+            }
+        }
+        if (uris.isEmpty()) {
+            val clip = intent.clipData
+            if (clip != null) {
+                for (i in 0 until clip.itemCount) {
+                    clip.getItemAt(i).uri?.let(uris::add)
+                }
+            }
+        }
+        if (uris.isEmpty()) {
+            val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)
+            if (!sharedText.isNullOrBlank()) {
+                runCatching {
+                    val shareDir = File(cacheDir, "shared_outgoing").apply { mkdirs() }
+                    val txtFile = File(shareDir, "shared_text_${System.currentTimeMillis()}.txt")
+                    txtFile.writeText(sharedText)
+                    uris.add(FileProvider.getUriForFile(this, "${packageName}.fileprovider", txtFile))
+                }
+            }
+        }
+        return uris.distinct()
     }
 }
 
@@ -184,6 +244,22 @@ fun TrustDropShell(store: TrustDropStore) {
         selectedTab = 3
     }
 
+    TransferNotificationBridge.onOpenQuickTransferSendRequested = {
+        store.consumeQuickSendNavigationFlag()
+        backStack.clear()
+        backStack.add(AppRoute.Root)
+        backStack.add(AppRoute.QuickTransfer(initialMode = 0))
+    }
+
+    LaunchedEffect(store.pendingQuickSendFromShare) {
+        if (store.pendingQuickSendFromShare) {
+            store.consumeQuickSendNavigationFlag()
+            backStack.clear()
+            backStack.add(AppRoute.Root)
+            backStack.add(AppRoute.QuickTransfer(initialMode = 0))
+        }
+    }
+
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
         val notifLauncher = rememberLauncherForActivityResult(
             contract = ActivityResultContracts.RequestPermission(),
@@ -203,8 +279,20 @@ fun TrustDropShell(store: TrustDropStore) {
     val currentRoute = backStack.lastOrNull() ?: AppRoute.Root
     val isRoot = currentRoute == AppRoute.Root
 
-    BackHandler(enabled = backStack.size > 1) {
-        backStack.removeAt(backStack.lastIndex)
+    BackHandler(
+        enabled = store.pendingIncomingRequest != null ||
+            showMyQrSheet ||
+            showAddContactSheet ||
+            backStack.size > 1 ||
+            selectedTab != 0,
+    ) {
+        when {
+            store.pendingIncomingRequest != null -> store.rejectIncomingTransfer()
+            showMyQrSheet -> showMyQrSheet = false
+            showAddContactSheet -> showAddContactSheet = false
+            backStack.size > 1 -> backStack.removeAt(backStack.lastIndex)
+            selectedTab != 0 -> selectedTab = 0
+        }
     }
 
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -314,6 +402,8 @@ fun TrustDropShell(store: TrustDropStore) {
                                     onOpenTransfers = { selectedTab = 3 },
                                     onOpenDevicesTab = { selectedTab = 1 },
                                     onOpenDevices = { push(AppRoute.DeviceManagement) },
+                                    onOpenQuickTransfer = { mode -> push(AppRoute.QuickTransfer(mode)) },
+                                    onOpenHistoryDetails = { transferId -> push(AppRoute.HistoryDetails(transferId)) },
                                 )
                                 1 -> ContactsScreen(
                                     store = store,
@@ -370,6 +460,7 @@ fun TrustDropShell(store: TrustDropStore) {
                                             ),
                                         )
                                     },
+                                    onOpenHistoryDetails = { transferId -> push(AppRoute.HistoryDetails(transferId)) },
                                 )
                             }
                         }
@@ -433,6 +524,25 @@ fun TrustDropShell(store: TrustDropStore) {
                                 backStack.add(AppRoute.Root)
                                 selectedTab = 3
                             },
+                        )
+
+                        is AppRoute.QuickTransfer -> QuickTransferScreen(
+                            store = store,
+                            initialMode = route.initialMode,
+                            contentPadding = contentPadding,
+                            onTransferStarted = {
+                                backStack.clear()
+                                backStack.add(AppRoute.Root)
+                                selectedTab = 3
+                            },
+                            onBack = ::pop,
+                        )
+
+                        is AppRoute.HistoryDetails -> HistoryDetailsScreen(
+                            store = store,
+                            transferId = route.transferId,
+                            contentPadding = contentPadding,
+                            onBack = ::pop,
                         )
 
                         AppRoute.Notifications -> NotificationsScreen(
