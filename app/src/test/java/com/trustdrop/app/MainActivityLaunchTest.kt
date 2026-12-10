@@ -175,4 +175,18 @@ class MainActivityLaunchTest {
         composeTestRule.mainClock.advanceTimeBy(100)
         assertTrue(composeTestRule.onAllNodesWithText("Transfer Details").fetchSemanticsNodes().isNotEmpty())
     }
+
+    @Test
+    fun androidTvModeRendersPairingQrAndDashboardCleanly() {
+        composeTestRule.mainClock.autoAdvance = false
+        composeTestRule.setContent {
+            val scope = rememberCoroutineScope()
+            val store = remember { TrustDropStore(scope) }
+            TrustDropRoot(store = store, forceTvMode = true)
+        }
+        composeTestRule.mainClock.advanceTimeBy(150)
+        assertTrue(composeTestRule.onAllNodesWithText("TV Edition").fetchSemanticsNodes().isNotEmpty())
+        assertTrue(composeTestRule.onAllNodesWithText("Scan from Phone").fetchSemanticsNodes().isNotEmpty())
+        assertTrue(composeTestRule.onAllNodesWithText("Shared Household TV").fetchSemanticsNodes().isNotEmpty())
+    }
 }

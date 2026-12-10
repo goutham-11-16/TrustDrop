@@ -16,6 +16,8 @@ import com.trustdrop.app.data.TransferPermission
 import com.trustdrop.app.data.TransferState
 import com.trustdrop.app.data.TrustGroup
 import com.trustdrop.app.data.TrustedContact
+import com.trustdrop.app.data.TvPairPollResult
+import com.trustdrop.app.data.TvPairSessionStart
 import com.trustdrop.app.data.UserDevice
 import com.trustdrop.app.data.UserProfile
 import com.trustdrop.app.ui.theme.TrustDropColors
@@ -282,6 +284,46 @@ class TrustDropApiClient {
         if (!tvName.isNullOrBlank()) body.put("tvName", tvName.trim())
         val res = executeJson(serverUrl, "/devices/tv-pair/claim", method = "POST", token = token, body = body)
         return parseDevice(res.getJSONObject("device"))
+    }
+
+    suspend fun createTvPairSession(
+        serverUrl: String,
+        tvName: String,
+        publicKeyBase64: String,
+        shared: Boolean = true,
+    ): TvPairSessionStart {
+        val body = JSONObject()
+            .put("tvName", tvName.trim().ifBlank { "Android TV" })
+            .put("publicKey", publicKeyBase64)
+            .put("shared", shared)
+        val res = executeJson(serverUrl, "/devices/tv-pair/session", method = "POST", body = body)
+        return TvPairSessionStart(
+            pairToken = res.getString("pairToken"),
+            tvDeviceId = res.getString("tvDeviceId"),
+            tvName = tvName.trim().ifBlank { "Android TV" },
+            shared = res.optBoolean("shared", shared),
+            expiresAt = res.optString("expiresAt"),
+            qrPayload = res.getString("qrPayload"),
+        )
+    }
+
+    suspend fun pollTvPairSession(
+        serverUrl: String,
+        pairToken: String,
+    ): TvPairPollResult {
+        val res = executeJson(
+            serverUrl,
+            "/devices/tv-pair/session/${android.net.Uri.encode(pairToken)}",
+        )
+        return TvPairPollResult(
+            status = res.optString("status", "PENDING"),
+            userId = res.optString("userId").takeIf { it.isNotBlank() && it != "null" },
+            deviceId = res.optString("deviceId").takeIf { it.isNotBlank() && it != "null" },
+            tvName = res.optString("tvName").takeIf { it.isNotBlank() && it != "null" },
+            token = res.optString("token").takeIf { it.isNotBlank() && it != "null" },
+            refreshToken = res.optString("refreshToken").takeIf { it.isNotBlank() && it != "null" },
+            expiresInSeconds = res.optInt("expiresInSeconds", 604800),
+        )
     }
 
     suspend fun createDeviceShareSession(

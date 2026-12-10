@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="320dp"
+    android:height="180dp"
+    android:viewportWidth="320"
+    android:viewportHeight="180">
+    <!-- Deep dark TrustDrop TV backdrop -->
+    <path
+        android:fillColor="#0B0F19"
+        android:pathData="M0,0h320v180h-320z" />
+    <!-- Subtle slate-blue top corner glow strip -->
+    <path
+        android:fillColor="#485982"
+        android:fillAlpha="0.22"
+        android:pathData="M0,0 L210,0 L140,180 L0,180 Z" />
+    <!-- Left accent bar -->
+    <path
+        android:fillColor="#485982"
+        android:pathData="M0,28 L6,28 L6,152 L0,152 Z" />
+    <!-- TrustDrop droplet emblem (centered at x=104, y=90) -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M104,48 C84,48 70,64 70,83 C70,101 82.5,112 96,125.5 L104,134 L112,125.5 C125.5,112 138,101 138,83 C138,64 124,48 104,48 Z" />
+    <path
+        android:fillColor="#485982"
+        android:pathData="M104,63 C93.5,63 85,71.5 85,82 C85,92.5 93.5,101 104,101 C114.5,101 123,92.5 123,82 C123,71.5 114.5,63 104,63 Z M104,91 C99,91 95,87 95,82 C95,77 99,73 104,73 C109,73 113,77 113,82 C113,87 109,91 104,91 Z" />
+    <!-- Minimal "TV" badge pill on the right -->
+    <path
+        android:fillColor="#485982"
+        android:pathData="M164,72 C164,66.5 168.5,62 174,62 L242,62 C247.5,62 252,66.5 252,72 L252,108 C252,113.5 247.5,118 242,118 L174,118 C168.5,118 164,113.5 164,108 Z" />
+    <!-- Crisp geometric "TV" glyphs inside badge -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M180,77 H204 V83 H195 V103 H189 V83 H180 Z M210,77 H217 L223,95 L229,77 H236 L226,103 H220 Z" />
+</vector>

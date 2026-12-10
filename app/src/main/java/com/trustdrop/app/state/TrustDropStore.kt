@@ -173,6 +173,20 @@ class TrustDropStore(
     var pendingQuickSendFromShare by mutableStateOf(false)
         private set
 
+    var tvPairSession by mutableStateOf<TvPairSessionStart?>(null)
+        private set
+
+    var tvPairBusy by mutableStateOf(false)
+        private set
+
+    var tvPairStatusMessage by mutableStateOf<String?>(null)
+        private set
+
+    var tvPairError by mutableStateOf<String?>(null)
+        private set
+
+    private var tvPairPollJob: Job? = null
+
     private var liveWs: WebSocket? = null
     private var reconnectJob: Job? = null
     private var periodicSyncJob: Job? = null
@@ -1483,6 +1497,104 @@ class TrustDropStore(
             }
         } else {
             showMessage(if (wasShared) "Left shared TV access" else "Device removed from account")
+        }
+    }
+
+    fun cancelTvPairing() {
+        tvPairPollJob?.cancel()
+        tvPairPollJob = null
+    }
+
+    fun startTvPairingSession(
+        tvName: String = (Build.MODEL?.takeIf { it.isNotBlank() } ?: "Android TV"),
+        shared: Boolean = true,
+    ) {
+        tvPairPollJob?.cancel()
+        tvPairPollJob = scope.launch {
+            restoreRealtimePrimaryIfStuckOnVercel()
+            tvPairBusy = true
+            tvPairError = null
+            tvPairStatusMessage = "Generating Android TV pairing QR…"
+            val cleanName = tvName.trim().ifBlank { "Android TV" }
+            val pubKey = keyManager.getOrCreatePublicKeyBase64()
+            val started = runCatching {
+                api.createTvPairSession(settings.backendUrl, cleanName, pubKey, shared = shared)
+            }
+            if (started.isFailure) {
+                if (tryPromoteBackupServer(allowHttpOnlyServer = true)) {
+                    val retry = runCatching {
+                        api.createTvPairSession(settings.backendUrl, cleanName, pubKey, shared = shared)
+                    }
+                    if (retry.isSuccess) {
+                        handleStartedTvSession(retry.getOrThrow())
+                        return@launch
+                    }
+                }
+                tvPairBusy = false
+                val msg = friendlyThrowable(started.exceptionOrNull()!!, "Unable to contact server for TV pairing")
+                tvPairError = msg
+                tvPairStatusMessage = msg
+                return@launch
+            }
+            handleStartedTvSession(started.getOrThrow())
+        }
+    }
+
+    private suspend fun handleStartedTvSession(session: TvPairSessionStart) {
+        tvPairSession = session
+        tvPairBusy = false
+        tvPairError = null
+        tvPairStatusMessage = "Waiting for your phone to scan this QR…"
+
+        while (scope.isActive && showOnboarding) {
+            delay(2_500L)
+            val pollResult = runCatching {
+                api.pollTvPairSession(settings.backendUrl, session.pairToken)
+            }
+            val err = pollResult.exceptionOrNull()
+            if (err != null) {
+                if (err is ApiException && (err.statusCode == 404 || err.statusCode == 410)) {
+                    tvPairError = "QR session expired — select Generate New QR"
+                    tvPairStatusMessage = tvPairError
+                    break
+                }
+                continue
+            }
+            val poll = pollResult.getOrNull() ?: continue
+            if (poll.status == "PAIRED" && !poll.token.isNullOrBlank() && !poll.deviceId.isNullOrBlank()) {
+                authToken = poll.token
+                refreshToken = poll.refreshToken
+                tokenIssuedAtMs = System.currentTimeMillis()
+                currentDeviceId = poll.deviceId
+                val pairedTvName = poll.tvName?.takeIf { it.isNotBlank() } ?: session.tvName
+                val placeholderTv = UserDevice(
+                    deviceId = poll.deviceId,
+                    name = pairedTvName,
+                    type = DeviceType.ANDROID_TV,
+                    isOnline = true,
+                    lastSeen = "Online",
+                    registeredAt = "Today",
+                    publicKeyFingerprint = keyManager.getFingerprint(),
+                    isCurrentDevice = true,
+                )
+                myDevices = listOf(placeholderTv)
+                sessionPrefs.saveSession(
+                    serverUrl = settings.backendUrl,
+                    authToken = poll.token,
+                    refreshToken = poll.refreshToken,
+                    userId = poll.userId.orEmpty(),
+                    deviceId = poll.deviceId,
+                    username = userProfile.username,
+                    displayName = pairedTvName,
+                    inviteCode = userProfile.inviteCode,
+                )
+                tvPairSession = null
+                tvPairStatusMessage = "Paired as $pairedTvName!"
+                showOnboarding = false
+                showMessage("Android TV paired ($pairedTvName)")
+                resumeAuthenticatedSession()
+                break
+            }
         }
     }
 

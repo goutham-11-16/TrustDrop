@@ -242,3 +242,22 @@ data class QuickDropPeer(
     val isOnline: Boolean,
     val expiresAt: String,
 )
+
+data class TvPairSessionStart(
+    val pairToken: String,
+    val tvDeviceId: String,
+    val tvName: String,
+    val shared: Boolean,
+    val expiresAt: String,
+    val qrPayload: String,
+)
+
+data class TvPairPollResult(
+    val status: String,
+    val userId: String? = null,
+    val deviceId: String? = null,
+    val tvName: String? = null,
+    val token: String? = null,
+    val refreshToken: String? = null,
+    val expiresInSeconds: Int = 604800,
+)

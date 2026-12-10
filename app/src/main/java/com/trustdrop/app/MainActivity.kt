@@ -1,8 +1,11 @@
 package com.trustdrop.app
 
 import android.Manifest
+import android.app.UiModeManager
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -101,6 +104,7 @@ import com.trustdrop.app.ui.screens.SecurityScreen
 import com.trustdrop.app.ui.screens.SendFileScreen
 import com.trustdrop.app.ui.screens.SettingsScreen
 import com.trustdrop.app.ui.screens.TransfersScreen
+import com.trustdrop.app.ui.screens.TrustDropTvRoot
 import com.trustdrop.app.ui.theme.LocalIsDarkTheme
 import com.trustdrop.app.ui.theme.SystemBarIcons
 import com.trustdrop.app.ui.theme.TrustDropColors
@@ -204,27 +208,42 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+fun isTelevisionDevice(context: Context): Boolean {
+    val uiMode = context.getSystemService(Context.UI_MODE_SERVICE) as? UiModeManager
+    val isTvMode = uiMode?.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION
+    val hasLeanback = context.packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
+    return isTvMode || hasLeanback
+}
+
 @Composable
-fun TrustDropRoot(store: TrustDropStore) {
+fun TrustDropRoot(
+    store: TrustDropStore,
+    forceTvMode: Boolean = false,
+) {
+    val context = LocalContext.current
+    val isTv = forceTvMode || remember(context) { isTelevisionDevice(context) }
+
     TrustDropTheme(themeMode = store.settings.themeMode) {
         val isDark = LocalIsDarkTheme.current
-        SystemBarIcons(dark = if (store.showOnboarding) false else !isDark)
+        SystemBarIcons(dark = if (isTv || store.showOnboarding) false else !isDark)
 
-        if (store.showOnboarding) {
-            val currentDevice = store.myDevices.firstOrNull { it.isCurrentDevice }
-            OnboardingScreen(
-                initialUsername = store.userProfile.username,
-                initialDisplayName = store.userProfile.displayName,
-                initialDeviceName = currentDevice?.name ?: "My Android Phone",
-                permanentUserId = store.userProfile.userId,
-                initialBackendUrl = store.settings.backendUrl,
-                onBackendUrlChange = store::updateBackendUrl,
-                onCheckUsername = store::isUsernameAvailable,
-                onGenerateUsername = store::regenerateUsername,
-                onComplete = { u, d, dev -> store.completeOnboarding(u, d, dev) },
-            )
-        } else {
-            TrustDropShell(store = store)
+        when {
+            isTv -> TrustDropTvRoot(store = store)
+            store.showOnboarding -> {
+                val currentDevice = store.myDevices.firstOrNull { it.isCurrentDevice }
+                OnboardingScreen(
+                    initialUsername = store.userProfile.username,
+                    initialDisplayName = store.userProfile.displayName,
+                    initialDeviceName = currentDevice?.name ?: "My Android Phone",
+                    permanentUserId = store.userProfile.userId,
+                    initialBackendUrl = store.settings.backendUrl,
+                    onBackendUrlChange = store::updateBackendUrl,
+                    onCheckUsername = store::isUsernameAvailable,
+                    onGenerateUsername = store::regenerateUsername,
+                    onComplete = { u, d, dev -> store.completeOnboarding(u, d, dev) },
+                )
+            }
+            else -> TrustDropShell(store = store)
         }
     }
 }
