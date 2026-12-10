@@ -591,10 +591,14 @@ test('Quick Transfer: two unconnected users exchange files immediately via scann
     }));
     await waitForEvent(receiverWs.inbox, (m) => m.type === 'transfer:complete' && m.transferId === 'tx_quick_ok_1');
 
-    // Both users see it in transfer history
+    // Both users see it in transfer history; device-scoped query isolates per device
     const hist = await api(baseUrl, '/transfers/history', { token: receiverToken });
     assert.equal(hist.status, 200);
     assert.ok(hist.data.history.some((h) => h.transferId === 'tx_quick_ok_1' && h.sha256Verified));
+
+    const devScopedHist = await api(baseUrl, '/transfers/history?scope=device', { token: receiverToken });
+    assert.equal(devScopedHist.status, 200);
+    assert.ok(devScopedHist.data.history.some((h) => h.transferId === 'tx_quick_ok_1'));
 
     senderWs.ws.close();
     receiverWs.ws.close();

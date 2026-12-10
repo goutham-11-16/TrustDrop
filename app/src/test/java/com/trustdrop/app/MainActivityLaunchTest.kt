@@ -185,7 +185,7 @@ class MainActivityLaunchTest {
             TrustDropRoot(store = store, forceTvMode = true)
         }
         composeTestRule.mainClock.advanceTimeBy(150)
-        assertTrue(composeTestRule.onAllNodesWithText("TV Edition").fetchSemanticsNodes().isNotEmpty())
+        assertTrue(composeTestRule.onAllNodesWithText("TV Glass Edition").fetchSemanticsNodes().isNotEmpty())
         assertTrue(composeTestRule.onAllNodesWithText("Scan from Phone").fetchSemanticsNodes().isNotEmpty())
         assertTrue(composeTestRule.onAllNodesWithText("Shared Household TV").fetchSemanticsNodes().isNotEmpty())
     }

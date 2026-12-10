@@ -11,7 +11,6 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -34,6 +33,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.CornerBasedShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
@@ -43,7 +43,6 @@ import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.Devices
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.FolderOpen
@@ -66,6 +65,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -81,7 +81,6 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
@@ -98,22 +97,30 @@ import com.trustdrop.app.data.TransferDirection
 import com.trustdrop.app.data.TransferHistoryItem
 import com.trustdrop.app.data.TransferState
 import com.trustdrop.app.state.TrustDropStore
+import com.trustdrop.app.ui.components.LocalLiquidGlassEnabled
+import com.trustdrop.app.ui.components.LocalReduceBlur
+import com.trustdrop.app.ui.components.MeshGradientBackground
 import com.trustdrop.app.ui.components.QrCode
 import com.trustdrop.app.ui.components.StatusBadgePill
 import com.trustdrop.app.ui.components.TrustDropGlyph
+import com.trustdrop.app.ui.components.TrustDropOnboardingPalettes
+import com.trustdrop.app.ui.components.cyclingMeshPalette
+import com.trustdrop.app.ui.components.frostedGlassCard
+import com.trustdrop.app.ui.components.liquidGlass
 import com.trustdrop.app.ui.theme.TrustDropColors
 import kotlinx.coroutines.delay
 
-private val TV_BG_TOP = Color(0xFF0A0F1A)
-private val TV_BG_BOTTOM = Color(0xFF0E1525)
-private val TV_CARD_BG = Color(0xFF151D2F)
-private val TV_RAIL_BG = Color(0xFF111828)
+private val TV_BG_DARK = Color(0xFF070B13)
 
 @Composable
 fun TrustDropTvRoot(
     store: TrustDropStore,
     modifier: Modifier = Modifier,
 ) {
+    LaunchedEffect(Unit) {
+        store.setDeviceScopedHistory(true)
+    }
+
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
@@ -132,109 +139,126 @@ fun TrustDropTvRoot(
         }
     }
 
-    Surface(
-        modifier = modifier.fillMaxSize(),
-        color = TV_BG_TOP,
-        contentColor = Color.White,
-    ) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(Brush.verticalGradient(listOf(TV_BG_TOP, TV_BG_BOTTOM)))
-                .systemBarsPadding(),
-        ) {
-            if (store.showOnboarding) {
-                TvPairingScreen(store = store)
-            } else {
-                TvDashboardScreen(store = store)
-            }
+    val meshPalette = cyclingMeshPalette(TrustDropOnboardingPalettes, holdMillis = 7_500L)
 
-            store.pendingIncomingRequest?.let { req ->
-                val acceptFocus = remember { FocusRequester() }
-                LaunchedEffect(req.requestId) {
-                    runCatching { acceptFocus.requestFocus() }
-                }
+    CompositionLocalProvider(
+        LocalLiquidGlassEnabled provides store.settings.liquidGlassEnabled,
+        LocalReduceBlur provides store.settings.reduceBlur,
+    ) {
+        Surface(
+            modifier = modifier.fillMaxSize(),
+            color = TV_BG_DARK,
+            contentColor = Color.White,
+        ) {
+            Box(modifier = Modifier.fillMaxSize()) {
+                MeshGradientBackground(
+                    palette = meshPalette,
+                    blurRadius = 72.dp,
+                    driftMillis = 12_000,
+                )
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .background(Color.Black.copy(alpha = 0.72f)),
-                    contentAlignment = Alignment.Center,
+                        .background(
+                            Brush.verticalGradient(
+                                listOf(
+                                    TV_BG_DARK.copy(alpha = 0.56f),
+                                    Color(0xFF0B1120).copy(alpha = 0.72f),
+                                ),
+                            ),
+                        )
+                        .systemBarsPadding(),
                 ) {
-                    Column(
-                        modifier = Modifier
-                            .width(520.dp)
-                            .clip(RoundedCornerShape(24.dp))
-                            .background(TV_CARD_BG)
-                            .border(1.5.dp, TrustDropColors.AccentSoft.copy(alpha = 0.65f), RoundedCornerShape(24.dp))
-                            .padding(28.dp),
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Box(
-                                modifier = Modifier
-                                    .size(48.dp)
-                                    .clip(RoundedCornerShape(14.dp))
-                                    .background(TrustDropColors.Accent.copy(alpha = 0.25f)),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Icon(Icons.Rounded.Download, contentDescription = null, tint = TrustDropColors.AccentSoft, modifier = Modifier.size(26.dp))
-                            }
-                            Spacer(Modifier.width(14.dp))
-                            Column(Modifier.weight(1f)) {
-                                Text("Incoming File", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.W700, color = Color.White)
-                                Text("From ${req.senderName} (${req.senderDeviceName})", color = Color(0xFFB3C0D9), fontSize = 14.sp)
-                            }
+                    if (store.showOnboarding) {
+                        TvPairingScreen(store = store)
+                    } else {
+                        TvDashboardScreen(store = store)
+                    }
+
+                    store.pendingIncomingRequest?.let { req ->
+                        val acceptFocus = remember { FocusRequester() }
+                        LaunchedEffect(req.requestId) {
+                            runCatching { acceptFocus.requestFocus() }
                         }
-                        Spacer(Modifier.height(18.dp))
-                        Text(req.fileName, fontWeight = FontWeight.W700, fontSize = 19.sp, color = Color.White, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                        Spacer(Modifier.height(4.dp))
-                        Text("${req.fileSizeLabel} · ${req.path.label}", color = Color(0xFF9FB0CE), fontSize = 14.sp)
-                        Spacer(Modifier.height(24.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(14.dp), modifier = Modifier.fillMaxWidth()) {
-                            TvActionButton(
-                                label = "Accept File",
-                                icon = Icons.Rounded.CheckCircle,
-                                containerColor = TrustDropColors.Accent,
-                                modifier = Modifier.weight(1f).focusRequester(acceptFocus),
-                                onClick = { store.acceptIncomingTransfer() },
-                            )
-                            TvActionButton(
-                                label = "Decline",
-                                icon = Icons.Rounded.Close,
-                                containerColor = Color(0xFF2B222A),
-                                contentColor = TrustDropColors.Error,
-                                modifier = Modifier.weight(1f),
-                                onClick = { store.rejectIncomingTransfer() },
-                            )
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(Color.Black.copy(alpha = 0.68f)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .width(540.dp)
+                                    .liquidGlass(RoundedCornerShape(28.dp), elevation = 24.dp)
+                                    .padding(30.dp),
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(52.dp)
+                                            .clip(RoundedCornerShape(15.dp))
+                                            .background(TrustDropColors.Accent.copy(alpha = 0.30f)),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Icon(Icons.Rounded.Download, contentDescription = null, tint = TrustDropColors.AccentSoft, modifier = Modifier.size(28.dp))
+                                    }
+                                    Spacer(Modifier.width(14.dp))
+                                    Column(Modifier.weight(1f)) {
+                                        Text("Incoming File Drop", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.W800, color = Color.White)
+                                        Text("From ${req.senderName} (${req.senderDeviceName})", color = Color(0xFFB3C0D9), fontSize = 14.sp)
+                                    }
+                                }
+                                Spacer(Modifier.height(18.dp))
+                                Text(req.fileName, fontWeight = FontWeight.W700, fontSize = 20.sp, color = Color.White, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                Spacer(Modifier.height(4.dp))
+                                Text("${req.fileSizeLabel} · ${req.path.label}", color = Color(0xFFA6B6D4), fontSize = 14.sp)
+                                Spacer(Modifier.height(26.dp))
+                                Row(horizontalArrangement = Arrangement.spacedBy(14.dp), modifier = Modifier.fillMaxWidth()) {
+                                    TvActionButton(
+                                        label = "Accept File",
+                                        icon = Icons.Rounded.CheckCircle,
+                                        containerColor = TrustDropColors.Accent,
+                                        modifier = Modifier.weight(1f).focusRequester(acceptFocus),
+                                        onClick = { store.acceptIncomingTransfer() },
+                                    )
+                                    TvActionButton(
+                                        label = "Decline",
+                                        icon = Icons.Rounded.Close,
+                                        containerColor = Color(0xFF3A1D24),
+                                        contentColor = TrustDropColors.Error,
+                                        modifier = Modifier.weight(1f),
+                                        onClick = { store.rejectIncomingTransfer() },
+                                    )
+                                }
+                            }
                         }
                     }
-                }
-            }
 
-            AnimatedVisibility(
-                visible = store.statusBanner != null,
-                enter = fadeIn(),
-                exit = fadeOut(),
-                modifier = Modifier
-                    .align(Alignment.BottomEnd)
-                    .padding(horizontal = 36.dp, vertical = 24.dp),
-            ) {
-                store.statusBanner?.let { msg ->
-                    Row(
+                    AnimatedVisibility(
+                        visible = store.statusBanner != null,
+                        enter = fadeIn(),
+                        exit = fadeOut(),
                         modifier = Modifier
-                            .clip(CircleShape)
-                            .background(TV_CARD_BG)
-                            .border(1.dp, if (store.statusBannerIsError) TrustDropColors.Error else TrustDropColors.AccentSoft, CircleShape)
-                            .padding(horizontal = 18.dp, vertical = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+                            .align(Alignment.BottomEnd)
+                            .padding(horizontal = 36.dp, vertical = 24.dp),
                     ) {
-                        Icon(
-                            imageVector = if (store.statusBannerIsError) Icons.Rounded.ErrorOutline else Icons.Rounded.CheckCircle,
-                            contentDescription = null,
-                            tint = if (store.statusBannerIsError) TrustDropColors.Error else TrustDropColors.Online,
-                            modifier = Modifier.size(18.dp),
-                        )
-                        Spacer(Modifier.width(10.dp))
-                        Text(msg, color = Color.White, fontSize = 14.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        store.statusBanner?.let { msg ->
+                            Row(
+                                modifier = Modifier
+                                    .liquidGlass(CircleShape, elevation = 16.dp)
+                                    .padding(horizontal = 20.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Icon(
+                                    imageVector = if (store.statusBannerIsError) Icons.Rounded.ErrorOutline else Icons.Rounded.CheckCircle,
+                                    contentDescription = null,
+                                    tint = if (store.statusBannerIsError) TrustDropColors.Error else TrustDropColors.Online,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Spacer(Modifier.width(10.dp))
+                                Text(msg, color = Color.White, fontSize = 14.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
                     }
                 }
             }
@@ -262,8 +286,8 @@ private fun TvPairingScreen(store: TrustDropStore) {
     Row(
         modifier = Modifier
             .fillMaxSize()
-            .padding(horizontal = 44.dp, vertical = 32.dp),
-        horizontalArrangement = Arrangement.spacedBy(36.dp),
+            .padding(horizontal = 44.dp, vertical = 30.dp),
+        horizontalArrangement = Arrangement.spacedBy(32.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(
@@ -273,9 +297,8 @@ private fun TvPairingScreen(store: TrustDropStore) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Box(
                     modifier = Modifier
-                        .size(48.dp)
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(TrustDropColors.Accent.copy(alpha = 0.25f)),
+                        .size(52.dp)
+                        .liquidGlass(RoundedCornerShape(16.dp), surfaceTint = TrustDropColors.Accent, elevation = 10.dp),
                     contentAlignment = Alignment.Center,
                 ) {
                     TrustDropGlyph(size = 28.dp, color = Color.White)
@@ -283,23 +306,22 @@ private fun TvPairingScreen(store: TrustDropStore) {
                 Spacer(Modifier.width(14.dp))
                 Column {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("TrustDrop", fontSize = 26.sp, fontWeight = FontWeight.W800, color = Color.White)
+                        Text("TrustDrop", fontSize = 28.sp, fontWeight = FontWeight.W800, color = Color.White)
                         Spacer(Modifier.width(10.dp))
-                        StatusBadgePill("TV Edition", TrustDropColors.AccentSoft)
+                        StatusBadgePill("TV Glass Edition", TrustDropColors.AccentSoft)
                     }
-                    Text("Instant trusted file drops to your television", color = Color(0xFFA8B5CE), fontSize = 14.sp)
+                    Text("Instant encrypted file drops straight to your television", color = Color(0xFFC2CEE6), fontSize = 14.sp)
                 }
             }
 
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(20.dp))
-                    .background(TV_CARD_BG)
-                    .padding(20.dp),
+                    .frostedGlassCard(RoundedCornerShape(24.dp), accentGlow = TrustDropColors.Accent)
+                    .padding(22.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
-                Text("TV Name", fontSize = 13.sp, color = Color(0xFF98A7C3), fontWeight = FontWeight.W600)
+                Text("TV Name", fontSize = 13.sp, color = Color(0xFFAEC0DE), fontWeight = FontWeight.W600)
                 OutlinedTextField(
                     value = tvName,
                     onValueChange = { tvName = it },
@@ -310,18 +332,16 @@ private fun TvPairingScreen(store: TrustDropStore) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(Color(0xFF1C263B))
-                        .tvFocusable(onClick = { sharedHousehold = !sharedHousehold })
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                        .tvGlassFocusable(RoundedCornerShape(16.dp)) { sharedHousehold = !sharedHousehold }
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Column(Modifier.weight(1f)) {
-                        Text("Shared Household TV", fontWeight = FontWeight.W700, fontSize = 14.sp, color = Color.White)
+                        Text("Shared Household TV", fontWeight = FontWeight.W700, fontSize = 15.sp, color = Color.White)
                         Text(
-                            "Allow other household TrustDrop users to scan & drop to this TV",
+                            "Allow family & friends on TrustDrop to scan & drop files to this TV",
                             fontSize = 12.sp,
-                            color = Color(0xFF98A7C3),
+                            color = Color(0xFFABBBD8),
                         )
                     }
                     Switch(checked = sharedHousehold, onCheckedChange = { sharedHousehold = it })
@@ -346,19 +366,17 @@ private fun TvPairingScreen(store: TrustDropStore) {
 
         Column(
             modifier = Modifier
-                .width(380.dp)
-                .clip(RoundedCornerShape(26.dp))
-                .background(TV_CARD_BG)
-                .border(1.dp, Color.White.copy(alpha = 0.08f), RoundedCornerShape(26.dp))
-                .padding(24.dp),
+                .width(384.dp)
+                .liquidGlass(RoundedCornerShape(28.dp), elevation = 20.dp)
+                .padding(26.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            Text("Scan from Phone", fontSize = 20.sp, fontWeight = FontWeight.W700, color = Color.White)
+            Text("Scan from Phone", fontSize = 21.sp, fontWeight = FontWeight.W800, color = Color.White)
             Spacer(Modifier.height(6.dp))
             Text(
                 "Profile → Devices → Pair Android TV via QR",
                 fontSize = 13.sp,
-                color = Color(0xFFA8B5CE),
+                color = Color(0xFFC2CEE6),
             )
             Spacer(Modifier.height(18.dp))
 
@@ -370,7 +388,7 @@ private fun TvPairingScreen(store: TrustDropStore) {
             } else if (session != null) {
                 Box(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(20.dp))
+                        .clip(RoundedCornerShape(22.dp))
                         .background(Color.White)
                         .padding(14.dp),
                 ) {
@@ -386,7 +404,7 @@ private fun TvPairingScreen(store: TrustDropStore) {
                 Text(
                     text = "Waiting for scan… TV connects automatically once claimed",
                     fontSize = 12.sp,
-                    color = Color(0xFF98A7C3),
+                    color = Color(0xFFB4C3DE),
                 )
             } else {
                 Box(modifier = Modifier.size(230.dp), contentAlignment = Alignment.Center) {
@@ -428,14 +446,12 @@ private fun TvDashboardScreen(store: TrustDropStore) {
             .padding(horizontal = 28.dp, vertical = 22.dp),
         horizontalArrangement = Arrangement.spacedBy(24.dp),
     ) {
-        // Left D-pad Navigation Rail
+        // Frosted Liquid Glass Navigation Rail
         Column(
             modifier = Modifier
-                .width(220.dp)
+                .width(232.dp)
                 .fillMaxHeight()
-                .clip(RoundedCornerShape(24.dp))
-                .background(TV_RAIL_BG)
-                .border(1.dp, Color.White.copy(alpha = 0.07f), RoundedCornerShape(24.dp))
+                .liquidGlass(RoundedCornerShape(28.dp), elevation = 18.dp)
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
@@ -445,20 +461,20 @@ private fun TvDashboardScreen(store: TrustDropStore) {
             ) {
                 Box(
                     modifier = Modifier
-                        .size(36.dp)
-                        .clip(RoundedCornerShape(10.dp))
+                        .size(38.dp)
+                        .clip(RoundedCornerShape(12.dp))
                         .background(TrustDropColors.Accent),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Icon(Icons.Rounded.Tv, contentDescription = null, tint = Color.White, modifier = Modifier.size(20.dp))
+                    Icon(Icons.Rounded.Tv, contentDescription = null, tint = Color.White, modifier = Modifier.size(21.dp))
                 }
                 Spacer(Modifier.width(10.dp))
                 Column(Modifier.weight(1f)) {
-                    Text("TrustDrop TV", fontWeight = FontWeight.W800, fontSize = 15.sp, color = Color.White)
+                    Text("TrustDrop TV", fontWeight = FontWeight.W800, fontSize = 16.sp, color = Color.White)
                     Text(
                         currentDev?.name ?: "Android TV",
                         fontSize = 11.sp,
-                        color = Color(0xFF98A7C3),
+                        color = Color(0xFFAEBEDB),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -480,7 +496,7 @@ private fun TvDashboardScreen(store: TrustDropStore) {
                 onClick = { selectedSection = 1; selectedHistoryId = null },
             )
             TvRailItem(
-                label = "History (${store.transferHistory.size})",
+                label = "TV History (${store.transferHistory.size})",
                 icon = Icons.Rounded.History,
                 selected = selectedSection == 2,
                 onClick = { selectedSection = 2; selectedHistoryId = null },
@@ -496,8 +512,7 @@ private fun TvDashboardScreen(store: TrustDropStore) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(Color(0xFF182236))
+                    .frostedGlassCard(RoundedCornerShape(16.dp))
                     .padding(12.dp),
             ) {
                 StatusBadgePill(
@@ -508,16 +523,15 @@ private fun TvDashboardScreen(store: TrustDropStore) {
                 Text(
                     text = store.userProfile.username.ifBlank { "TV Paired" },
                     fontSize = 12.sp,
-                    color = Color(0xFFB5C2D9),
+                    color = Color(0xFFC2CEE6),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
         }
 
-        // Right Main TV Content Stage
+        // Right Main TV Glass Stage
         Column(modifier = Modifier.weight(1f).fillMaxHeight()) {
-            // Top Header Row
             Row(
                 modifier = Modifier.fillMaxWidth().padding(bottom = 16.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -529,23 +543,23 @@ private fun TvDashboardScreen(store: TrustDropStore) {
                             selectedHistoryId != null -> "Transfer Details"
                             selectedSection == 0 -> "Ready to Receive Files"
                             selectedSection == 1 -> "Send Files from TV"
-                            selectedSection == 2 -> "Transfer History"
+                            selectedSection == 2 -> "TV Transfer History"
                             else -> "TV Pairing & Household Sharing"
                         },
-                        fontSize = 24.sp,
+                        fontSize = 25.sp,
                         fontWeight = FontWeight.W800,
                         color = Color.White,
                     )
                     Text(
-                        text = "${store.activeTransfers.size} active · ${store.transferHistory.size} received/sent",
+                        text = "${store.activeTransfers.size} active · ${store.transferHistory.size} drops on this TV",
                         fontSize = 13.sp,
-                        color = Color(0xFF98A7C3),
+                        color = Color(0xFFB5C4DF),
                     )
                 }
                 TvActionButton(
-                    label = if (store.isRefreshing) "Refreshing…" else "Refresh",
+                    label = if (store.isRefreshing) "Syncing…" else "Refresh",
                     icon = Icons.Rounded.Refresh,
-                    containerColor = Color(0xFF1D273D),
+                    containerColor = Color.White.copy(alpha = 0.12f),
                     onClick = { store.manualRefresh() },
                 )
             }
@@ -576,41 +590,38 @@ private fun TvReceivePane(store: TrustDropStore) {
         modifier = Modifier.fillMaxSize(),
         horizontalArrangement = Arrangement.spacedBy(20.dp),
     ) {
-        // Quick Drop QR Card
         Column(
             modifier = Modifier
-                .width(310.dp)
+                .width(320.dp)
                 .fillMaxHeight()
-                .clip(RoundedCornerShape(22.dp))
-                .background(TV_CARD_BG)
-                .border(1.dp, Color.White.copy(alpha = 0.08f), RoundedCornerShape(22.dp))
-                .padding(20.dp),
+                .frostedGlassCard(RoundedCornerShape(26.dp), accentGlow = TrustDropColors.Accent)
+                .padding(22.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(Icons.Rounded.Bolt, contentDescription = null, tint = TrustDropColors.AccentSoft, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(6.dp))
-                Text("Quick Receive QR", fontWeight = FontWeight.W700, fontSize = 16.sp, color = Color.White)
+                Text("Quick Receive QR", fontWeight = FontWeight.W800, fontSize = 17.sp, color = Color.White)
             }
             Spacer(Modifier.height(6.dp))
             Text(
-                "Any phone can open Quick Transfer → Send & scan to drop files right here",
+                "Any phone can open Quick Transfer → Send & scan to drop files immediately",
                 fontSize = 12.sp,
-                color = Color(0xFF98A7C3),
+                color = Color(0xFFB3C2DF),
             )
             Spacer(Modifier.height(14.dp))
             val quick = store.quickDropSession
             if (quick != null) {
                 Box(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(18.dp))
+                        .clip(RoundedCornerShape(20.dp))
                         .background(Color.White)
                         .padding(12.dp),
                 ) {
-                    QrCode(content = quick.qrPayload, size = 185.dp)
+                    QrCode(content = quick.qrPayload, size = 190.dp)
                 }
             } else {
-                Box(modifier = Modifier.size(185.dp), contentAlignment = Alignment.Center) {
+                Box(modifier = Modifier.size(190.dp), contentAlignment = Alignment.Center) {
                     CircularProgressIndicator(color = TrustDropColors.AccentSoft)
                 }
             }
@@ -618,13 +629,12 @@ private fun TvReceivePane(store: TrustDropStore) {
             TvActionButton(
                 label = "Refresh Quick QR",
                 icon = Icons.Rounded.Refresh,
-                containerColor = Color(0xFF202B42),
+                containerColor = Color.White.copy(alpha = 0.14f),
                 modifier = Modifier.fillMaxWidth(),
                 onClick = { store.generateQuickDropSession() },
             )
         }
 
-        // Right Column: Active Transfers & Recent Drops
         LazyColumn(
             modifier = Modifier.weight(1f).fillMaxHeight(),
             verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -638,16 +648,15 @@ private fun TvReceivePane(store: TrustDropStore) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(20.dp))
-                            .background(TV_CARD_BG)
-                            .padding(22.dp),
+                            .frostedGlassCard(RoundedCornerShape(22.dp))
+                            .padding(24.dp),
                     ) {
-                        Text("Waiting for incoming files", fontWeight = FontWeight.W700, fontSize = 16.sp, color = Color.White)
+                        Text("Waiting for incoming files", fontWeight = FontWeight.W700, fontSize = 17.sp, color = Color.White)
                         Spacer(Modifier.height(4.dp))
                         Text(
-                            "Files sent from your paired phones, shared household phones, or Quick Transfer QR appear here automatically and save to Downloads/TrustDrop.",
+                            "Files dropped from your phones, household members, or Quick Transfer QR appear here live and save to Downloads/TrustDrop.",
                             fontSize = 13.sp,
-                            color = Color(0xFF98A7C3),
+                            color = Color(0xFFAABBD8),
                         )
                     }
                 }
@@ -664,7 +673,7 @@ private fun TvReceivePane(store: TrustDropStore) {
             if (store.transferHistory.isNotEmpty()) {
                 item {
                     Spacer(Modifier.height(6.dp))
-                    Text("Latest Received / Sent", fontWeight = FontWeight.W700, fontSize = 16.sp, color = Color(0xFFD6E0F5))
+                    Text("Recent Drops on This TV", fontWeight = FontWeight.W700, fontSize = 16.sp, color = Color(0xFFD6E0F5))
                 }
                 items(store.transferHistory.take(4), key = { it.transferId }) { item ->
                     TvHistoryCard(item = item, onClick = { store.openHistoryFile(item) })
@@ -702,7 +711,10 @@ private fun TvSendPane(
 
     Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(16.dp)) {
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .frostedGlassCard(RoundedCornerShape(20.dp))
+                .padding(14.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(14.dp),
         ) {
@@ -715,7 +727,7 @@ private fun TvSendPane(
             if (files.isNotEmpty()) {
                 Text(
                     text = files.joinToString { it.name },
-                    color = Color(0xFFD0DCF2),
+                    color = Color(0xFFD6E2F7),
                     fontSize = 13.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -724,7 +736,7 @@ private fun TvSendPane(
                 TvActionButton(
                     label = "Clear",
                     icon = Icons.Rounded.Close,
-                    containerColor = Color(0xFF28202B),
+                    containerColor = Color(0xFF3A1D24),
                     contentColor = TrustDropColors.Error,
                     onClick = { files = emptyList() },
                 )
@@ -736,15 +748,14 @@ private fun TvSendPane(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(20.dp))
-                    .background(TV_CARD_BG)
+                    .frostedGlassCard(RoundedCornerShape(22.dp))
                     .padding(24.dp),
             ) {
                 Text("No destination devices yet", fontWeight = FontWeight.W700, fontSize = 16.sp, color = Color.White)
                 Text(
-                    "Your phones and trusted contacts will appear here once online or synced.",
+                    "Your phones and trusted contacts appear here once synced.",
                     fontSize = 13.sp,
-                    color = Color(0xFF98A7C3),
+                    color = Color(0xFFAABBD8),
                 )
             }
         } else {
@@ -756,9 +767,7 @@ private fun TvSendPane(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(18.dp))
-                            .background(TV_CARD_BG)
-                            .tvFocusable {
+                            .tvGlassFocusable(RoundedCornerShape(20.dp)) {
                                 if (files.isEmpty()) {
                                     store.showError("Pick at least one file first")
                                 } else {
@@ -778,7 +787,7 @@ private fun TvSendPane(
                         Spacer(Modifier.width(14.dp))
                         Column(Modifier.weight(1f)) {
                             Text("${dev.name} · $ownerLabel", fontWeight = FontWeight.W700, fontSize = 16.sp, color = Color.White)
-                            Text("$username · ${if (dev.isOnline) "Online" else dev.lastSeen}", fontSize = 12.sp, color = if (dev.isOnline) TrustDropColors.Online else Color(0xFF98A7C3))
+                            Text("$username · ${if (dev.isOnline) "Online" else dev.lastSeen}", fontSize = 12.sp, color = if (dev.isOnline) TrustDropColors.Online else Color(0xFFAABBD8))
                         }
                         StatusBadgePill(if (files.isEmpty()) "Pick File First" else "Send ${files.size}", TrustDropColors.AccentSoft)
                     }
@@ -797,13 +806,16 @@ private fun TvHistoryPane(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(20.dp))
-                .background(TV_CARD_BG)
-                .padding(24.dp),
+                .frostedGlassCard(RoundedCornerShape(22.dp))
+                .padding(26.dp),
         ) {
-            Text("No transfers recorded on this TV yet", fontWeight = FontWeight.W700, fontSize = 17.sp, color = Color.White)
-            Spacer(Modifier.height(4.dp))
-            Text("Send a photo, video, APK, or document from your phone to see it here.", fontSize = 13.sp, color = Color(0xFF98A7C3))
+            Text("No transfers on this TV yet", fontWeight = FontWeight.W700, fontSize = 18.sp, color = Color.White)
+            Spacer(Modifier.height(6.dp))
+            Text(
+                "Only files sent to or from this TV appear here (other devices' private transfers stay hidden).",
+                fontSize = 13.sp,
+                color = Color(0xFFAABBD8),
+            )
         }
         return
     }
@@ -825,22 +837,21 @@ private fun TvHistoryDetailsPane(
 ) {
     val item = store.transferHistory.firstOrNull { it.transferId == transferId }
     if (item == null) {
-        TvActionButton(label = "Back to History", icon = Icons.Rounded.Close, containerColor = TV_CARD_BG, onClick = onBack)
+        TvActionButton(label = "Back to History", icon = Icons.Rounded.Close, containerColor = Color.White.copy(alpha = 0.14f), onClick = onBack)
         return
     }
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(22.dp))
-            .background(TV_CARD_BG)
-            .padding(24.dp),
+            .frostedGlassCard(RoundedCornerShape(26.dp), accentGlow = TrustDropColors.Accent)
+            .padding(26.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Text(item.fileName, fontWeight = FontWeight.W800, fontSize = 20.sp, color = Color.White)
-        Text("From/To: ${item.peerName} (${item.deviceName})", color = Color(0xFFB5C2D9), fontSize = 14.sp)
-        Text("Size: ${item.fileSizeLabel} · Path: ${item.path.label} · Status: ${item.state.label}", color = Color(0xFFB5C2D9), fontSize = 14.sp)
+        Text(item.fileName, fontWeight = FontWeight.W800, fontSize = 22.sp, color = Color.White)
+        Text("From/To: ${item.peerName} (${item.deviceName})", color = Color(0xFFC2CEE6), fontSize = 14.sp)
+        Text("Size: ${item.fileSizeLabel} · Path: ${item.path.label} · Status: ${item.state.label}", color = Color(0xFFC2CEE6), fontSize = 14.sp)
         Text("Integrity: ${if (item.sha256Verified) "SHA-256 Verified" else "Unverified"} · Recorded: ${item.timestamp}", color = TrustDropColors.TransferSuccess, fontSize = 14.sp)
-        Text("Transfer ID: ${item.transferId}", color = Color(0xFF8C9BB8), fontSize = 12.sp)
+        Text("Transfer ID: ${item.transferId}", color = Color(0xFF9FB0CE), fontSize = 12.sp)
         Spacer(Modifier.height(8.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
             if (item.state == TransferState.COMPLETED) {
@@ -854,7 +865,7 @@ private fun TvHistoryDetailsPane(
             TvActionButton(
                 label = "Back to History",
                 icon = Icons.Rounded.History,
-                containerColor = Color(0xFF202B42),
+                containerColor = Color.White.copy(alpha = 0.14f),
                 onClick = onBack,
             )
         }
@@ -884,21 +895,20 @@ private fun TvSettingsPane(
         Column(
             modifier = Modifier
                 .weight(1f)
-                .clip(RoundedCornerShape(22.dp))
-                .background(TV_CARD_BG)
-                .padding(22.dp),
+                .frostedGlassCard(RoundedCornerShape(26.dp))
+                .padding(24.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Text("Device & Account", fontWeight = FontWeight.W700, fontSize = 18.sp, color = Color.White)
-            Text("Account: ${store.userProfile.displayName} (${store.userProfile.username})", color = Color(0xFFB8C6DE), fontSize = 14.sp)
-            Text("Invite Code: ${store.userProfile.inviteCode.ifBlank { "—" }}", color = Color(0xFFB8C6DE), fontSize = 14.sp)
-            Text("Registered Devices: ${store.myDevices.count { !it.isRevoked }}", color = Color(0xFFB8C6DE), fontSize = 14.sp)
+            Text("Device & Account", fontWeight = FontWeight.W800, fontSize = 18.sp, color = Color.White)
+            Text("Owner: ${store.userProfile.displayName} (${store.userProfile.username})", color = Color(0xFFC2CEE6), fontSize = 14.sp)
+            Text("Invite Code: ${store.userProfile.inviteCode.ifBlank { "—" }}", color = Color(0xFFC2CEE6), fontSize = 14.sp)
+            Text("Registered Devices: ${store.myDevices.count { !it.isRevoked }}", color = Color(0xFFC2CEE6), fontSize = 14.sp)
 
             val sharedMembers = if (!currentDeviceId.isNullOrBlank()) store.sharedMembersByDevice[currentDeviceId].orEmpty() else emptyList()
             if (sharedMembers.isNotEmpty()) {
                 Text("Household Members (${sharedMembers.size})", fontWeight = FontWeight.W700, fontSize = 14.sp, color = TrustDropColors.AccentSoft)
                 sharedMembers.take(4).forEach { m ->
-                    Text("• ${m.displayName} (${m.username}) · ${m.role}", color = Color(0xFFD0DCF2), fontSize = 13.sp)
+                    Text("• ${m.displayName} (${m.username}) · ${m.role}", color = Color(0xFFD6E0F5), fontSize = 13.sp)
                 }
             }
 
@@ -907,7 +917,7 @@ private fun TvSettingsPane(
                 TvActionButton(
                     label = "Unpair / Reset This TV",
                     icon = Icons.Rounded.Close,
-                    containerColor = Color(0xFF2D1F27),
+                    containerColor = Color(0xFF3A1D24),
                     contentColor = TrustDropColors.Error,
                     onClick = { confirmUnpair = true },
                 )
@@ -922,7 +932,7 @@ private fun TvSettingsPane(
                     TvActionButton(
                         label = "Cancel",
                         icon = Icons.Rounded.CheckCircle,
-                        containerColor = Color(0xFF202B42),
+                        containerColor = Color.White.copy(alpha = 0.14f),
                         onClick = { confirmUnpair = false },
                     )
                 }
@@ -931,28 +941,27 @@ private fun TvSettingsPane(
 
         Column(
             modifier = Modifier
-                .width(320.dp)
-                .clip(RoundedCornerShape(22.dp))
-                .background(TV_CARD_BG)
-                .padding(20.dp),
+                .width(326.dp)
+                .liquidGlass(RoundedCornerShape(26.dp), elevation = 16.dp)
+                .padding(22.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(Icons.Rounded.Share, contentDescription = null, tint = TrustDropColors.AccentSoft, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(6.dp))
-                Text("Share TV Access QR", fontWeight = FontWeight.W700, fontSize = 16.sp, color = Color.White)
+                Text("Share TV Access QR", fontWeight = FontWeight.W800, fontSize = 16.sp, color = Color.White)
             }
             Text(
                 "Other family phones can scan this from Scan QR to add this TV to their My Devices",
                 fontSize = 12.sp,
-                color = Color(0xFF98A7C3),
+                color = Color(0xFFB3C2DF),
             )
             val shareQr = store.activeShareQrPayload
             if (shareQr != null) {
                 Box(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(16.dp))
+                        .clip(RoundedCornerShape(18.dp))
                         .background(Color.White)
                         .padding(10.dp),
                 ) {
@@ -967,7 +976,7 @@ private fun TvSettingsPane(
                 TvActionButton(
                     label = "New Share QR",
                     icon = Icons.Rounded.Refresh,
-                    containerColor = Color(0xFF202B42),
+                    containerColor = Color.White.copy(alpha = 0.14f),
                     modifier = Modifier.fillMaxWidth(),
                     onClick = { store.createShareTvQr(currentDeviceId) },
                 )
@@ -986,10 +995,8 @@ private fun TvActiveTransferCard(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(18.dp))
-            .background(TV_CARD_BG)
-            .border(1.dp, TrustDropColors.AccentSoft.copy(alpha = 0.4f), RoundedCornerShape(18.dp))
-            .padding(16.dp),
+            .frostedGlassCard(RoundedCornerShape(22.dp), accentGlow = TrustDropColors.Accent)
+            .padding(18.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Icon(
@@ -1000,8 +1007,8 @@ private fun TvActiveTransferCard(
             )
             Spacer(Modifier.width(10.dp))
             Column(Modifier.weight(1f)) {
-                Text(transfer.fileName, fontWeight = FontWeight.W700, fontSize = 15.sp, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text("${transfer.peerName} (${transfer.deviceName}) · $pct% · ${transfer.speedLabel} · ETA ${transfer.etaLabel}", fontSize = 12.sp, color = Color(0xFFA7B5CF))
+                Text(transfer.fileName, fontWeight = FontWeight.W700, fontSize = 16.sp, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text("${transfer.peerName} (${transfer.deviceName}) · $pct% · ${transfer.speedLabel} · ETA ${transfer.etaLabel}", fontSize = 12.sp, color = Color(0xFFB5C4DF))
             }
         }
         Spacer(Modifier.height(10.dp))
@@ -1009,20 +1016,20 @@ private fun TvActiveTransferCard(
             progress = { transfer.progress },
             modifier = Modifier.fillMaxWidth().height(7.dp).clip(CircleShape),
             color = TrustDropColors.Accent,
-            trackColor = Color(0xFF27324A),
+            trackColor = Color.White.copy(alpha = 0.14f),
         )
-        Spacer(Modifier.height(10.dp))
+        Spacer(Modifier.height(12.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             TvActionButton(
                 label = if (transfer.state == TransferState.PAUSED) "Resume" else "Pause",
                 icon = if (transfer.state == TransferState.PAUSED) Icons.Rounded.PlayArrow else Icons.Rounded.Pause,
-                containerColor = Color(0xFF202B42),
+                containerColor = Color.White.copy(alpha = 0.14f),
                 onClick = onTogglePause,
             )
             TvActionButton(
                 label = "Cancel",
                 icon = Icons.Rounded.Close,
-                containerColor = Color(0xFF2D1F27),
+                containerColor = Color(0xFF3A1D24),
                 contentColor = TrustDropColors.Error,
                 onClick = onCancel,
             )
@@ -1038,9 +1045,7 @@ private fun TvHistoryCard(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
-            .background(TV_CARD_BG)
-            .tvFocusable(onClick = onClick)
+            .tvGlassFocusable(RoundedCornerShape(20.dp), onClick = onClick)
             .padding(horizontal = 16.dp, vertical = 14.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -1053,13 +1058,13 @@ private fun TvHistoryCard(
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
             Text(item.fileName, fontWeight = FontWeight.W700, fontSize = 15.sp, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text("${item.peerName} (${item.deviceName}) · ${item.fileSizeLabel} · ${item.path.label}", fontSize = 12.sp, color = Color(0xFFA7B5CF), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text("${item.peerName} (${item.deviceName}) · ${item.fileSizeLabel} · ${item.path.label}", fontSize = 12.sp, color = Color(0xFFB5C4DF), maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         if (item.sha256Verified) {
             Icon(Icons.Rounded.Verified, contentDescription = null, tint = TrustDropColors.TransferSuccess, modifier = Modifier.size(16.dp))
             Spacer(Modifier.width(8.dp))
         }
-        Text(item.timestamp, fontSize = 12.sp, color = Color(0xFF8C9BB8))
+        Text(item.timestamp, fontSize = 12.sp, color = Color(0xFF9EB0CF))
     }
 }
 
@@ -1071,22 +1076,50 @@ private fun TvRailItem(
     badge: Int = 0,
     onClick: () -> Unit,
 ) {
+    var focused by remember { mutableStateOf(false) }
+    val scale by animateFloatAsState(if (focused) 1.03f else 1f, tween(140), label = "railScale")
+    val borderColor by animateColorAsState(
+        when {
+            focused -> Color.White
+            selected -> TrustDropColors.AccentSoft.copy(alpha = 0.55f)
+            else -> Color.White.copy(alpha = 0.08f)
+        },
+        tween(140),
+        label = "railBorder",
+    )
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
-            .background(if (selected) TrustDropColors.Accent else Color.Transparent)
-            .tvFocusable(shape = RoundedCornerShape(14.dp), onClick = onClick)
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
+            .clip(RoundedCornerShape(16.dp))
+            .background(
+                when {
+                    selected -> TrustDropColors.Accent.copy(alpha = 0.86f)
+                    focused -> Color.White.copy(alpha = 0.14f)
+                    else -> Color.White.copy(alpha = 0.04f)
+                },
+            )
+            .border(if (focused) 2.dp else 0.8.dp, borderColor, RoundedCornerShape(16.dp))
+            .onFocusChanged { focused = it.isFocused }
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onClick,
+            )
+            .focusable()
             .padding(horizontal = 12.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Icon(icon, contentDescription = null, tint = if (selected) Color.White else Color(0xFF9FB0CE), modifier = Modifier.size(19.dp))
+        Icon(icon, contentDescription = null, tint = if (selected || focused) Color.White else Color(0xFFA8B9D6), modifier = Modifier.size(19.dp))
         Spacer(Modifier.width(10.dp))
         Text(
             text = label,
             fontSize = 14.sp,
             fontWeight = if (selected) FontWeight.W700 else FontWeight.W500,
-            color = if (selected) Color.White else Color(0xFFD6E0F5),
+            color = if (selected || focused) Color.White else Color(0xFFD6E0F5),
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f),
@@ -1106,13 +1139,30 @@ private fun TvActionButton(
     modifier: Modifier = Modifier,
     onClick: () -> Unit,
 ) {
+    var focused by remember { mutableStateOf(false) }
+    val scale by animateFloatAsState(if (focused) 1.04f else 1f, tween(140), label = "tvBtnScale")
+    val borderColor by animateColorAsState(
+        if (focused) Color.White else Color.White.copy(alpha = 0.18f),
+        tween(140),
+        label = "tvBtnBorder",
+    )
     Row(
         modifier = modifier
-            .height(44.dp)
-            .clip(CircleShape)
-            .background(containerColor)
-            .tvFocusable(shape = CircleShape, onClick = onClick)
-            .padding(horizontal = 18.dp),
+            .height(46.dp)
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
+            .liquidGlass(CircleShape, surfaceTint = containerColor, elevation = if (focused) 16.dp else 6.dp)
+            .border(if (focused) 2.2.dp else 0.6.dp, borderColor, CircleShape)
+            .onFocusChanged { focused = it.isFocused }
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onClick,
+            )
+            .focusable()
+            .padding(horizontal = 20.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.Center,
     ) {
@@ -1123,23 +1173,25 @@ private fun TvActionButton(
 }
 
 @Composable
-private fun Modifier.tvFocusable(
-    shape: Shape = RoundedCornerShape(16.dp),
+private fun Modifier.tvGlassFocusable(
+    shape: CornerBasedShape = RoundedCornerShape(18.dp),
+    accentGlow: Color? = null,
     onClick: () -> Unit,
 ): Modifier {
     var focused by remember { mutableStateOf(false) }
-    val scale by animateFloatAsState(if (focused) 1.03f else 1f, tween(140), label = "tvScale")
+    val scale by animateFloatAsState(if (focused) 1.025f else 1f, tween(140), label = "tvGlassScale")
     val borderColor by animateColorAsState(
-        if (focused) Color.White else Color.Transparent,
+        if (focused) Color.White else Color.White.copy(alpha = 0.14f),
         tween(140),
-        label = "tvBorder",
+        label = "tvGlassBorder",
     )
     return this
         .graphicsLayer {
             scaleX = scale
             scaleY = scale
         }
-        .border(if (focused) 2.5.dp else 0.dp, borderColor, shape)
+        .frostedGlassCard(shape = shape, accentGlow = if (focused) TrustDropColors.Accent else accentGlow)
+        .border(if (focused) 2.2.dp else 0.8.dp, borderColor, shape)
         .onFocusChanged { focused = it.isFocused }
         .clickable(
             interactionSource = remember { MutableInteractionSource() },

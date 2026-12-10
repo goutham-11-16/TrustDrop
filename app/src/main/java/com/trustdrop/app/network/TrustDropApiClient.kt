@@ -480,8 +480,13 @@ class TrustDropApiClient {
         executeJson(serverUrl, "/groups/$groupId/members/$userId", method = "DELETE", token = token)
     }
 
-    suspend fun getHistory(serverUrl: String, token: String): List<TransferHistoryItem> {
-        val res = executeJson(serverUrl, "/transfers/history", token = token)
+    suspend fun getHistory(
+        serverUrl: String,
+        token: String,
+        scopeDeviceOnly: Boolean = false,
+    ): List<TransferHistoryItem> {
+        val path = if (scopeDeviceOnly) "/transfers/history?scope=device" else "/transfers/history"
+        val res = executeJson(serverUrl, path, token = token)
         val arr = res.optJSONArray("history") ?: JSONArray()
         return List(arr.length()) { idx ->
             val obj = arr.getJSONObject(idx)

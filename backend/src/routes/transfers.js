@@ -138,6 +138,13 @@ export function createTransfersRouter({ config, db, requireAuth, hub }) {
         }
         limit = parsedLimit;
       }
+      const scope = String(req.query.scope || '').trim().toLowerCase();
+      const isDeviceOnly = scope === 'device';
+      const whereClause = isDeviceOnly
+        ? 'WHERE th.sender_device_id = $1 OR th.receiver_device_id = $2'
+        : 'WHERE th.sender_user_id = $1 OR th.receiver_user_id = $2';
+      const filterId = isDeviceOnly ? req.auth.deviceId : req.auth.userId;
+
       const rows = await db.all(
         `SELECT th.transfer_id, th.sender_user_id, th.receiver_user_id,
                 th.sender_device_id, th.receiver_device_id,
@@ -150,15 +157,17 @@ export function createTransfersRouter({ config, db, requireAuth, hub }) {
          LEFT JOIN users ru ON ru.user_id = th.receiver_user_id
          LEFT JOIN devices sd ON sd.device_id = th.sender_device_id
          LEFT JOIN devices rd ON rd.device_id = th.receiver_device_id
-         WHERE th.sender_user_id = $1 OR th.receiver_user_id = $2
+         ${whereClause}
          ORDER BY th.created_at DESC
          LIMIT $3`,
-        [req.auth.userId, req.auth.userId, limit],
+        [filterId, filterId, limit],
       );
 
       res.json({
         history: rows.map((r) => {
-          const isSending = r.sender_user_id === req.auth.userId;
+          const isSending = isDeviceOnly
+            ? r.sender_device_id === req.auth.deviceId
+            : r.sender_user_id === req.auth.userId;
           return {
             transferId: r.transfer_id,
             fileName: r.file_name,

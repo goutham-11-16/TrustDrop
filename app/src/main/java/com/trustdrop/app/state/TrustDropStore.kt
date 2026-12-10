@@ -10,6 +10,7 @@ import android.os.Environment
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.util.Base64
+import android.util.Log
 import android.webkit.MimeTypeMap
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -39,8 +40,9 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.WebSocket
 import org.json.JSONObject
-import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileInputStream
+import java.io.RandomAccessFile
 import java.net.ConnectException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
@@ -188,6 +190,8 @@ class TrustDropStore(
     private var tvPairPollJob: Job? = null
 
     private var liveWs: WebSocket? = null
+    private var wsTokenUsed: String? = null
+    private var deviceOnlyHistory: Boolean = false
     private var reconnectJob: Job? = null
     private var periodicSyncJob: Job? = null
     private var reconnectAttempt: Int = 0
@@ -230,7 +234,9 @@ class TrustDropStore(
         val expectedHash: String,
         val path: TransferPath,
         val startedAtMs: Long = System.currentTimeMillis(),
-        val chunks: ConcurrentHashMap<Int, ByteArray> = ConcurrentHashMap(),
+        val tempFile: File? = null,
+        val receivedChunkIndices: MutableSet<Int> = java.util.Collections.synchronizedSet(HashSet()),
+        val chunkWriteLock: Any = Any(),
         var receivedBytes: Long = 0L,
         var totalChunks: Int = 0,
     )
@@ -478,15 +484,27 @@ class TrustDropStore(
         }
     }
 
+    private fun isJwtExpiringSoon(jwt: String?, bufferMs: Long = 60_000L): Boolean {
+        if (jwt.isNullOrBlank()) return true
+        return runCatching {
+            val parts = jwt.split('.')
+            if (parts.size < 2) return@runCatching true
+            val payloadJson = String(Base64.decode(parts[1], Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP))
+            val expSec = JSONObject(payloadJson).optLong("exp", 0L)
+            if (expSec <= 0L) return@runCatching true
+            (expSec * 1000L) <= (System.currentTimeMillis() + bufferMs)
+        }.getOrDefault(true)
+    }
+
     private suspend fun ensureFreshToken(forceRefresh: Boolean = false): String? {
         return tokenRefreshMutex.withLock {
             val current = authToken
             val url = settings.backendUrl
-            val isFreshEnough = !forceRefresh &&
-                !current.isNullOrBlank() &&
-                tokenIssuedAtMs > 0L &&
-                (System.currentTimeMillis() - tokenIssuedAtMs) < 11 * 60_000L
-            if (isFreshEnough) return@withLock current
+            val jwtValid = !isJwtExpiringSoon(current, bufferMs = if (forceRefresh) 90_000L else 60_000L)
+            val justRefreshed = tokenIssuedAtMs > 0L && (System.currentTimeMillis() - tokenIssuedAtMs) < 15_000L
+            if (jwtValid && (!forceRefresh || justRefreshed)) {
+                return@withLock current
+            }
 
             val savedRt = refreshToken
             if (!savedRt.isNullOrBlank()) {
@@ -669,6 +687,15 @@ class TrustDropStore(
         }
     }
 
+    fun setDeviceScopedHistory(enabled: Boolean) {
+        if (deviceOnlyHistory != enabled) {
+            deviceOnlyHistory = enabled
+            if (isBackendConnected) {
+                scope.launch { refreshAllFromBackend() }
+            }
+        }
+    }
+
     suspend fun refreshAllFromBackend() {
         refreshAllFromBackendReturningError()
     }
@@ -680,7 +707,7 @@ class TrustDropStore(
             val devicesDef = async { runCatching { executeAuthed { tok -> api.getDevices(url, tok) } } }
             val contactsDef = async { runCatching { executeAuthed { tok -> api.getContacts(url, tok) } } }
             val groupsDef = async { runCatching { executeAuthed { tok -> api.getGroups(url, tok) } } }
-            val historyDef = async { runCatching { executeAuthed { tok -> api.getHistory(url, tok) } } }
+            val historyDef = async { runCatching { executeAuthed { tok -> api.getHistory(url, tok, scopeDeviceOnly = deviceOnlyHistory) } } }
             val notifsDef = async { runCatching { executeAuthed { tok -> api.getNotifications(url, tok) } } }
 
             var firstError: String? = null
@@ -710,20 +737,23 @@ class TrustDropStore(
             wsConnected = false
             return false
         }
+        val freshToken = ensureFreshToken(forceRefresh = false)
         val socket = liveWs
-        if (wsConnected && socket != null) {
+        if (wsConnected && socket != null && (wsTokenUsed == null || !isJwtExpiringSoon(wsTokenUsed))) {
             val ageMs = System.currentTimeMillis() - lastWsFrameAtMs
             if (ageMs < 15_000L) return true
             val waiter = CompletableDeferred<Boolean>()
             pongWaiter = waiter
             val sent = runCatching { socket.send("""{"type":"ping"}""") }.getOrDefault(false)
-            val alive = sent && (withTimeoutOrNull(1_800L) { waiter.await() } == true)
+            val alive = sent && (withTimeoutOrNull(3_000L) { waiter.await() } == true)
             if (pongWaiter === waiter) pongWaiter = null
             if (alive) return true
             wsConnected = false
+        } else if (freshToken != null && wsTokenUsed != freshToken) {
+            wsConnected = false
         }
         connectWebSocketAsync(forceReconnect = true)
-        val deadline = System.currentTimeMillis() + 5_000L
+        val deadline = System.currentTimeMillis() + 7_000L
         while (!wsConnected && System.currentTimeMillis() < deadline) {
             delay(100L)
         }
@@ -762,6 +792,7 @@ class TrustDropStore(
         reconnectJob?.cancel()
         intentionalClose = false
         val previousSocket = liveWs
+        wsTokenUsed = token
         val socketRef = arrayOfNulls<WebSocket>(1)
         val nextSocket = api.openWebSocket(
             serverUrl = url,
@@ -783,6 +814,7 @@ class TrustDropStore(
             onClosed = { code, reason ->
                 scope.launch(Dispatchers.Main) {
                     if (socketRef[0] != null && socketRef[0] !== liveWs) return@launch
+                    liveWs = null
                     wsConnected = false
                     failPendingTransfersOnDisconnect("Connection closed: $reason")
                     if (code == 4001) {
@@ -794,8 +826,10 @@ class TrustDropStore(
                 }
             },
             onFailure = { err ->
+                Log.w("TrustDropWS", "WebSocket failure: ${err.message}")
                 scope.launch(Dispatchers.Main) {
                     if (socketRef[0] != null && socketRef[0] !== liveWs) return@launch
+                    liveWs = null
                     wsConnected = false
                     failPendingTransfersOnDisconnect(friendlyThrowable(err, "Network connection lost"))
                     if (!intentionalClose && isBackendConnected) {
@@ -895,6 +929,12 @@ class TrustDropStore(
                     .getOrDefault(TransferPath.TURN_RELAY)
                 val autoHint = frame.optBoolean("autoAcceptHint", false)
 
+                val rxPartFile = appContext?.let { ctx ->
+                    val dir = File(ctx.cacheDir, "rx_parts").apply { mkdirs() }
+                    File(dir, "rx_${transferId.replace(Regex("[^a-zA-Z0-9._-]"), "_")}.part").apply {
+                        if (exists()) delete()
+                    }
+                }
                 val state = IncomingSessionState(
                     transferId = transferId,
                     senderDeviceId = fromDeviceId,
@@ -905,6 +945,7 @@ class TrustDropStore(
                     totalBytes = sizeBytes,
                     expectedHash = shaExpected,
                     path = path,
+                    tempFile = rxPartFile,
                 )
                 incomingStates[transferId] = state
 
@@ -979,17 +1020,36 @@ class TrustDropStore(
                 val index = payload.optInt("index", -1)
                 val totalChunks = payload.optInt("totalChunks", 1)
                 val dataB64 = payload.optString("dataB64")
-                if (index < 0 || dataB64.isEmpty()) return
+                if (index < 0) return
 
-                val bytes = runCatching { Base64.decode(dataB64, Base64.DEFAULT) }.getOrNull() ?: return
+                val bytes = if (dataB64.isEmpty()) ByteArray(0) else {
+                    runCatching { Base64.decode(dataB64, Base64.DEFAULT) }.getOrNull() ?: return
+                }
                 state.totalChunks = totalChunks
-                if (state.chunks.putIfAbsent(index, bytes) == null) {
+                val chunkOffset = payload.optLong("offset", index.toLong() * 48L * 1024L)
+                val isNewChunk = state.receivedChunkIndices.add(index)
+                if (isNewChunk) {
                     state.receivedBytes += bytes.size
+                    val partFile = state.tempFile
+                    if (partFile != null && bytes.isNotEmpty()) {
+                        scope.launch(Dispatchers.IO) {
+                            synchronized(state.chunkWriteLock) {
+                                runCatching {
+                                    RandomAccessFile(partFile, "rw").use { raf ->
+                                        raf.seek(chunkOffset)
+                                        raf.write(bytes)
+                                    }
+                                }.onFailure { err ->
+                                    Log.e("TrustDropTx", "Failed writing chunk $index for $txId", err)
+                                }
+                            }
+                        }
+                    }
                 }
                 val progress = if (state.totalBytes > 0) {
                     (state.receivedBytes.toFloat() / state.totalBytes).coerceIn(0f, 1f)
                 } else {
-                    (state.chunks.size.toFloat() / totalChunks.coerceAtLeast(1)).coerceIn(0f, 1f)
+                    (state.receivedChunkIndices.size.toFloat() / totalChunks.coerceAtLeast(1)).coerceIn(0f, 1f)
                 }
                 val elapsedSec = ((System.currentTimeMillis() - state.startedAtMs) / 1000.0).coerceAtLeast(0.05)
                 val bps = state.receivedBytes / elapsedSec
@@ -1005,12 +1065,16 @@ class TrustDropStore(
                     )
                 }
                 syncTransferNotification()
-                sendWsRelay(
-                    type = "transfer:chunk-ack",
-                    targetDeviceId = state.senderDeviceId,
-                    transferId = txId,
-                    payload = JSONObject().put("index", index),
-                )
+                if (index % 8 == 0 || index >= totalChunks - 1) {
+                    sendWsRelay(
+                        type = "transfer:chunk-ack",
+                        targetDeviceId = state.senderDeviceId,
+                        transferId = txId,
+                        payload = JSONObject()
+                            .put("index", index)
+                            .put("totalBytesAcked", state.receivedBytes),
+                    )
+                }
             }
             "transfer:chunk-ack" -> {
                 val txId = frame.optString("transferId")
@@ -1145,30 +1209,45 @@ class TrustDropStore(
             )
         }
         syncTransferNotification(force = true)
-        if (state.totalChunks > 0 && state.chunks.size < state.totalChunks) {
-            val waitDeadline = System.currentTimeMillis() + 1_500L
-            while (state.chunks.size < state.totalChunks && System.currentTimeMillis() < waitDeadline) {
+        if (state.totalChunks > 0 && state.receivedChunkIndices.size < state.totalChunks) {
+            val waitDeadline = System.currentTimeMillis() + 2_500L
+            while (state.receivedChunkIndices.size < state.totalChunks && System.currentTimeMillis() < waitDeadline) {
                 delay(40L)
             }
         }
-        val assembled = withContext(Dispatchers.IO) {
-            val out = ByteArrayOutputStream(state.receivedBytes.toInt().coerceAtLeast(0))
-            for (i in 0 until state.totalChunks) {
-                val part = state.chunks[i] ?: continue
-                out.write(part)
+        val partFile = state.tempFile
+        val actualHash = withContext(Dispatchers.IO) {
+            synchronized(state.chunkWriteLock) {
+                if (partFile == null || !partFile.exists()) {
+                    return@synchronized sha256Prefixed(ByteArray(0))
+                }
+                val digest = MessageDigest.getInstance("SHA-256")
+                val buf = ByteArray(64 * 1024)
+                FileInputStream(partFile).use { fis ->
+                    while (true) {
+                        val n = fis.read(buf)
+                        if (n <= 0) break
+                        digest.update(buf, 0, n)
+                    }
+                }
+                "sha256:" + digest.digest().joinToString("") { "%02x".format(it) }
             }
-            out.toByteArray()
         }
-        val actualHash = sha256Prefixed(assembled)
         val expectedNorm = state.expectedHash.trim().lowercase()
         val verified = if (settings.autoVerifySha256 && expectedNorm.isNotBlank() && expectedNorm != "sha256:pending") {
             actualHash == expectedNorm
         } else {
             true
         }
-        delay(250L)
+        delay(200L)
 
-        val savedInfo = saveReceivedBytes(state.fileName, assembled)
+        val savedSize = withContext(Dispatchers.IO) {
+            partFile?.length() ?: state.receivedBytes
+        }
+        val savedInfo = saveReceivedPartFile(state.fileName, partFile, state.chunkWriteLock)
+        withContext(Dispatchers.IO) {
+            runCatching { partFile?.delete() }
+        }
         if (!savedInfo?.contentUri.isNullOrBlank()) {
             sessionPrefs.saveHistoryUri(state.transferId, savedInfo!!.contentUri!!)
         }
@@ -1177,7 +1256,7 @@ class TrustDropStore(
         val item = TransferHistoryItem(
             transferId = state.transferId,
             fileName = state.fileName,
-            fileSizeLabel = formatHumanBytes(assembled.size.toLong()),
+            fileSizeLabel = formatHumanBytes(savedSize),
             direction = TransferDirection.RECEIVING,
             peerName = state.senderName,
             deviceName = state.senderDeviceName,
@@ -1223,27 +1302,43 @@ class TrustDropStore(
         return MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
     }
 
-    private suspend fun saveReceivedBytes(fileName: String, bytes: ByteArray): SavedFileInfo? = withContext(Dispatchers.IO) {
+    private suspend fun saveReceivedPartFile(
+        fileName: String,
+        partFile: File?,
+        writeLock: Any,
+    ): SavedFileInfo? = withContext(Dispatchers.IO) {
         val ctx = appContext ?: return@withContext null
         val mime = inferMimeType(fileName)
         runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                val values = ContentValues().apply {
-                    put(MediaStore.Downloads.DISPLAY_NAME, fileName)
-                    put(MediaStore.Downloads.MIME_TYPE, mime)
-                    put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/TrustDrop")
+            synchronized(writeLock) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val values = ContentValues().apply {
+                        put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                        put(MediaStore.Downloads.MIME_TYPE, mime)
+                        put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/TrustDrop")
+                    }
+                    val uri = ctx.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                    if (uri != null) {
+                        ctx.contentResolver.openOutputStream(uri)?.use { out ->
+                            if (partFile != null && partFile.exists()) {
+                                FileInputStream(partFile).use { input -> input.copyTo(out) }
+                            }
+                        }
+                        return@runCatching SavedFileInfo("Downloads/TrustDrop/$fileName", uri.toString())
+                    }
                 }
-                val uri = ctx.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                if (uri != null) {
-                    ctx.contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
-                    return@runCatching SavedFileInfo("Downloads/TrustDrop/$fileName", uri.toString())
+                val dir = File(ctx.filesDir, "received").apply { mkdirs() }
+                val outFile = File(dir, fileName)
+                if (partFile != null && partFile.exists()) {
+                    FileInputStream(partFile).use { input ->
+                        outFile.outputStream().use { out -> input.copyTo(out) }
+                    }
+                } else {
+                    outFile.writeBytes(ByteArray(0))
                 }
+                val providerUri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", outFile)
+                return@runCatching SavedFileInfo("TrustDrop/$fileName", providerUri.toString())
             }
-            val dir = File(ctx.filesDir, "received").apply { mkdirs() }
-            val outFile = File(dir, fileName)
-            outFile.writeBytes(bytes)
-            val providerUri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", outFile)
-            return@runCatching SavedFileInfo("TrustDrop/$fileName", providerUri.toString())
         }.getOrNull()
     }
 
@@ -1912,10 +2007,13 @@ class TrustDropStore(
     fun pickFilesFromUris(uris: List<Uri>, copyToCache: Boolean = false): List<PickedFileItem> {
         val ctx = appContext ?: return emptyList()
         return uris.mapIndexedNotNull { idx, uri ->
-            if (!copyToCache) {
+            val persisted = if (!copyToCache) {
                 runCatching {
                     ctx.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                }
+                    true
+                }.getOrDefault(false)
+            } else {
+                false
             }
             var name = "Selected_File_${idx + 1}"
             var size = 0L
@@ -1931,7 +2029,7 @@ class TrustDropStore(
             }
             val safeName = name.replace(Regex("[^a-zA-Z0-9._ -]"), "_").ifBlank { "Shared_File_${idx + 1}" }
             var finalUriStr = uri.toString()
-            if (copyToCache) {
+            if (copyToCache || !persisted) {
                 val cached = runCatching {
                     val shareDir = File(ctx.cacheDir, "shared_outgoing").apply { mkdirs() }
                     val outFile = File(shareDir, "${System.currentTimeMillis()}_${idx}_$safeName")
@@ -1940,8 +2038,12 @@ class TrustDropStore(
                     } ?: return@runCatching null
                     size = outFile.length()
                     FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", outFile).toString()
-                }.getOrNull() ?: return@mapIndexedNotNull null
-                finalUriStr = cached
+                }.getOrNull()
+                if (cached != null) {
+                    finalUriStr = cached
+                } else if (copyToCache) {
+                    return@mapIndexedNotNull null
+                }
             }
             val ext = safeName.substringAfterLast('.', "FILE").uppercase()
             val category = when (ext) {
@@ -2332,6 +2434,7 @@ class TrustDropStore(
                                     transferId = txId,
                                     payload = JSONObject()
                                         .put("index", idx)
+                                        .put("offset", doneBytes)
                                         .put("totalChunks", totalChunks)
                                         .put("dataB64", b64),
                                 )
@@ -2356,7 +2459,7 @@ class TrustDropStore(
                                 }
                                 syncTransferNotification()
                                 idx += 1
-                                delay(25L)
+                                delay(12L)
                             }
                         }
                         null

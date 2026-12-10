@@ -71,6 +71,7 @@ const MAX_SOCKETS_PER_USER = 15;
 const WS_MAX_PAYLOAD_BYTES = 128 * 1024;
 const WS_MSG_WINDOW_MS = 5000;
 const WS_MSG_MAX_PER_WINDOW = 250;
+const WS_CHUNK_MAX_PER_WINDOW = 2000;
 
 export function createSignalingHub({ config, db, pubSubFactory = null }) {
   const serverId = newId('srv');
@@ -581,6 +582,7 @@ export function createSignalingHub({ config, db, pubSubFactory = null }) {
 
     let msgWindowStart = Date.now();
     let msgWindowCount = 0;
+    let chunkWindowCount = 0;
     let relayQueue = Promise.resolve();
 
     ws.on('message', (raw) => {
@@ -588,28 +590,57 @@ export function createSignalingHub({ config, db, pubSubFactory = null }) {
       if (nowMs - msgWindowStart > WS_MSG_WINDOW_MS) {
         msgWindowStart = nowMs;
         msgWindowCount = 0;
-      }
-      msgWindowCount += 1;
-      if (msgWindowCount > WS_MSG_MAX_PER_WINDOW) {
-        sendJson(ws, { type: 'error', code: 'RATE_LIMITED', message: 'WebSocket message rate limit exceeded' });
-        return;
+        chunkWindowCount = 0;
       }
 
       let parsedJson;
       try {
         parsedJson = JSON.parse(raw.toString('utf8'));
       } catch {
+        msgWindowCount += 1;
+        if (msgWindowCount > WS_MSG_MAX_PER_WINDOW) {
+          sendJson(ws, { type: 'error', code: 'RATE_LIMITED', message: 'WebSocket message rate limit exceeded' });
+          return;
+        }
         sendJson(ws, { type: 'error', code: 'BAD_JSON', message: 'Invalid JSON frame' });
         return;
       }
 
       const validated = wsFrameSchema.safeParse(parsedJson);
       if (!validated.success) {
+        msgWindowCount += 1;
+        if (msgWindowCount > WS_MSG_MAX_PER_WINDOW) {
+          sendJson(ws, { type: 'error', code: 'RATE_LIMITED', message: 'WebSocket message rate limit exceeded' });
+          return;
+        }
         sendJson(ws, { type: 'error', code: 'INVALID_FRAME', message: 'Invalid signalling frame payload' });
         return;
       }
 
       const msg = validated.data;
+      if (msg.type === 'transfer:chunk' || msg.type === 'transfer:chunk-ack') {
+        chunkWindowCount += 1;
+        if (chunkWindowCount > WS_CHUNK_MAX_PER_WINDOW) {
+          sendJson(ws, {
+            type: 'error',
+            transferId: msg.transferId || null,
+            code: 'RATE_LIMITED',
+            message: 'WebSocket chunk stream rate limit exceeded',
+          });
+          return;
+        }
+      } else {
+        msgWindowCount += 1;
+        if (msgWindowCount > WS_MSG_MAX_PER_WINDOW) {
+          sendJson(ws, {
+            type: 'error',
+            transferId: msg.transferId || null,
+            code: 'RATE_LIMITED',
+            message: 'WebSocket message rate limit exceeded',
+          });
+          return;
+        }
+      }
       if (msg.type === 'ping') {
         sendJson(ws, { type: 'pong', timestamp: Date.now() });
         return;
