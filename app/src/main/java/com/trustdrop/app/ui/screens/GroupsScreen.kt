@@ -60,7 +60,6 @@ import com.trustdrop.app.ui.components.GroupedDivider
 import com.trustdrop.app.ui.components.LargePageHeader
 import com.trustdrop.app.ui.components.PAGE_GUTTER
 import com.trustdrop.app.ui.components.PrimaryCapsuleButton
-import com.trustdrop.app.ui.components.RefreshIconButton
 import com.trustdrop.app.ui.components.SearchField
 import com.trustdrop.app.ui.components.SectionHeader
 import com.trustdrop.app.ui.components.ShimmerSkeletonCard
@@ -116,11 +115,6 @@ fun GroupsScreen(
                     onQueryChange = { query = it },
                     placeholder = "Search groups",
                     modifier = Modifier.weight(1f),
-                )
-                Spacer(Modifier.width(8.dp))
-                RefreshIconButton(
-                    isRefreshing = store.isRefreshing,
-                    onClick = { store.manualRefresh() },
                 )
                 Spacer(Modifier.width(8.dp))
                 Box(

@@ -77,7 +77,7 @@ class MainActivityLaunchTest {
         composeTestRule.onNodeWithText("Groups").performClick()
         repeat(6) { composeTestRule.mainClock.advanceTimeBy(50) }
         assertTrue(composeTestRule.onAllNodesWithText("Project Team").fetchSemanticsNodes().isEmpty())
-        assertTrue(composeTestRule.onAllNodesWithContentDescription("Refresh").fetchSemanticsNodes().isNotEmpty())
+        assertTrue(composeTestRule.onAllNodesWithContentDescription("Refresh").fetchSemanticsNodes().isEmpty())
 
         composeTestRule.onNodeWithText("Transfers").performClick()
         repeat(6) { composeTestRule.mainClock.advanceTimeBy(50) }
