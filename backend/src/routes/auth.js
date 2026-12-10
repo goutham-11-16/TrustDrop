@@ -343,19 +343,21 @@ export function createAuthRouter({ config, db, requireAuth, hub }) {
 
   router.get('/auth/me', requireAuth, async (req, res, next) => {
     try {
-      const ownedRows = await db.all(
-        `SELECT device_id, device_name, device_type, public_key_fingerprint, last_seen, created_at, revoked_at
-         FROM devices WHERE user_id = $1 ORDER BY created_at ASC`,
-        [req.auth.userId],
-      );
-      const sharedRows = await db.all(
-        `SELECT d.device_id, d.device_name, d.device_type, d.public_key_fingerprint, d.last_seen, d.created_at, d.revoked_at
-         FROM shared_device_access s
-         JOIN devices d ON d.device_id = s.device_id
-         WHERE s.user_id = $1 AND d.user_id != $2 AND d.revoked_at IS NULL
-         ORDER BY s.created_at ASC`,
-        [req.auth.userId, req.auth.userId],
-      );
+      const [ownedRows, sharedRows] = await Promise.all([
+        db.all(
+          `SELECT device_id, device_name, device_type, public_key_fingerprint, last_seen, created_at, revoked_at
+           FROM devices WHERE user_id = $1 ORDER BY created_at ASC`,
+          [req.auth.userId],
+        ),
+        db.all(
+          `SELECT d.device_id, d.device_name, d.device_type, d.public_key_fingerprint, d.last_seen, d.created_at, d.revoked_at
+           FROM shared_device_access s
+           JOIN devices d ON d.device_id = s.device_id
+           WHERE s.user_id = $1 AND d.user_id != $2 AND d.revoked_at IS NULL
+           ORDER BY s.created_at ASC`,
+          [req.auth.userId, req.auth.userId],
+        ),
+      ]);
       const mapRow = (d, isOwner) => {
         const online = d.revoked_at === null && hub.isDeviceOnline(d.device_id);
         return {

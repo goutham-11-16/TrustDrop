@@ -493,14 +493,18 @@ class TrustDropApiClient {
     ): List<TransferHistoryItem> {
         val path = if (scopeDeviceOnly) "/transfers/history?scope=device" else "/transfers/history"
         val res = executeJson(serverUrl, path, token = token)
-        val arr = res.optJSONArray("history") ?: JSONArray()
+        return parseHistoryList(res.optJSONArray("history") ?: JSONArray())
+    }
+
+    internal fun parseHistoryList(arr: JSONArray): List<TransferHistoryItem> {
         return List(arr.length()) { idx ->
             val obj = arr.getJSONObject(idx)
-            val bytes = obj.optLong("fileSizeBytes", 0L)
+            val bytes = obj.optLong("fileSizeBytes", -1L)
+            val sizeLabel = if (bytes >= 0L) formatHumanBytes(bytes) else obj.optString("fileSizeLabel", "0 B")
             TransferHistoryItem(
                 transferId = obj.getString("transferId"),
                 fileName = obj.getString("fileName"),
-                fileSizeLabel = formatHumanBytes(bytes),
+                fileSizeLabel = sizeLabel,
                 direction = if (obj.optString("direction") == "SENDING") {
                     TransferDirection.SENDING
                 } else {
@@ -510,17 +514,23 @@ class TrustDropApiClient {
                 deviceName = obj.optString("deviceName", "Device"),
                 path = runCatching { TransferPath.valueOf(obj.optString("path")) }
                     .getOrDefault(TransferPath.WEBRTC_P2P),
-                state = runCatching { TransferState.valueOf(obj.optString("status")) }
-                    .getOrDefault(TransferState.COMPLETED),
+                state = runCatching {
+                    val raw = obj.optString("status").ifBlank { obj.optString("state") }
+                    TransferState.valueOf(raw)
+                }.getOrDefault(TransferState.COMPLETED),
                 sha256Verified = obj.optBoolean("sha256Verified", false),
                 timestamp = formatShortTimestamp(obj.optString("timestamp")),
+                localUri = obj.optString("localUri").takeIf { it.isNotBlank() && it != "null" },
             )
         }
     }
 
     suspend fun getNotifications(serverUrl: String, token: String): List<AppNotification> {
         val res = executeJson(serverUrl, "/notifications", token = token)
-        val arr = res.optJSONArray("notifications") ?: JSONArray()
+        return parseNotificationsList(res.optJSONArray("notifications") ?: JSONArray())
+    }
+
+    internal fun parseNotificationsList(arr: JSONArray): List<AppNotification> {
         return List(arr.length()) { idx ->
             val obj = arr.getJSONObject(idx)
             AppNotification(
@@ -646,7 +656,7 @@ class TrustDropApiClient {
         )
     }
 
-    private fun parseDevices(arr: JSONArray?): List<UserDevice> {
+    internal fun parseDevices(arr: JSONArray?): List<UserDevice> {
         if (arr == null) return emptyList()
         return List(arr.length()) { idx -> parseDevice(arr.getJSONObject(idx)) }
     }
@@ -675,7 +685,7 @@ class TrustDropApiClient {
         )
     }
 
-    private fun parseContact(obj: JSONObject): TrustedContact {
+    internal fun parseContact(obj: JSONObject): TrustedContact {
         val status = runCatching { ContactStatus.valueOf(obj.optString("status")) }
             .getOrDefault(ContactStatus.PENDING_OUTGOING)
         val permission = runCatching { TransferPermission.valueOf(obj.optString("permission")) }
@@ -695,7 +705,7 @@ class TrustDropApiClient {
         )
     }
 
-    private fun parseGroup(obj: JSONObject): TrustGroup {
+    internal fun parseGroup(obj: JSONObject): TrustGroup {
         val membersArr = obj.optJSONArray("members") ?: JSONArray()
         val members = List(membersArr.length()) { idx ->
             val m = membersArr.getJSONObject(idx)

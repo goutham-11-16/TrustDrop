@@ -224,7 +224,10 @@ class TrustDropStore(
     private var reconnectAttempt: Int = 0
     private var intentionalClose: Boolean = false
     private val tokenRefreshMutex = Mutex()
+    private val resumeMutex = Mutex()
     private var tokenIssuedAtMs: Long = 0L
+    @Volatile
+    private var lastResumeSuccessAtMs: Long = 0L
     @Volatile
     private var lastSyncCompletedAtMs: Long = 0L
     @Volatile
@@ -305,9 +308,159 @@ class TrustDropStore(
             scope.launch(Dispatchers.Main) { cancelAllActiveTransfers() }
         }
         if (initialPersisted.hasSession) {
+            restoreDashboardSnapshot()
             scope.launch {
                 resumeAuthenticatedSession()
             }
+        }
+    }
+
+    private fun restoreDashboardSnapshot() {
+        val raw = sessionPrefs.loadDashboardSnapshotJson() ?: return
+        runCatching {
+            val root = JSONObject(raw)
+            val cachedDevices = api.parseDevices(root.optJSONArray("devices"))
+            val contactsArr = root.optJSONArray("contacts") ?: JSONArray()
+            val cachedContacts = List(contactsArr.length()) { idx -> api.parseContact(contactsArr.getJSONObject(idx)) }
+            val groupsArr = root.optJSONArray("groups") ?: JSONArray()
+            val cachedGroups = List(groupsArr.length()) { idx -> api.parseGroup(groupsArr.getJSONObject(idx)) }
+            val cachedHistory = mergeHistoryWithLocalUris(
+                api.parseHistoryList(root.optJSONArray("history") ?: JSONArray()),
+            )
+            val cachedNotifs = api.parseNotificationsList(root.optJSONArray("notifications") ?: JSONArray())
+
+            if (cachedDevices.isNotEmpty()) myDevices = cachedDevices
+            contacts = cachedContacts
+            groups = cachedGroups
+            transferHistory = cachedHistory
+            notifications = cachedNotifs
+            if (cachedDevices.isNotEmpty() || cachedContacts.isNotEmpty() || cachedHistory.isNotEmpty()) {
+                isInitialLoading = false
+            }
+        }
+    }
+
+    private fun persistDashboardSnapshot() {
+        runCatching {
+            val devicesArr = JSONArray().apply {
+                myDevices.take(20).forEach { d ->
+                    put(
+                        JSONObject()
+                            .put("deviceId", d.deviceId)
+                            .put("name", d.name)
+                            .put("type", d.type.name)
+                            .put("isOnline", d.isOnline)
+                            .put("lastSeen", d.lastSeen)
+                            .put("registeredAt", d.registeredAt)
+                            .put("publicKeyFingerprint", d.publicKeyFingerprint)
+                            .put("isCurrentDevice", d.isCurrentDevice)
+                            .put("isRevoked", d.isRevoked)
+                            .put("isOwner", d.isOwner)
+                            .put("isShared", d.isShared),
+                    )
+                }
+            }
+            val contactsArr = JSONArray().apply {
+                contacts.take(100).forEach { c ->
+                    put(
+                        JSONObject()
+                            .put("contactId", c.contactId)
+                            .put("userId", c.userId)
+                            .put("username", c.username)
+                            .put("displayName", c.displayName)
+                            .put("nickname", c.nickname ?: JSONObject.NULL)
+                            .put("isFavourite", c.isFavourite)
+                            .put("status", c.status.name)
+                            .put("permission", c.permission.name)
+                            .put(
+                                "devices",
+                                JSONArray().apply {
+                                    c.devices.forEach { d ->
+                                        put(
+                                            JSONObject()
+                                                .put("deviceId", d.deviceId)
+                                                .put("name", d.name)
+                                                .put("type", d.type.name)
+                                                .put("isOnline", d.isOnline)
+                                                .put("lastSeen", d.lastSeen)
+                                                .put("registeredAt", d.registeredAt)
+                                                .put("publicKeyFingerprint", d.publicKeyFingerprint)
+                                                .put("isCurrentDevice", false)
+                                                .put("isRevoked", d.isRevoked),
+                                        )
+                                    }
+                                },
+                            ),
+                    )
+                }
+            }
+            val groupsArr = JSONArray().apply {
+                groups.take(50).forEach { g ->
+                    put(
+                        JSONObject()
+                            .put("groupId", g.groupId)
+                            .put("name", g.name)
+                            .put("description", g.description)
+                            .put("createdAt", g.createdAt)
+                            .put(
+                                "members",
+                                JSONArray().apply {
+                                    g.members.forEach { m ->
+                                        put(
+                                            JSONObject()
+                                                .put("userId", m.userId)
+                                                .put("name", m.name)
+                                                .put("username", m.username)
+                                                .put("role", m.role.name)
+                                                .put("isOnline", m.isOnline)
+                                                .put("deviceCount", m.deviceCount),
+                                        )
+                                    }
+                                },
+                            ),
+                    )
+                }
+            }
+            val historyArr = JSONArray().apply {
+                transferHistory.take(50).forEach { h ->
+                    put(
+                        JSONObject()
+                            .put("transferId", h.transferId)
+                            .put("fileName", h.fileName)
+                            .put("fileSizeLabel", h.fileSizeLabel)
+                            .put("direction", h.direction.name)
+                            .put("peerName", h.peerName)
+                            .put("deviceName", h.deviceName)
+                            .put("path", h.path.name)
+                            .put("status", h.state.name)
+                            .put("sha256Verified", h.sha256Verified)
+                            .put("timestamp", h.timestamp)
+                            .put("localUri", h.localUri ?: JSONObject.NULL),
+                    )
+                }
+            }
+            val notifsArr = JSONArray().apply {
+                notifications.take(30).forEach { n ->
+                    put(
+                        JSONObject()
+                            .put("id", n.id)
+                            .put("kind", n.kind.name)
+                            .put("title", n.title)
+                            .put("body", n.body)
+                            .put("timestamp", n.timestamp)
+                            .put("unread", n.unread)
+                            .put("relatedContactId", n.relatedContactId ?: JSONObject.NULL),
+                    )
+                }
+            }
+            val payload = JSONObject()
+                .put("devices", devicesArr)
+                .put("contacts", contactsArr)
+                .put("groups", groupsArr)
+                .put("history", historyArr)
+                .put("notifications", notifsArr)
+                .toString()
+            sessionPrefs.saveDashboardSnapshotJson(payload)
         }
     }
 
@@ -625,53 +778,87 @@ class TrustDropStore(
     }
 
     private suspend fun resumeAuthenticatedSession() {
-        restoreRealtimePrimaryIfStuckOnVercel()
-        var url = settings.backendUrl
-        backendStatusText = "Syncing…"
-        try {
-            val token = authToken
-            val meAttempt = if (!token.isNullOrBlank()) {
-                runCatching { api.getMe(url, token) }
-            } else {
-                Result.failure(IllegalStateException("Missing access token"))
+        resumeMutex.withLock {
+            if (isBackendConnected && (System.currentTimeMillis() - lastResumeSuccessAtMs) < 3_000L) {
+                isInitialLoading = false
+                return
             }
-            val resolved = meAttempt.recoverCatching { firstErr ->
-                // Only fail over on network / server unavailability, not 401 token expiry
-                if (firstErr !is ApiException || firstErr.statusCode >= 500) {
-                    if (tryPromoteBackupServer(allowHttpOnlyServer = true)) {
-                        url = settings.backendUrl
-                    }
+            restoreRealtimePrimaryIfStuckOnVercel()
+            var url = settings.backendUrl
+            backendStatusText = "Syncing…"
+            try {
+                val activeToken = if (!isJwtExpiringSoon(authToken, bufferMs = 60_000L)) {
+                    authToken
+                } else {
+                    ensureFreshToken(forceRefresh = false)
                 }
-                if (firstErr is ApiException && firstErr.statusCode == 401 || token.isNullOrBlank()) {
-                    val fresh = ensureFreshToken(forceRefresh = true)
-                        ?: throw IllegalStateException("Session expired — please sign in again")
-                    return@recoverCatching api.getMe(url, fresh)
-                }
-                val savedToken = authToken ?: ensureFreshToken(forceRefresh = true)
-                    ?: throw firstErr
-                api.getMe(url, savedToken)
-            }
 
-            resolved.onSuccess { (user, devs) ->
-                userProfile = user
-                myDevices = devs
-                if (tokenIssuedAtMs == 0L) tokenIssuedAtMs = System.currentTimeMillis()
-                isBackendConnected = true
-                backendStatusText = "Connected"
-                coroutineScope {
-                    val wsLaunch = launch { connectWebSocketAsync() }
-                    refreshAllFromBackend()
-                    wsLaunch.join()
+                if (!activeToken.isNullOrBlank()) {
+                    // Fast parallel boot: run /auth/me, WebSocket, and REST lists concurrently instead of waterfalling
+                    coroutineScope {
+                        val meDef = async { runCatching { api.getMe(url, activeToken) } }
+                        val wsJob = launch { connectWebSocketAsync() }
+                        val refreshJob = launch { refreshAllFromBackendReturningError(skipDevices = true) }
+
+                        val meRes = meDef.await()
+                        meRes.onSuccess { (user, devs) ->
+                            userProfile = user
+                            myDevices = devs
+                            if (tokenIssuedAtMs == 0L) tokenIssuedAtMs = System.currentTimeMillis()
+                            isBackendConnected = true
+                            lastResumeSuccessAtMs = System.currentTimeMillis()
+                            backendStatusText = if (wsConnected) "Live connected" else "Connected"
+                            isInitialLoading = false
+                            startPeriodicSyncIfNeeded()
+                        }.onFailure { firstErr ->
+                            val retryToken = if (firstErr is ApiException && firstErr.statusCode == 401) {
+                                ensureFreshToken(forceRefresh = true)
+                            } else {
+                                if ((firstErr !is ApiException || firstErr.statusCode >= 500) &&
+                                    tryPromoteBackupServer(allowHttpOnlyServer = true)
+                                ) {
+                                    url = settings.backendUrl
+                                }
+                                authToken ?: ensureFreshToken(forceRefresh = true)
+                            }
+                            if (!retryToken.isNullOrBlank()) {
+                                val secondTry = runCatching { api.getMe(url, retryToken) }
+                                secondTry.onSuccess { (user, devs) ->
+                                    userProfile = user
+                                    myDevices = devs
+                                    isBackendConnected = true
+                                    lastResumeSuccessAtMs = System.currentTimeMillis()
+                                    backendStatusText = "Connected"
+                                    isInitialLoading = false
+                                    connectWebSocketAsync()
+                                    refreshAllFromBackendReturningError(skipDevices = true)
+                                    startPeriodicSyncIfNeeded()
+                                }.onFailure { err2 ->
+                                    isBackendConnected = false
+                                    wsConnected = false
+                                    backendStatusText = "Offline"
+                                    showError("Could not connect to server: ${friendlyThrowable(err2)}")
+                                }
+                            } else {
+                                isBackendConnected = false
+                                wsConnected = false
+                                backendStatusText = "Offline"
+                                showError("Session expired — please sign in again")
+                            }
+                        }
+                        refreshJob.join()
+                        wsJob.join()
+                    }
+                    persistDashboardSnapshot()
+                } else {
+                    isBackendConnected = false
+                    wsConnected = false
+                    backendStatusText = "Offline"
+                    showError("Session expired — please sign in again")
                 }
-                startPeriodicSyncIfNeeded()
-            }.onFailure { err ->
-                isBackendConnected = false
-                wsConnected = false
-                backendStatusText = "Offline"
-                showError("Could not connect to server: ${friendlyThrowable(err)}")
+            } finally {
+                isInitialLoading = false
             }
-        } finally {
-            isInitialLoading = false
         }
     }
 
@@ -753,24 +940,24 @@ class TrustDropStore(
         }
     }
 
-    suspend fun refreshAllFromBackend() {
-        refreshAllFromBackendReturningError()
+    suspend fun refreshAllFromBackend(skipDevices: Boolean = false) {
+        refreshAllFromBackendReturningError(skipDevices = skipDevices)
     }
 
-    private suspend fun refreshAllFromBackendReturningError(): String? {
+    private suspend fun refreshAllFromBackendReturningError(skipDevices: Boolean = false): String? {
         if (authToken.isNullOrBlank() && refreshToken.isNullOrBlank()) return null
         val url = settings.backendUrl
         return coroutineScope {
-            val devicesDef = async { runCatching { executeAuthed { tok -> api.getDevices(url, tok) } } }
+            val devicesDef = if (skipDevices) null else async { runCatching { executeAuthed { tok -> api.getDevices(url, tok) } } }
             val contactsDef = async { runCatching { executeAuthed { tok -> api.getContacts(url, tok) } } }
             val groupsDef = async { runCatching { executeAuthed { tok -> api.getGroups(url, tok) } } }
             val historyDef = async { runCatching { executeAuthed { tok -> api.getHistory(url, tok, scopeDeviceOnly = deviceOnlyHistory) } } }
             val notifsDef = async { runCatching { executeAuthed { tok -> api.getNotifications(url, tok) } } }
 
             var firstError: String? = null
-            devicesDef.await()
-                .onSuccess { myDevices = it }
-                .onFailure { firstError = firstError ?: friendlyThrowable(it) }
+            devicesDef?.await()
+                ?.onSuccess { myDevices = it }
+                ?.onFailure { firstError = firstError ?: friendlyThrowable(it) }
             contactsDef.await()
                 .onSuccess { contacts = it }
                 .onFailure { firstError = firstError ?: friendlyThrowable(it) }
@@ -784,6 +971,7 @@ class TrustDropStore(
                 .onSuccess { notifications = it }
                 .onFailure { firstError = firstError ?: friendlyThrowable(it) }
             lastSyncCompletedAtMs = System.currentTimeMillis()
+            persistDashboardSnapshot()
             firstError
         }
     }
@@ -808,6 +996,12 @@ class TrustDropStore(
             wsConnected = false
         } else if (freshToken != null && wsTokenUsed != freshToken) {
             wsConnected = false
+        } else if (!wsConnected && socket != null && wsTokenUsed == freshToken) {
+            val inflightDeadline = System.currentTimeMillis() + 4_500L
+            while (!wsConnected && liveWs === socket && System.currentTimeMillis() < inflightDeadline) {
+                delay(100L)
+            }
+            if (wsConnected && liveWs != null) return true
         }
         connectWebSocketAsync(forceReconnect = true)
         val deadline = System.currentTimeMillis() + 7_000L
@@ -2601,21 +2795,20 @@ class TrustDropStore(
         return current
     }
 
-    fun generateQuickDropSession() {
+    fun generateQuickDropSession(force: Boolean = false) {
         if (authToken.isNullOrBlank() && refreshToken.isNullOrBlank()) {
             quickDropError = "Sign in or finish setup first"
+            return
+        }
+        val existing = quickDropSession
+        if (!force && existing != null) {
             return
         }
         scope.launch {
             quickDropBusy = true
             quickDropError = null
-            if (!isBackendConnected) resumeAuthenticatedSession()
-            val wsReady = ensureLiveWsReady()
-            if (!wsReady) {
-                quickDropBusy = false
-                quickDropError = "Live receive channel unavailable — check connection and retry"
-                return@launch
-            }
+            // Ensure WebSocket stays warm in parallel without blocking Quick QR rendering
+            launch { ensureLiveWsReady() }
             runCatching {
                 executeAuthed { tok -> api.createQuickDropSession(settings.backendUrl, tok) }
             }.onSuccess { session ->

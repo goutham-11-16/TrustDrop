@@ -636,7 +636,7 @@ private fun TvReceivePane(store: TrustDropStore) {
                 icon = Icons.Rounded.Refresh,
                 containerColor = TrustDropColors.Accent,
                 modifier = Modifier.fillMaxWidth(),
-                onClick = { store.generateQuickDropSession() },
+                onClick = { store.generateQuickDropSession(force = true) },
             )
         }
 

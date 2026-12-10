@@ -12,22 +12,22 @@ export function createAuthMiddleware({ config, db }) {
       if (!claims || !claims.userId || !claims.deviceId) {
         return res.status(401).json({ error: 'Invalid or expired access token' });
       }
-      if (claims.jti) {
-        const revokedJwt = await db.get('SELECT jti FROM revoked_tokens WHERE jti = $1', [claims.jti]);
-        if (revokedJwt) {
-          return res.status(401).json({ error: 'Access token has been revoked' });
-        }
-      }
+      const jtiParam = claims.jti || '';
       const row = await db.get(
         `SELECT d.device_id, d.user_id, d.device_name, d.device_type, d.revoked_at,
-                u.username, u.display_name, u.invite_code, u.created_at AS user_created_at
+                u.username, u.display_name, u.invite_code, u.created_at AS user_created_at,
+                rt.jti AS revoked_jti
          FROM devices d
          JOIN users u ON u.user_id = d.user_id
+         LEFT JOIN revoked_tokens rt ON rt.jti = $3
          WHERE d.device_id = $1 AND d.user_id = $2`,
-        [claims.deviceId, claims.userId],
+        [claims.deviceId, claims.userId, jtiParam],
       );
       if (!row) {
         return res.status(401).json({ error: 'Unknown device or user session' });
+      }
+      if (claims.jti && row.revoked_jti) {
+        return res.status(401).json({ error: 'Access token has been revoked' });
       }
       if (row.revoked_at !== null && row.revoked_at !== undefined) {
         return res.status(401).json({ error: 'Device access has been revoked' });

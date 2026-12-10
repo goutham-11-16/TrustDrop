@@ -111,12 +111,6 @@ export function createContactsRouter({ config, db, requireAuth, hub }) {
         [req.auth.userId, req.auth.userId, now],
       );
 
-      const countRow = await db.get(
-        'SELECT COUNT(*) AS cnt FROM contacts WHERE owner_user_id = $1',
-        [req.auth.userId],
-      );
-      const total = Number(countRow?.cnt ?? 0);
-
       const rows = await db.all(
         `SELECT c.contact_id, c.contact_user_id, c.nickname, c.is_favourite, c.status, c.transfer_permission, c.expires_at,
                 u.username, u.display_name,
@@ -130,6 +124,15 @@ export function createContactsRouter({ config, db, requireAuth, hub }) {
          LIMIT $2 OFFSET $3`,
         [req.auth.userId, limit, offset],
       );
+
+      let total = offset + rows.length;
+      if (offset > 0 || rows.length === limit) {
+        const countRow = await db.get(
+          'SELECT COUNT(*) AS cnt FROM contacts WHERE owner_user_id = $1',
+          [req.auth.userId],
+        );
+        total = Number(countRow?.cnt ?? total);
+      }
 
       // Only expose devices & live online presence when mutual trust exists and neither side blocked
       const visiblePeerIds = rows

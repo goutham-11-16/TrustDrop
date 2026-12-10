@@ -34,25 +34,18 @@ export function createTransfersRouter({ config, db, requireAuth, hub }) {
       const expiresAt = new Date(now.getTime() + QUICK_DROP_TTL_MS).toISOString();
 
       await db.run(
-        'DELETE FROM quick_drop_sessions WHERE receiver_device_id = $1 AND expires_at < $2',
-        [req.auth.deviceId, now.toISOString()],
-      );
-      await db.run(
         `INSERT INTO quick_drop_sessions (quick_token, receiver_user_id, receiver_device_id, expires_at, created_at)
          VALUES ($1, $2, $3, $4, $5)`,
         [quickToken, req.auth.userId, req.auth.deviceId, expiresAt, now.toISOString()],
       );
+      db.run(
+        'DELETE FROM quick_drop_sessions WHERE receiver_device_id = $1 AND expires_at < $2',
+        [req.auth.deviceId, now.toISOString()],
+      ).catch(() => {});
 
-      const userRow = await db.get(
-        'SELECT display_name, username FROM users WHERE user_id = $1',
-        [req.auth.userId],
-      );
-      const devRow = await db.get(
-        'SELECT device_name FROM devices WHERE device_id = $1',
-        [req.auth.deviceId],
-      );
-      const displayName = userRow?.display_name || 'TrustDrop User';
-      const deviceName = devRow?.device_name || 'Device';
+      const displayName = req.auth.user?.displayName || 'TrustDrop User';
+      const deviceName = req.auth.device?.name || 'Device';
+      const username = req.auth.user?.username || '';
       const qrPayload =
         `trustdrop://quick-drop/${quickToken}?name=${encodeURIComponent(displayName)}&device=${encodeURIComponent(deviceName)}`;
 
@@ -61,7 +54,7 @@ export function createTransfersRouter({ config, db, requireAuth, hub }) {
         deviceId: req.auth.deviceId,
         deviceName,
         displayName,
-        username: userRow?.username || '',
+        username,
         expiresAt,
         qrPayload,
       });

@@ -108,7 +108,16 @@ class TrustDropSessionPrefs(context: Context?) {
             ?.remove("auth_token")
             ?.remove("refresh_token")
             ?.remove("device_id")
+            ?.remove("dashboard_snapshot_json")
             ?.apply()
+    }
+
+    fun saveDashboardSnapshotJson(json: String) {
+        prefs?.edit()?.putString("dashboard_snapshot_json", json)?.apply()
+    }
+
+    fun loadDashboardSnapshotJson(): String? {
+        return prefs?.getString("dashboard_snapshot_json", null)?.takeIf { it.isNotBlank() }
     }
 
     fun saveHistoryUri(transferId: String, uriString: String) {
