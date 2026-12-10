@@ -25,6 +25,7 @@ import com.trustdrop.app.notifications.TransferNotificationBridge
 import com.trustdrop.app.notifications.TrustDropNotifications
 import com.trustdrop.app.ui.theme.ThemeMode
 import com.trustdrop.app.ui.theme.TrustDropColors
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -39,15 +40,28 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.WebSocket
+import org.json.JSONArray
 import org.json.JSONObject
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
+import java.io.ByteArrayOutputStream
+import java.io.Closeable
 import java.io.File
 import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.io.RandomAccessFile
 import java.net.ConnectException
+import java.net.Inet4Address
+import java.net.InetSocketAddress
+import java.net.NetworkInterface
+import java.net.ServerSocket
+import java.net.Socket
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.security.MessageDigest
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.roundToInt
 import kotlin.random.Random
 
@@ -218,7 +232,21 @@ class TrustDropStore(
         val contentUri: String?,
     )
 
-    private val outgoingAcceptWaiters = ConcurrentHashMap<String, CompletableDeferred<OfferOutcome>>()
+    private data class AcceptSignal(
+        val outcome: OfferOutcome,
+        val lanIps: List<String> = emptyList(),
+        val lanPort: Int = 0,
+        val lanToken: String? = null,
+    )
+
+    private data class LanReceiverEndpoint(
+        val serverSocket: ServerSocket,
+        val ips: List<String>,
+        val port: Int,
+        val token: String,
+    )
+
+    private val outgoingAcceptWaiters = ConcurrentHashMap<String, CompletableDeferred<AcceptSignal>>()
     private val outgoingFailReasons = ConcurrentHashMap<String, String>()
     private val incomingStates = ConcurrentHashMap<String, IncomingSessionState>()
     private val sendJobs = ConcurrentHashMap<String, Job>()
@@ -239,6 +267,9 @@ class TrustDropStore(
         val chunkWriteLock: Any = Any(),
         var receivedBytes: Long = 0L,
         var totalChunks: Int = 0,
+        @Volatile var lanServerSocket: ServerSocket? = null,
+        val lanConnected: AtomicBoolean = AtomicBoolean(false),
+        val finalized: AtomicBoolean = AtomicBoolean(false),
     )
 
     init {
@@ -626,10 +657,14 @@ class TrustDropStore(
         if (periodicSyncJob?.isActive == true) return
         periodicSyncJob = scope.launch {
             while (isActive) {
-                delay(45_000L)
+                delay(120_000L)
                 if (isBackendConnected && !showOnboarding) {
                     restoreRealtimePrimaryIfStuckOnVercel()
-                    refreshAllFromBackend()
+                    val wsAlive = wsConnected && liveWs != null
+                    val staleSync = (System.currentTimeMillis() - lastSyncCompletedAtMs) > 120_000L
+                    if (!wsAlive || staleSync) {
+                        refreshAllFromBackend()
+                    }
                     if (!wsConnected) {
                         connectWebSocketAsync()
                     }
@@ -981,11 +1016,30 @@ class TrustDropStore(
             }
             "transfer:accept" -> {
                 val txId = frame.optString("transferId")
-                outgoingAcceptWaiters[txId]?.complete(OfferOutcome.ACCEPTED)
+                val payload = frame.optJSONObject("payload")
+                val ipsArr = payload?.optJSONArray("lanIps")
+                val lanIps = buildList {
+                    if (ipsArr != null) {
+                        for (i in 0 until ipsArr.length()) {
+                            val ip = ipsArr.optString(i).trim()
+                            if (ip.isNotBlank()) add(ip)
+                        }
+                    }
+                }
+                val lanPort = payload?.optInt("lanPort", 0) ?: 0
+                val lanToken = payload?.optString("lanToken")?.takeIf { it.isNotBlank() }
+                outgoingAcceptWaiters[txId]?.complete(
+                    AcceptSignal(
+                        outcome = OfferOutcome.ACCEPTED,
+                        lanIps = lanIps,
+                        lanPort = lanPort,
+                        lanToken = lanToken,
+                    ),
+                )
             }
             "transfer:reject" -> {
                 val txId = frame.optString("transferId")
-                outgoingAcceptWaiters[txId]?.complete(OfferOutcome.REJECTED)
+                outgoingAcceptWaiters[txId]?.complete(AcceptSignal(OfferOutcome.REJECTED))
             }
             "peer:offline" -> {
                 val txId = frame.optString("transferId")
@@ -999,10 +1053,10 @@ class TrustDropStore(
                 if (txId.isNotBlank()) {
                     val waiter = outgoingAcceptWaiters[txId]
                     if (waiter != null) {
-                        waiter.complete(OfferOutcome.PEER_OFFLINE)
+                        waiter.complete(AcceptSignal(OfferOutcome.PEER_OFFLINE))
                     } else {
                         sendJobs.remove(txId)?.cancel()
-                        incomingStates.remove(txId)
+                        closeQuietly(incomingStates.remove(txId)?.lanServerSocket)
                         failActiveTransfer(
                             transferId = txId,
                             reason = "Peer device is offline",
@@ -1105,7 +1159,7 @@ class TrustDropStore(
             }
             "transfer:cancel" -> {
                 val txId = frame.optString("transferId")
-                incomingStates.remove(txId)
+                closeQuietly(incomingStates.remove(txId)?.lanServerSocket)
                 sendJobs.remove(txId)?.cancel()
                 if (pendingIncomingRequest?.requestId == txId) {
                     pendingIncomingRequest = null
@@ -1140,8 +1194,10 @@ class TrustDropStore(
             }
             "transfer:complete" -> {
                 val txId = frame.optString("transferId")
-                val state = incomingStates.remove(txId)
-                if (state != null) {
+                val state = incomingStates[txId]
+                if (state != null && !state.lanConnected.get()) {
+                    incomingStates.remove(txId)
+                    closeQuietly(state.lanServerSocket)
                     scope.launch { finalizeReceivedFile(state) }
                 }
             }
@@ -1155,16 +1211,216 @@ class TrustDropStore(
                     val waiter = outgoingAcceptWaiters[txId]
                     if (waiter != null) {
                         outgoingFailReasons[txId] = friendlyErrorText(msg)
-                        waiter.complete(OfferOutcome.FAILED)
+                        waiter.complete(AcceptSignal(OfferOutcome.FAILED))
                         return
                     } else if (activeTransfers.any { it.transferId == txId }) {
-                        sendJobs.remove(txId)?.cancel()
-                        incomingStates.remove(txId)
-                        failActiveTransfer(txId, msg, "Transfer failed")
-                        return
+                        val existing = incomingStates[txId]
+                        if (existing == null || !existing.lanConnected.get()) {
+                            sendJobs.remove(txId)?.cancel()
+                            closeQuietly(incomingStates.remove(txId)?.lanServerSocket)
+                            failActiveTransfer(txId, msg, "Transfer failed")
+                            return
+                        }
                     }
                 }
                 showError(msg)
+            }
+        }
+    }
+
+    private fun closeQuietly(resource: Closeable?) {
+        runCatching { resource?.close() }
+    }
+
+    private fun collectLocalLanIpv4s(): List<String> {
+        val primary = mutableListOf<String>()
+        val secondary = mutableListOf<String>()
+        runCatching {
+            val ifaces = NetworkInterface.getNetworkInterfaces() ?: return@runCatching
+            while (ifaces.hasMoreElements()) {
+                val iface = ifaces.nextElement()
+                if (!iface.isUp || iface.isLoopback || iface.isVirtual) continue
+                val name = iface.name.orEmpty().lowercase()
+                if (name.startsWith("tun") || name.startsWith("ppp") || name.startsWith("dummy")) continue
+                val addrs = iface.inetAddresses
+                while (addrs.hasMoreElements()) {
+                    val addr = addrs.nextElement()
+                    if (addr is Inet4Address && !addr.isLoopbackAddress && !addr.isLinkLocalAddress && !addr.isMulticastAddress) {
+                        val host = addr.hostAddress?.trim().orEmpty()
+                        if (host.isNotBlank()) {
+                            if (addr.isSiteLocalAddress || name.startsWith("wlan") || name.startsWith("eth") || name.startsWith("ap")) {
+                                primary.add(host)
+                            } else {
+                                secondary.add(host)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return (primary + secondary).distinct()
+    }
+
+    private fun prepareLanReceiverEndpoint(state: IncomingSessionState): LanReceiverEndpoint? {
+        val ips = collectLocalLanIpv4s()
+        if (ips.isEmpty()) return null
+        return runCatching {
+            val server = ServerSocket(0)
+            server.soTimeout = 10_000
+            server.receiveBufferSize = 256 * 1024
+            state.lanServerSocket = server
+            LanReceiverEndpoint(
+                serverSocket = server,
+                ips = ips,
+                port = server.localPort,
+                token = UUID.randomUUID().toString().replace("-", ""),
+            )
+        }.getOrNull()
+    }
+
+    private fun readAsciiLine(input: BufferedInputStream, maxLen: Int = 512): String? {
+        val bytes = ByteArrayOutputStream()
+        while (true) {
+            val b = input.read()
+            if (b == -1) {
+                return if (bytes.size() == 0) null else bytes.toString("UTF-8")
+            }
+            if (b == '\n'.code) break
+            if (b != '\r'.code) {
+                bytes.write(b)
+                if (bytes.size() > maxLen) return null
+            }
+        }
+        return bytes.toString("UTF-8")
+    }
+
+    private fun startLanDirectReceiver(
+        state: IncomingSessionState,
+        serverSocket: ServerSocket,
+        expectedToken: String,
+    ) {
+        scope.launch(Dispatchers.IO) {
+            var client: Socket? = null
+            try {
+                client = serverSocket.accept()
+                client.soTimeout = 20_000
+                client.tcpNoDelay = true
+                client.receiveBufferSize = 256 * 1024
+                val input = BufferedInputStream(client.getInputStream(), 128 * 1024)
+                val out = client.getOutputStream()
+
+                val hdrTxId = readAsciiLine(input)
+                val hdrToken = readAsciiLine(input)
+                val hdrSize = readAsciiLine(input)?.toLongOrNull() ?: -1L
+                val hdrCmd = readAsciiLine(input)
+                if (
+                    hdrTxId != state.transferId ||
+                    hdrToken != expectedToken ||
+                    hdrSize != state.totalBytes ||
+                    hdrCmd != "START"
+                ) {
+                    runCatching {
+                        out.write("ERR\n".toByteArray(Charsets.US_ASCII))
+                        out.flush()
+                    }
+                    return@launch
+                }
+
+                state.lanConnected.set(true)
+                out.write("OK\n".toByteArray(Charsets.US_ASCII))
+                out.flush()
+
+                withContext(Dispatchers.Main) {
+                    activeTransfers = activeTransfers.map { tx ->
+                        if (tx.transferId != state.transferId) tx
+                        else tx.copy(
+                            path = TransferPath.LAN_DIRECT,
+                            speedLabel = "LAN Direct",
+                            etaLabel = "Streaming",
+                        )
+                    }
+                    syncTransferNotification(force = true)
+                }
+
+                val partFile = state.tempFile ?: throw IllegalStateException("Missing receive buffer file")
+                var received = 0L
+                val expected = state.totalBytes.coerceAtLeast(0L)
+                val buf = ByteArray(64 * 1024)
+                var lastUiUpdateMs = 0L
+
+                synchronized(state.chunkWriteLock) {
+                    FileOutputStream(partFile, false).use { fos ->
+                        val bos = BufferedOutputStream(fos, 128 * 1024)
+                        while (received < expected) {
+                            val currentTx = activeTransfers.firstOrNull { it.transferId == state.transferId }
+                            if (currentTx == null || currentTx.state == TransferState.CANCELLED) {
+                                return@launch
+                            }
+                            if (currentTx.state == TransferState.PAUSED) {
+                                Thread.sleep(100L)
+                                continue
+                            }
+                            val toRead = minOf(buf.size.toLong(), expected - received).toInt()
+                            val n = input.read(buf, 0, toRead)
+                            if (n < 0) break
+                            if (n > 0) {
+                                bos.write(buf, 0, n)
+                                received += n
+                                state.receivedBytes = received
+                                val now = System.currentTimeMillis()
+                                if (now - lastUiUpdateMs >= 80L || received >= expected) {
+                                    lastUiUpdateMs = now
+                                    val elapsedSec = ((now - state.startedAtMs) / 1000.0).coerceAtLeast(0.05)
+                                    val bps = received / elapsedSec
+                                    val progress = if (expected > 0L) (received.toFloat() / expected).coerceIn(0f, 1f) else 1f
+                                    val remBytes = (expected - received).coerceAtLeast(0L)
+                                    scope.launch(Dispatchers.Main) {
+                                        activeTransfers = activeTransfers.map { tx ->
+                                            if (tx.transferId != state.transferId) tx
+                                            else tx.copy(
+                                                progress = progress,
+                                                transferredBytes = received.coerceAtMost(expected),
+                                                speedLabel = formatSpeed(bps),
+                                                etaLabel = formatEta(remBytes, bps),
+                                            )
+                                        }
+                                        syncTransferNotification()
+                                    }
+                                }
+                            }
+                        }
+                        bos.flush()
+                    }
+                }
+
+                if (received == expected) {
+                    out.write("DONE\n".toByteArray(Charsets.US_ASCII))
+                    out.flush()
+                    incomingStates.remove(state.transferId)
+                    withContext(Dispatchers.Main) {
+                        finalizeReceivedFile(state)
+                    }
+                } else {
+                    withContext(Dispatchers.Main) {
+                        if (incomingStates.remove(state.transferId) != null) {
+                            failActiveTransfer(state.transferId, "LAN stream ended early ($received/$expected bytes)", "Transfer failed · Interrupted")
+                        }
+                    }
+                }
+            } catch (_: Throwable) {
+                if (state.lanConnected.get() && !state.finalized.get()) {
+                    withContext(Dispatchers.Main) {
+                        if (incomingStates.remove(state.transferId) != null) {
+                            failActiveTransfer(state.transferId, "LAN connection interrupted", "Transfer failed · Interrupted")
+                        }
+                    }
+                }
+            } finally {
+                closeQuietly(client)
+                closeQuietly(serverSocket)
+                if (state.lanServerSocket === serverSocket) {
+                    state.lanServerSocket = null
+                }
             }
         }
     }
@@ -1190,14 +1446,33 @@ class TrustDropStore(
         )
         activeTransfers = listOf(tx) + activeTransfers.filterNot { it.transferId == state.transferId }
         syncTransferNotification(force = true)
-        sendWsRelay(
-            type = "transfer:accept",
-            targetDeviceId = state.senderDeviceId,
-            transferId = state.transferId,
-        )
+
+        scope.launch {
+            val lanEndpoint = withContext(Dispatchers.IO) {
+                prepareLanReceiverEndpoint(state)
+            }
+            if (lanEndpoint != null) {
+                startLanDirectReceiver(state, lanEndpoint.serverSocket, lanEndpoint.token)
+            }
+            val acceptPayload = if (lanEndpoint != null) {
+                JSONObject()
+                    .put("lanIps", JSONArray(lanEndpoint.ips))
+                    .put("lanPort", lanEndpoint.port)
+                    .put("lanToken", lanEndpoint.token)
+            } else {
+                null
+            }
+            sendWsRelay(
+                type = "transfer:accept",
+                targetDeviceId = state.senderDeviceId,
+                transferId = state.transferId,
+                payload = acceptPayload,
+            )
+        }
     }
 
     private suspend fun finalizeReceivedFile(state: IncomingSessionState) {
+        if (!state.finalized.compareAndSet(false, true)) return
         activeTransfers = activeTransfers.map { tx ->
             if (tx.transferId != state.transferId) tx
             else tx.copy(
@@ -2175,7 +2450,11 @@ class TrustDropStore(
                     publicKeyFingerprint = "QUICKDROP",
                 )
                 val autoPath = resolveAutoTransferPath()
-                files.forEach { file ->
+                pendingSharedFiles = emptyList()
+                pendingQuickSendFromShare = false
+                showMessage("Quick sending ${files.size} file(s) to ${peer.displayName}")
+                onStarted()
+                for (file in files) {
                     launchLiveFileSend(
                         file = file,
                         recipientName = peer.displayName,
@@ -2183,12 +2462,8 @@ class TrustDropStore(
                         targetDevice = targetDevice,
                         path = autoPath,
                         quickToken = peer.quickToken,
-                    )
+                    ).join()
                 }
-                pendingSharedFiles = emptyList()
-                pendingQuickSendFromShare = false
-                showMessage("Quick sending ${files.size} file(s) to ${peer.displayName}")
-                onStarted()
             }
         }
     }
@@ -2224,12 +2499,14 @@ class TrustDropStore(
                     showError("No online trusted devices in $recipientName right now")
                     return@launch
                 }
+                showMessage("Sending ${files.size} file(s) to ${groupTargets.size} device(s)")
                 groupTargets.forEach { (peerName, peerUsername, dev) ->
-                    files.forEach { file ->
-                        launchLiveFileSend(file, peerName, peerUsername, dev, path)
+                    scope.launch {
+                        for (file in files) {
+                            launchLiveFileSend(file, peerName, peerUsername, dev, path).join()
+                        }
                     }
                 }
-                showMessage("Sending ${files.size} file(s) to ${groupTargets.size} device(s)")
                 return@launch
             }
             val targetDevice = resolveTargetDevice(recipientUsername, deviceName)
@@ -2237,10 +2514,10 @@ class TrustDropStore(
                 showError("No active target device found for $recipientName — tap Refresh")
                 return@launch
             }
-            files.forEach { file ->
-                launchLiveFileSend(file, recipientName, recipientUsername, targetDevice, path)
-            }
             showMessage("Sending ${files.size} file(s) to ${targetDevice.name}")
+            for (file in files) {
+                launchLiveFileSend(file, recipientName, recipientUsername, targetDevice, path).join()
+            }
         }
     }
 
@@ -2277,6 +2554,158 @@ class TrustDropStore(
             ?: contact?.devices?.firstOrNull { !it.isRevoked }
     }
 
+    private enum class LanAttemptStatus {
+        DELIVERED,
+        CANCELLED,
+        HANDSHAKE_FAILED,
+        STREAM_FAILED,
+    }
+
+    private data class LanAttemptResult(
+        val status: LanAttemptStatus,
+        val errorMessage: String? = null,
+    )
+
+    private suspend fun connectFirstLanSocket(ips: List<String>, port: Int): Socket? = withContext(Dispatchers.IO) {
+        if (ips.isEmpty() || port <= 0) return@withContext null
+        val winner = AtomicBoolean(false)
+        val wonSocket = java.util.concurrent.atomic.AtomicReference<Socket?>(null)
+        val candidates = ips.take(4)
+        coroutineScope {
+            val jobs = candidates.map { host ->
+                launch {
+                    val sock = Socket()
+                    try {
+                        sock.connect(InetSocketAddress(host, port), 1_600)
+                        sock.soTimeout = 15_000
+                        sock.tcpNoDelay = true
+                        sock.sendBufferSize = 256 * 1024
+                        if (winner.compareAndSet(false, true)) {
+                            wonSocket.set(sock)
+                        } else {
+                            closeQuietly(sock)
+                        }
+                    } catch (e: Throwable) {
+                        closeQuietly(sock)
+                        if (e is CancellationException) throw e
+                    }
+                }
+            }
+            val deadline = System.currentTimeMillis() + 1_800L
+            while (!winner.get() && jobs.any { it.isActive } && System.currentTimeMillis() < deadline) {
+                delay(25L)
+            }
+            jobs.forEach { if (it.isActive) it.cancel() }
+        }
+        wonSocket.get()
+    }
+
+    private suspend fun trySendViaLanDirect(
+        ctx: Context,
+        txId: String,
+        uriStr: String,
+        fileName: String,
+        fileSizeBytes: Long,
+        targetDeviceId: String,
+        acceptSignal: AcceptSignal,
+        startedMs: Long,
+    ): LanAttemptResult {
+        val lanToken = acceptSignal.lanToken
+        if (acceptSignal.lanIps.isEmpty() || acceptSignal.lanPort <= 0 || lanToken.isNullOrBlank()) {
+            return LanAttemptResult(LanAttemptStatus.HANDSHAKE_FAILED)
+        }
+        val socket = connectFirstLanSocket(acceptSignal.lanIps, acceptSignal.lanPort)
+            ?: return LanAttemptResult(LanAttemptStatus.HANDSHAKE_FAILED)
+
+        return withContext(Dispatchers.IO) {
+            var bytesWritten = 0L
+            try {
+                val inputStream = BufferedInputStream(socket.getInputStream(), 4096)
+                val outStream = BufferedOutputStream(socket.getOutputStream(), 128 * 1024)
+                val header = "$txId\n$lanToken\n$fileSizeBytes\nSTART\n"
+                outStream.write(header.toByteArray(Charsets.UTF_8))
+                outStream.flush()
+
+                val ack = readAsciiLine(inputStream)
+                if (ack != "OK") {
+                    return@withContext LanAttemptResult(LanAttemptStatus.HANDSHAKE_FAILED)
+                }
+
+                withContext(Dispatchers.Main) {
+                    activeTransfers = activeTransfers.map { tx ->
+                        if (tx.transferId != txId) tx
+                        else tx.copy(
+                            path = TransferPath.LAN_DIRECT,
+                            speedLabel = "LAN Direct",
+                            etaLabel = "Streaming",
+                        )
+                    }
+                    syncTransferNotification(force = true)
+                }
+
+                val contentStream = ctx.contentResolver.openInputStream(Uri.parse(uriStr))
+                    ?: return@withContext LanAttemptResult(LanAttemptStatus.STREAM_FAILED, "Unable to read $fileName from device storage")
+
+                contentStream.use { input ->
+                    val buffer = ByteArray(64 * 1024)
+                    var lastUiUpdateMs = 0L
+                    while (true) {
+                        while (true) {
+                            val cur = activeTransfers.firstOrNull { it.transferId == txId }
+                            if (cur == null || cur.state == TransferState.CANCELLED) {
+                                sendWsRelay("transfer:cancel", targetDeviceId, txId)
+                                return@withContext LanAttemptResult(LanAttemptStatus.CANCELLED)
+                            }
+                            if (cur.state != TransferState.PAUSED) break
+                            delay(100L)
+                        }
+                        val n = input.read(buffer)
+                        if (n <= 0) break
+                        outStream.write(buffer, 0, n)
+                        bytesWritten += n
+                        val now = System.currentTimeMillis()
+                        if (now - lastUiUpdateMs >= 80L || bytesWritten >= fileSizeBytes) {
+                            lastUiUpdateMs = now
+                            val progress = if (fileSizeBytes > 0L) (bytesWritten.toFloat() / fileSizeBytes.toFloat()).coerceIn(0f, 1f) else 1f
+                            val elapsedSec = ((now - startedMs) / 1000.0).coerceAtLeast(0.05)
+                            val bps = bytesWritten / elapsedSec
+                            val remBytes = (fileSizeBytes - bytesWritten).coerceAtLeast(0L)
+                            withContext(Dispatchers.Main) {
+                                activeTransfers = activeTransfers.map { tx ->
+                                    if (tx.transferId != txId) tx
+                                    else tx.copy(
+                                        progress = progress,
+                                        transferredBytes = bytesWritten.coerceAtMost(fileSizeBytes),
+                                        speedLabel = formatSpeed(bps),
+                                        etaLabel = formatEta(remBytes, bps),
+                                    )
+                                }
+                                syncTransferNotification()
+                            }
+                        }
+                    }
+                }
+
+                outStream.flush()
+                val doneAck = readAsciiLine(inputStream)
+                if (doneAck == "DONE") {
+                    LanAttemptResult(LanAttemptStatus.DELIVERED)
+                } else {
+                    LanAttemptResult(LanAttemptStatus.STREAM_FAILED, "Receiver did not confirm LAN completion")
+                }
+            } catch (err: Throwable) {
+                if (err is CancellationException) throw err
+                if (bytesWritten == 0L) {
+                    LanAttemptResult(LanAttemptStatus.HANDSHAKE_FAILED)
+                } else {
+                    LanAttemptResult(LanAttemptStatus.STREAM_FAILED, friendlyThrowable(err, "LAN transfer interrupted"))
+                }
+            } finally {
+                closeQuietly(socket)
+            }
+        }
+    }
+
     private fun launchLiveFileSend(
         file: PickedFileItem,
         recipientName: String,
@@ -2284,248 +2713,302 @@ class TrustDropStore(
         targetDevice: UserDevice,
         path: TransferPath,
         quickToken: String? = null,
-    ) {
+    ): Job {
         val txId = "tx_${System.currentTimeMillis()}_${Random.nextInt(100, 999)}"
-        val job = scope.launch {
-            val fileMeta = computeFileSha256AndSize(file)
-            if (fileMeta == null) {
-                showError("Unable to read ${file.name} from device storage")
-                return@launch
-            }
-            val (hash, fileSizeBytes) = fileMeta
-            val initial = ActiveTransfer(
-                transferId = txId,
-                fileName = file.name,
-                fileSizeLabel = formatHumanBytes(fileSizeBytes),
-                totalBytes = fileSizeBytes,
-                transferredBytes = 0L,
-                progress = 0f,
-                speedLabel = "Waiting…",
-                etaLabel = "Requesting",
-                direction = TransferDirection.SENDING,
-                peerName = recipientName,
-                peerUsername = recipientUsername,
-                deviceName = targetDevice.name,
-                path = path,
-                state = TransferState.TRANSFERRING,
-                sha256Preview = hash.removePrefix("sha256:").take(16),
-            )
-            activeTransfers = listOf(initial) + activeTransfers
-            syncTransferNotification(force = true)
-
-            val acceptDeferred = CompletableDeferred<OfferOutcome>()
-            outgoingAcceptWaiters[txId] = acceptDeferred
-
-            val offerPayload = JSONObject()
-                .put("fileName", file.name)
-                .put("fileSizeBytes", fileSizeBytes)
-                .put("sha256Expected", hash)
-                .put("transferPath", path.name)
-            if (!quickToken.isNullOrBlank()) {
-                offerPayload.put("quickToken", quickToken)
-            }
-            val sentOffer = sendWsRelay(
-                type = "transfer:offer",
-                targetDeviceId = targetDevice.deviceId,
-                transferId = txId,
-                payload = offerPayload,
-            )
-            if (!sentOffer) {
-                outgoingAcceptWaiters.remove(txId)
-                failActiveTransfer(txId, "WebSocket not connected", "Transfer failed · Offline")
-                return@launch
-            }
-
-            val outcome = withTimeoutOrNull(30_000L) { acceptDeferred.await() } ?: OfferOutcome.TIMEOUT
-            outgoingAcceptWaiters.remove(txId)
-            if (outcome != OfferOutcome.ACCEPTED) {
-                when (outcome) {
-                    OfferOutcome.REJECTED -> {
-                        val rejectedTx = activeTransfers.firstOrNull { it.transferId == txId }
-                        activeTransfers = activeTransfers.filterNot { it.transferId == txId }
-                        syncTransferNotification(force = true)
-                        if (rejectedTx != null) {
-                            transferHistory = listOf(
-                                TransferHistoryItem(
-                                    transferId = rejectedTx.transferId,
-                                    fileName = rejectedTx.fileName,
-                                    fileSizeLabel = rejectedTx.fileSizeLabel,
-                                    direction = TransferDirection.SENDING,
-                                    peerName = recipientName,
-                                    deviceName = targetDevice.name,
-                                    path = path,
-                                    state = TransferState.CANCELLED,
-                                    sha256Verified = false,
-                                    timestamp = "Just now",
-                                ),
-                            ) + transferHistory
-                        }
-                        val msg = "$recipientName declined ${file.name}"
-                        showMessage(msg)
-                        recordInAppNotification(NotificationKind.DEVICE_ALERT, "Transfer declined", msg)
-                        postEventOsNotification(txId, "Transfer declined", msg, isError = true)
-                    }
-                    OfferOutcome.PEER_OFFLINE -> {
-                        failActiveTransfer(txId, "${targetDevice.name} is offline", "Transfer failed · Device offline")
-                    }
-                    OfferOutcome.FAILED -> {
-                        val failReason = outgoingFailReasons.remove(txId)
-                            ?: "Transfer could not be delivered — tap Refresh and check peer status"
-                        failActiveTransfer(txId, failReason, "Transfer failed")
-                    }
-                    OfferOutcome.TIMEOUT -> {
-                        failActiveTransfer(txId, "$recipientName did not respond in time", "Transfer timed out")
-                    }
-                    OfferOutcome.ACCEPTED -> Unit
+        lateinit var job: Job
+        job = scope.launch {
+            try {
+                val fileMeta = computeFileSha256AndSize(file)
+                if (fileMeta == null) {
+                    showError("Unable to read ${file.name} from device storage")
+                    return@launch
                 }
-                return@launch
-            }
-
-            val chunkSize = 48 * 1024 // <= 64 KiB base64 fits well under 128 KiB WS frame cap
-            val totalChunks = ((fileSizeBytes + chunkSize - 1) / chunkSize).toInt().coerceAtLeast(1)
-            val startedMs = System.currentTimeMillis()
-            val ctx = appContext
-            val uriStr = file.contentUri
-            if (ctx == null || uriStr.isNullOrBlank()) {
-                failActiveTransfer(txId, "Unable to open ${file.name}", "Transfer failed")
-                return@launch
-            }
-
-            val streamError: String? = withContext(Dispatchers.IO) {
-                runCatching {
-                    ctx.contentResolver.openInputStream(Uri.parse(uriStr))?.use { input ->
-                        val buffer = ByteArray(chunkSize)
-                        var doneBytes = 0L
-                        var idx = 0
-                        if (fileSizeBytes == 0L) {
-                            sendWsRelay(
-                                type = "transfer:chunk",
-                                targetDeviceId = targetDevice.deviceId,
-                                transferId = txId,
-                                payload = JSONObject()
-                                    .put("index", 0)
-                                    .put("totalChunks", 1)
-                                    .put("dataB64", ""),
-                            )
-                        } else {
-                            while (idx < totalChunks) {
-                                while (true) {
-                                    val cur = activeTransfers.firstOrNull { it.transferId == txId }
-                                    if (cur == null || cur.state == TransferState.CANCELLED) {
-                                        sendWsRelay("transfer:cancel", targetDevice.deviceId, txId)
-                                        return@use "CANCELLED"
-                                    }
-                                    if (cur.state != TransferState.PAUSED) break
-                                    delay(120L)
-                                }
-                                var offset = 0
-                                while (offset < chunkSize) {
-                                    val read = input.read(buffer, offset, chunkSize - offset)
-                                    if (read <= 0) break
-                                    offset += read
-                                }
-                                if (offset <= 0) break
-                                val slice = if (offset == chunkSize) buffer else buffer.copyOf(offset)
-                                val b64 = Base64.encodeToString(slice, Base64.NO_WRAP)
-
-                                val sentChunk = sendWsRelay(
-                                    type = "transfer:chunk",
-                                    targetDeviceId = targetDevice.deviceId,
-                                    transferId = txId,
-                                    payload = JSONObject()
-                                        .put("index", idx)
-                                        .put("offset", doneBytes)
-                                        .put("totalChunks", totalChunks)
-                                        .put("dataB64", b64),
-                                )
-                                if (!sentChunk) return@use "Connection lost mid-transfer"
-
-                                doneBytes += offset.toLong()
-                                val progress = (doneBytes.toFloat() / fileSizeBytes.toFloat()).coerceIn(0f, 1f)
-                                val elapsedSec = ((System.currentTimeMillis() - startedMs) / 1000.0).coerceAtLeast(0.05)
-                                val bps = doneBytes / elapsedSec
-                                val remBytes = (fileSizeBytes - doneBytes).coerceAtLeast(0L)
-
-                                withContext(Dispatchers.Main) {
-                                    activeTransfers = activeTransfers.map { tx ->
-                                        if (tx.transferId != txId) tx
-                                        else tx.copy(
-                                            progress = progress,
-                                            transferredBytes = doneBytes,
-                                            speedLabel = formatSpeed(bps),
-                                            etaLabel = formatEta(remBytes, bps),
-                                        )
-                                    }
-                                }
-                                syncTransferNotification()
-                                idx += 1
-                                delay(12L)
-                            }
-                        }
-                        null
-                    } ?: "Unable to read ${file.name} from device storage"
-                }.getOrElse { friendlyThrowable(it, "Failed reading ${file.name}") }
-            }
-
-            if (streamError == "CANCELLED") {
+                val (hash, fileSizeBytes) = fileMeta
+                val initial = ActiveTransfer(
+                    transferId = txId,
+                    fileName = file.name,
+                    fileSizeLabel = formatHumanBytes(fileSizeBytes),
+                    totalBytes = fileSizeBytes,
+                    transferredBytes = 0L,
+                    progress = 0f,
+                    speedLabel = "Waiting…",
+                    etaLabel = "Requesting",
+                    direction = TransferDirection.SENDING,
+                    peerName = recipientName,
+                    peerUsername = recipientUsername,
+                    deviceName = targetDevice.name,
+                    path = path,
+                    state = TransferState.TRANSFERRING,
+                    sha256Preview = hash.removePrefix("sha256:").take(16),
+                )
+                activeTransfers = listOf(initial) + activeTransfers
                 syncTransferNotification(force = true)
-                return@launch
-            }
-            if (streamError != null) {
-                failActiveTransfer(txId, streamError, "Transfer failed · Interrupted")
-                return@launch
-            }
 
-            val sentComplete = sendWsRelay(
-                type = "transfer:complete",
-                targetDeviceId = targetDevice.deviceId,
-                transferId = txId,
-                payload = JSONObject()
+                val acceptDeferred = CompletableDeferred<AcceptSignal>()
+                outgoingAcceptWaiters[txId] = acceptDeferred
+
+                val offerPayload = JSONObject()
                     .put("fileName", file.name)
                     .put("fileSizeBytes", fileSizeBytes)
-                    .put("sha256Hash", hash)
+                    .put("sha256Expected", hash)
                     .put("transferPath", path.name)
-                    .put("sha256Verified", true),
-            )
-            if (!sentComplete) {
-                failActiveTransfer(txId, "Could not finalize transfer (connection lost)", "Transfer failed")
-                return@launch
+                if (!quickToken.isNullOrBlank()) {
+                    offerPayload.put("quickToken", quickToken)
+                }
+                val sentOffer = sendWsRelay(
+                    type = "transfer:offer",
+                    targetDeviceId = targetDevice.deviceId,
+                    transferId = txId,
+                    payload = offerPayload,
+                )
+                if (!sentOffer) {
+                    outgoingAcceptWaiters.remove(txId)
+                    failActiveTransfer(txId, "WebSocket not connected", "Transfer failed · Offline")
+                    return@launch
+                }
+
+                val acceptSignal = withTimeoutOrNull(30_000L) { acceptDeferred.await() }
+                    ?: AcceptSignal(OfferOutcome.TIMEOUT)
+                outgoingAcceptWaiters.remove(txId)
+                if (acceptSignal.outcome != OfferOutcome.ACCEPTED) {
+                    when (acceptSignal.outcome) {
+                        OfferOutcome.REJECTED -> {
+                            val rejectedTx = activeTransfers.firstOrNull { it.transferId == txId }
+                            activeTransfers = activeTransfers.filterNot { it.transferId == txId }
+                            syncTransferNotification(force = true)
+                            if (rejectedTx != null) {
+                                transferHistory = listOf(
+                                    TransferHistoryItem(
+                                        transferId = rejectedTx.transferId,
+                                        fileName = rejectedTx.fileName,
+                                        fileSizeLabel = rejectedTx.fileSizeLabel,
+                                        direction = TransferDirection.SENDING,
+                                        peerName = recipientName,
+                                        deviceName = targetDevice.name,
+                                        path = path,
+                                        state = TransferState.CANCELLED,
+                                        sha256Verified = false,
+                                        timestamp = "Just now",
+                                    ),
+                                ) + transferHistory
+                            }
+                            val msg = "$recipientName declined ${file.name}"
+                            showMessage(msg)
+                            recordInAppNotification(NotificationKind.DEVICE_ALERT, "Transfer declined", msg)
+                            postEventOsNotification(txId, "Transfer declined", msg, isError = true)
+                        }
+                        OfferOutcome.PEER_OFFLINE -> {
+                            failActiveTransfer(txId, "${targetDevice.name} is offline", "Transfer failed · Device offline")
+                        }
+                        OfferOutcome.FAILED -> {
+                            val failReason = outgoingFailReasons.remove(txId)
+                                ?: "Transfer could not be delivered — tap Refresh and check peer status"
+                            failActiveTransfer(txId, failReason, "Transfer failed")
+                        }
+                        OfferOutcome.TIMEOUT -> {
+                            failActiveTransfer(txId, "$recipientName did not respond in time", "Transfer timed out")
+                        }
+                        OfferOutcome.ACCEPTED -> Unit
+                    }
+                    return@launch
+                }
+
+                val startedMs = System.currentTimeMillis()
+                val ctx = appContext
+                val uriStr = file.contentUri
+                if (ctx == null || uriStr.isNullOrBlank()) {
+                    failActiveTransfer(txId, "Unable to open ${file.name}", "Transfer failed")
+                    return@launch
+                }
+
+                var effectivePath = path
+                val lanResult = trySendViaLanDirect(
+                    ctx = ctx,
+                    txId = txId,
+                    uriStr = uriStr,
+                    fileName = file.name,
+                    fileSizeBytes = fileSizeBytes,
+                    targetDeviceId = targetDevice.deviceId,
+                    acceptSignal = acceptSignal,
+                    startedMs = startedMs,
+                )
+
+                val streamError: String? = when (lanResult.status) {
+                    LanAttemptStatus.DELIVERED -> {
+                        effectivePath = TransferPath.LAN_DIRECT
+                        null
+                    }
+                    LanAttemptStatus.CANCELLED -> "CANCELLED"
+                    LanAttemptStatus.STREAM_FAILED -> lanResult.errorMessage ?: "LAN transfer interrupted"
+                    LanAttemptStatus.HANDSHAKE_FAILED -> {
+                        effectivePath = TransferPath.TURN_RELAY
+                        withContext(Dispatchers.Main) {
+                            activeTransfers = activeTransfers.map { tx ->
+                                if (tx.transferId != txId) tx
+                                else tx.copy(
+                                    path = TransferPath.TURN_RELAY,
+                                    speedLabel = "Relay",
+                                    etaLabel = "Streaming",
+                                )
+                            }
+                        }
+                        val chunkSize = 32 * 1024 // <= 44 KiB base64 JSON frame for proxy stability
+                        val totalChunks = ((fileSizeBytes + chunkSize - 1) / chunkSize).toInt().coerceAtLeast(1)
+                        withContext(Dispatchers.IO) {
+                            runCatching {
+                                ctx.contentResolver.openInputStream(Uri.parse(uriStr))?.use { input ->
+                                    val buffer = ByteArray(chunkSize)
+                                    var doneBytes = 0L
+                                    var idx = 0
+                                    var lastUiUpdateMs = 0L
+                                    if (fileSizeBytes == 0L) {
+                                        sendWsRelay(
+                                            type = "transfer:chunk",
+                                            targetDeviceId = targetDevice.deviceId,
+                                            transferId = txId,
+                                            payload = JSONObject()
+                                                .put("index", 0)
+                                                .put("totalChunks", 1)
+                                                .put("dataB64", ""),
+                                        )
+                                    } else {
+                                        while (idx < totalChunks) {
+                                            while (true) {
+                                                val cur = activeTransfers.firstOrNull { it.transferId == txId }
+                                                if (cur == null || cur.state == TransferState.CANCELLED) {
+                                                    sendWsRelay("transfer:cancel", targetDevice.deviceId, txId)
+                                                    return@use "CANCELLED"
+                                                }
+                                                if (cur.state != TransferState.PAUSED) break
+                                                delay(120L)
+                                            }
+                                            var offset = 0
+                                            while (offset < chunkSize) {
+                                                val read = input.read(buffer, offset, chunkSize - offset)
+                                                if (read <= 0) break
+                                                offset += read
+                                            }
+                                            if (offset <= 0) break
+                                            var backpressureWaits = 0
+                                            while ((liveWs?.queueSize() ?: 0L) > 256L * 1024L && backpressureWaits < 240) {
+                                                delay(25L)
+                                                backpressureWaits += 1
+                                            }
+                                            val slice = if (offset == chunkSize) buffer else buffer.copyOf(offset)
+                                            val b64 = Base64.encodeToString(slice, Base64.NO_WRAP)
+
+                                            val sentChunk = sendWsRelay(
+                                                type = "transfer:chunk",
+                                                targetDeviceId = targetDevice.deviceId,
+                                                transferId = txId,
+                                                payload = JSONObject()
+                                                    .put("index", idx)
+                                                    .put("offset", doneBytes)
+                                                    .put("totalChunks", totalChunks)
+                                                    .put("dataB64", b64),
+                                            )
+                                            if (!sentChunk) return@use "Connection lost mid-transfer"
+
+                                            doneBytes += offset.toLong()
+                                            val now = System.currentTimeMillis()
+                                            if (now - lastUiUpdateMs >= 80L || doneBytes >= fileSizeBytes) {
+                                                lastUiUpdateMs = now
+                                                val progress = (doneBytes.toFloat() / fileSizeBytes.toFloat()).coerceIn(0f, 1f)
+                                                val elapsedSec = ((now - startedMs) / 1000.0).coerceAtLeast(0.05)
+                                                val bps = doneBytes / elapsedSec
+                                                val remBytes = (fileSizeBytes - doneBytes).coerceAtLeast(0L)
+
+                                                withContext(Dispatchers.Main) {
+                                                    activeTransfers = activeTransfers.map { tx ->
+                                                        if (tx.transferId != txId) tx
+                                                        else tx.copy(
+                                                            progress = progress,
+                                                            transferredBytes = doneBytes,
+                                                            speedLabel = formatSpeed(bps),
+                                                            etaLabel = formatEta(remBytes, bps),
+                                                        )
+                                                    }
+                                                }
+                                                syncTransferNotification()
+                                            }
+                                            idx += 1
+                                            delay(25L)
+                                        }
+                                    }
+                                    null
+                                } ?: "Unable to read ${file.name} from device storage"
+                            }.getOrElse { friendlyThrowable(it, "Failed reading ${file.name}") }
+                        }
+                    }
+                }
+
+                if (streamError == "CANCELLED") {
+                    syncTransferNotification(force = true)
+                    return@launch
+                }
+                if (streamError != null) {
+                    failActiveTransfer(txId, streamError, "Transfer failed · Interrupted")
+                    return@launch
+                }
+
+                if (!wsConnected) {
+                    ensureLiveWsReady()
+                }
+                val sentComplete = sendWsRelay(
+                    type = "transfer:complete",
+                    targetDeviceId = targetDevice.deviceId,
+                    transferId = txId,
+                    payload = JSONObject()
+                        .put("fileName", file.name)
+                        .put("fileSizeBytes", fileSizeBytes)
+                        .put("sha256Hash", hash)
+                        .put("transferPath", effectivePath.name)
+                        .put("sha256Verified", true),
+                )
+                if (!sentComplete && effectivePath != TransferPath.LAN_DIRECT) {
+                    failActiveTransfer(txId, "Could not finalize transfer (connection lost)", "Transfer failed")
+                    return@launch
+                }
+                if (!file.contentUri.isNullOrBlank()) {
+                    sessionPrefs.saveHistoryUri(txId, file.contentUri)
+                }
+                activeTransfers = activeTransfers.filterNot { it.transferId == txId }
+                syncTransferNotification(force = true)
+                val sentHistoryItem = TransferHistoryItem(
+                    transferId = txId,
+                    fileName = file.name,
+                    fileSizeLabel = formatHumanBytes(fileSizeBytes),
+                    direction = TransferDirection.SENDING,
+                    peerName = recipientName,
+                    deviceName = targetDevice.name,
+                    path = effectivePath,
+                    state = TransferState.COMPLETED,
+                    sha256Verified = true,
+                    timestamp = "Just now",
+                    localUri = file.contentUri,
+                )
+                transferHistory = listOf(sentHistoryItem) + transferHistory.filterNot { it.transferId == txId }
+                val viaTag = if (effectivePath == TransferPath.LAN_DIRECT) "LAN Direct" else "Cloud Relay"
+                showMessage("Delivered ${file.name} via $viaTag (SHA-256 verified)")
+                recordInAppNotification(
+                    kind = NotificationKind.TRANSFER_DONE,
+                    title = "Sent ${file.name}",
+                    body = "Delivered to $recipientName (${targetDevice.name}) via $viaTag · SHA-256 verified",
+                )
+                postEventOsNotification(
+                    transferId = txId,
+                    title = "Sent ${file.name}",
+                    body = "Delivered to $recipientName (${targetDevice.name}) · SHA-256 verified",
+                    isError = false,
+                )
+                delay(450L)
+                refreshAllFromBackend()
+            } finally {
+                sendJobs.remove(txId)
             }
-            if (!file.contentUri.isNullOrBlank()) {
-                sessionPrefs.saveHistoryUri(txId, file.contentUri)
-            }
-            activeTransfers = activeTransfers.filterNot { it.transferId == txId }
-            syncTransferNotification(force = true)
-            val sentHistoryItem = TransferHistoryItem(
-                transferId = txId,
-                fileName = file.name,
-                fileSizeLabel = formatHumanBytes(fileSizeBytes),
-                direction = TransferDirection.SENDING,
-                peerName = recipientName,
-                deviceName = targetDevice.name,
-                path = path,
-                state = TransferState.COMPLETED,
-                sha256Verified = true,
-                timestamp = "Just now",
-                localUri = file.contentUri,
-            )
-            transferHistory = listOf(sentHistoryItem) + transferHistory.filterNot { it.transferId == txId }
-            showMessage("Delivered ${file.name} (SHA-256 verified)")
-            recordInAppNotification(
-                kind = NotificationKind.TRANSFER_DONE,
-                title = "Sent ${file.name}",
-                body = "Delivered to $recipientName (${targetDevice.name}) · SHA-256 verified",
-            )
-            postEventOsNotification(
-                transferId = txId,
-                title = "Sent ${file.name}",
-                body = "Delivered to $recipientName (${targetDevice.name}) · SHA-256 verified",
-                isError = false,
-            )
-            delay(450L)
-            refreshAllFromBackend()
         }
         sendJobs[txId] = job
+        return job
     }
 
     private suspend fun computeFileSha256AndSize(file: PickedFileItem): Pair<String, Long>? = withContext(Dispatchers.IO) {
@@ -2592,8 +3075,8 @@ class TrustDropStore(
     fun cancelTransfer(transferId: String) {
         val target = activeTransfers.firstOrNull { it.transferId == transferId } ?: return
         sendJobs.remove(transferId)?.cancel()
-        outgoingAcceptWaiters.remove(transferId)?.complete(OfferOutcome.FAILED)
-        incomingStates.remove(transferId)
+        outgoingAcceptWaiters.remove(transferId)?.complete(AcceptSignal(OfferOutcome.FAILED))
+        closeQuietly(incomingStates.remove(transferId)?.lanServerSocket)
         if (isBackendConnected && wsConnected) {
             val peerDev = resolveTargetDevice(target.peerUsername, target.deviceName)
             if (peerDev != null) {
@@ -2649,12 +3132,15 @@ class TrustDropStore(
     private fun failPendingTransfersOnDisconnect(reason: String) {
         outgoingAcceptWaiters.entries.toList().forEach { (txId, waiter) ->
             outgoingFailReasons[txId] = reason
-            waiter.complete(OfferOutcome.FAILED)
+            waiter.complete(AcceptSignal(OfferOutcome.FAILED))
             outgoingAcceptWaiters.remove(txId)
         }
-        incomingStates.entries.toList().forEach { (txId, _) ->
-            incomingStates.remove(txId)
-            failActiveTransfer(txId, reason, "Transfer interrupted")
+        incomingStates.entries.toList().forEach { (txId, state) ->
+            if (!state.lanConnected.get()) {
+                closeQuietly(state.lanServerSocket)
+                incomingStates.remove(txId)
+                failActiveTransfer(txId, reason, "Transfer interrupted")
+            }
         }
     }
 
@@ -2717,6 +3203,7 @@ class TrustDropStore(
         appContext?.let { TrustDropNotifications.cancelIncomingTransferNotification(it) }
         val state = incomingStates.remove(req.requestId)
         if (state != null) {
+            closeQuietly(state.lanServerSocket)
             sendWsRelay("transfer:reject", state.senderDeviceId, state.transferId)
         }
         showMessage("Declined ${req.fileName} from ${req.senderName}")

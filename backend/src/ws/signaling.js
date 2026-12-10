@@ -445,7 +445,7 @@ export function createSignalingHub({ config, db, pubSubFactory = null }) {
         allowed: true,
         autoAcceptHint: checked.autoAcceptHint,
         targetUserId: targetDev.user_id,
-        expiresAt: nowMs + 10_000,
+        expiresAt: nowMs + 120_000,
       };
       if (!usedQuickTransfer) {
         relayPolicyCache.set(cacheKey, policy);
