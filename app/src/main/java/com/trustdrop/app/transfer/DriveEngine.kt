@@ -400,6 +400,70 @@ class DriveResumeStorage(
 
     fun initialCompletedBytes(): Long = bitmap.completedBytes(totalBytes, chunkSize)
 
+    /**
+     * Returns the exact contiguous byte offset from 0 verified in the resume bitmap and present
+     * in [partFile], suitable for linear HTTP stream resume (LocalSend LAN path).
+     */
+    fun contiguousCompletedOffset(): Long {
+        if (totalBytes <= 0L) return 0L
+        synchronized(writeLock) {
+            var contiguous = 0L
+            for (i in 0 until totalChunks) {
+                if (!bitmap.get(i)) break
+                val range = DriveChunker.chunkRange(i, totalBytes, chunkSize)
+                contiguous = range.offset + range.length.toLong()
+            }
+            if (contiguous > 0L && (!partFile.exists() || partFile.length() < contiguous)) {
+                return 0L
+            }
+            return contiguous.coerceAtMost(totalBytes)
+        }
+    }
+
+    /**
+     * Opens [partFile] for contiguous buffered HTTP streaming starting at [offset].
+     */
+    fun openContiguousHandle(offset: Long): RandomAccessFile {
+        synchronized(writeLock) {
+            runCatching { raf?.close() }
+            val handle = RandomAccessFile(partFile, "rw")
+            if (totalBytes > 0L && handle.length() < totalBytes) {
+                runCatching { handle.setLength(totalBytes) }
+            }
+            handle.seek(offset.coerceAtLeast(0L))
+            raf = handle
+            return handle
+        }
+    }
+
+    /**
+     * Marks chunks fully covered by contiguous bytes `[0, contiguousEnd]` as completed.
+     */
+    fun markContiguousBytesWritten(contiguousEnd: Long, forcePersist: Boolean = false) {
+        if (totalBytes <= 0L || totalChunks <= 0) return
+        synchronized(writeLock) {
+            var dirty = false
+            for (i in 0 until totalChunks) {
+                val range = DriveChunker.chunkRange(i, totalBytes, chunkSize)
+                val chunkEnd = range.offset + range.length.toLong()
+                if (contiguousEnd >= chunkEnd) {
+                    if (!bitmap.get(i)) {
+                        bitmap.set(i)
+                        sliceCounters[i] = range.length
+                        dirty = true
+                        writesSinceFlush += 1
+                    }
+                } else {
+                    break
+                }
+            }
+            if (forcePersist || (dirty && (writesSinceFlush >= 8 || bitmap.allSet()))) {
+                persistBitmapLocked()
+                writesSinceFlush = 0
+            }
+        }
+    }
+
     fun writeChunkSlice(index: Int, subOffset: Int, chunkTotalLen: Int, data: ByteArray): Long {
         if (totalBytes == 0L) return 0L
         require(index in 0 until totalChunks) { "Chunk $index out of range 0..<$totalChunks" }
