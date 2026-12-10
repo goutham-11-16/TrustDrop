@@ -7,6 +7,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.util.Base64
@@ -125,6 +126,9 @@ class TrustDropStore(
     var settings by mutableStateOf(
         AppSettingsState(
             themeMode = initialPersisted.themeMode,
+            saveRelativePath = initialPersisted.saveRelativePath,
+            saveTreeUri = initialPersisted.saveTreeUri,
+            saveTreeLabel = initialPersisted.saveTreeLabel,
             backendUrl = initialPersisted.serverUrl,
             backupBackendUrl = initialPersisted.backupServerUrl,
         ),
@@ -1717,25 +1721,54 @@ class TrustDropStore(
     ): SavedFileInfo? = withContext(Dispatchers.IO) {
         val ctx = appContext ?: return@withContext null
         val mime = inferMimeType(fileName)
+        val treeUriStr = settings.saveTreeUri
+        val relPath = sanitizeRelativeSavePath(settings.saveRelativePath)
         runCatching {
             synchronized(writeLock) {
+                if (!treeUriStr.isNullOrBlank()) {
+                    val savedCustom = runCatching {
+                        val treeUri = Uri.parse(treeUriStr)
+                        val docId = DocumentsContract.getTreeDocumentId(treeUri)
+                        val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+                        val createdUri = DocumentsContract.createDocument(ctx.contentResolver, parentDocUri, mime, fileName)
+                        if (createdUri != null) {
+                            ctx.contentResolver.openOutputStream(createdUri)?.use { out ->
+                                if (partFile != null && partFile.exists()) {
+                                    FileInputStream(partFile).use { input -> input.copyTo(out) }
+                                }
+                            }
+                            val folderLabel = settings.saveTreeLabel.ifBlank { "Custom Folder" }
+                            SavedFileInfo("$folderLabel/$fileName", createdUri.toString())
+                        } else {
+                            null
+                        }
+                    }.getOrNull()
+                    if (savedCustom != null) return@runCatching savedCustom
+                }
+
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    val values = ContentValues().apply {
-                        put(MediaStore.Downloads.DISPLAY_NAME, fileName)
-                        put(MediaStore.Downloads.MIME_TYPE, mime)
-                        put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/TrustDrop")
+                    val isDocuments = relPath.startsWith(Environment.DIRECTORY_DOCUMENTS, ignoreCase = true)
+                    val collection = if (isDocuments) {
+                        MediaStore.Files.getContentUri("external")
+                    } else {
+                        MediaStore.Downloads.EXTERNAL_CONTENT_URI
                     }
-                    val uri = ctx.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                    val values = ContentValues().apply {
+                        put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+                        put(MediaStore.MediaColumns.MIME_TYPE, mime)
+                        put(MediaStore.MediaColumns.RELATIVE_PATH, relPath)
+                    }
+                    val uri = ctx.contentResolver.insert(collection, values)
                     if (uri != null) {
                         ctx.contentResolver.openOutputStream(uri)?.use { out ->
                             if (partFile != null && partFile.exists()) {
                                 FileInputStream(partFile).use { input -> input.copyTo(out) }
                             }
                         }
-                        return@runCatching SavedFileInfo("Downloads/TrustDrop/$fileName", uri.toString())
+                        return@runCatching SavedFileInfo("$relPath/$fileName", uri.toString())
                     }
                 }
-                val dir = File(ctx.filesDir, "received").apply { mkdirs() }
+                val dir = File(ctx.filesDir, relPath.replace('/', '_')).apply { mkdirs() }
                 val outFile = File(dir, fileName)
                 if (partFile != null && partFile.exists()) {
                     FileInputStream(partFile).use { input ->
@@ -1745,7 +1778,7 @@ class TrustDropStore(
                     outFile.writeBytes(ByteArray(0))
                 }
                 val providerUri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", outFile)
-                return@runCatching SavedFileInfo("TrustDrop/$fileName", providerUri.toString())
+                return@runCatching SavedFileInfo("$relPath/$fileName", providerUri.toString())
             }
         }.getOrNull()
     }
@@ -1801,28 +1834,37 @@ class TrustDropStore(
             if (readable) return uri
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            runCatching {
-                ctx.contentResolver.query(
-                    MediaStore.Downloads.EXTERNAL_CONTENT_URI,
-                    arrayOf(MediaStore.Downloads._ID, MediaStore.Downloads.RELATIVE_PATH),
-                    "${MediaStore.Downloads.DISPLAY_NAME} = ?",
-                    arrayOf(item.fileName),
-                    "${MediaStore.Downloads.DATE_MODIFIED} DESC",
-                )?.use { cursor ->
-                    val idCol = cursor.getColumnIndex(MediaStore.Downloads._ID)
-                    val pathCol = cursor.getColumnIndex(MediaStore.Downloads.RELATIVE_PATH)
-                    var fallbackId: Long? = null
-                    while (cursor.moveToNext()) {
-                        if (idCol < 0) continue
-                        val id = cursor.getLong(idCol)
-                        val relPath = if (pathCol >= 0) cursor.getString(pathCol).orEmpty() else ""
-                        if (relPath.contains("TrustDrop", ignoreCase = true)) {
-                            return ContentUris.withAppendedId(MediaStore.Downloads.EXTERNAL_CONTENT_URI, id)
+            val activeRel = sanitizeRelativeSavePath(settings.saveRelativePath)
+            val urisToQuery = listOf(
+                MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                MediaStore.Files.getContentUri("external"),
+            )
+            urisToQuery.forEach { collection ->
+                runCatching {
+                    ctx.contentResolver.query(
+                        collection,
+                        arrayOf(MediaStore.MediaColumns._ID, MediaStore.MediaColumns.RELATIVE_PATH),
+                        "${MediaStore.MediaColumns.DISPLAY_NAME} = ?",
+                        arrayOf(item.fileName),
+                        "${MediaStore.MediaColumns.DATE_MODIFIED} DESC",
+                    )?.use { cursor ->
+                        val idCol = cursor.getColumnIndex(MediaStore.MediaColumns._ID)
+                        val pathCol = cursor.getColumnIndex(MediaStore.MediaColumns.RELATIVE_PATH)
+                        var fallbackId: Long? = null
+                        while (cursor.moveToNext()) {
+                            if (idCol < 0) continue
+                            val id = cursor.getLong(idCol)
+                            val relPath = if (pathCol >= 0) cursor.getString(pathCol).orEmpty() else ""
+                            if (relPath.contains("TrustDrop", ignoreCase = true) ||
+                                relPath.trimEnd('/').equals(activeRel, ignoreCase = true)
+                            ) {
+                                return ContentUris.withAppendedId(collection, id)
+                            }
+                            if (fallbackId == null) fallbackId = id
                         }
-                        if (fallbackId == null) fallbackId = id
-                    }
-                    if (fallbackId != null) {
-                        return ContentUris.withAppendedId(MediaStore.Downloads.EXTERNAL_CONTENT_URI, fallbackId)
+                        if (fallbackId != null) {
+                            return ContentUris.withAppendedId(collection, fallbackId)
+                        }
                     }
                 }
             }
@@ -1946,6 +1988,66 @@ class TrustDropStore(
 
     fun updateSettings(transform: (AppSettingsState) -> AppSettingsState) {
         settings = transform(settings)
+    }
+
+    fun sanitizeRelativeSavePath(raw: String): String {
+        val downloadDir = Environment.DIRECTORY_DOWNLOADS ?: "Download"
+        val documentsDir = Environment.DIRECTORY_DOCUMENTS ?: "Documents"
+        val normalized = raw.trim()
+            .replace('\\', '/')
+            .trim('/')
+            .split('/')
+            .map { seg -> seg.replace(Regex("[^a-zA-Z0-9._ -]"), "").trim() }
+            .filter { it.isNotBlank() && it != "." && it != ".." }
+        if (normalized.isEmpty()) return "$downloadDir/TrustDrop"
+        val first = normalized.first()
+        return if (first.equals("Download", ignoreCase = true) || first.equals("Downloads", ignoreCase = true)) {
+            val rest = normalized.drop(1)
+            if (rest.isEmpty()) downloadDir
+            else "$downloadDir/${rest.joinToString("/")}"
+        } else if (first.equals("Documents", ignoreCase = true) || first.equals("Document", ignoreCase = true)) {
+            val rest = normalized.drop(1)
+            if (rest.isEmpty()) documentsDir
+            else "$documentsDir/${rest.joinToString("/")}"
+        } else {
+            "$downloadDir/${normalized.joinToString("/")}"
+        }
+    }
+
+    fun updateSaveRelativePath(relativePath: String) {
+        val clean = sanitizeRelativeSavePath(relativePath)
+        settings = settings.copy(
+            saveRelativePath = clean,
+            saveTreeUri = null,
+            saveTreeLabel = "",
+        )
+        sessionPrefs.saveDownloadLocation(clean, null, "")
+        showMessage("Save folder set to /storage/emulated/0/$clean")
+    }
+
+    fun updateSaveTreeUri(uri: Uri, displayLabel: String) {
+        val ctx = appContext
+        if (ctx != null) {
+            runCatching {
+                val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                ctx.contentResolver.takePersistableUriPermission(uri, flags)
+            }
+        }
+        val cleanLabel = displayLabel.trim().ifBlank { "Custom Folder" }
+        settings = settings.copy(
+            saveTreeUri = uri.toString(),
+            saveTreeLabel = cleanLabel,
+        )
+        sessionPrefs.saveDownloadLocation(settings.saveRelativePath, uri.toString(), cleanLabel)
+        showMessage("Save folder set to $cleanLabel")
+    }
+
+    fun currentSaveLocationDisplay(): String {
+        return if (!settings.saveTreeUri.isNullOrBlank()) {
+            settings.saveTreeLabel.ifBlank { "Custom Folder" }
+        } else {
+            "/storage/emulated/0/${sanitizeRelativeSavePath(settings.saveRelativePath)}"
+        }
     }
 
     fun renameDevice(deviceId: String, newName: String) {

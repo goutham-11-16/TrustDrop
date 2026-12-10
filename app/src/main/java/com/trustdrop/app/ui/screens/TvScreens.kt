@@ -1,5 +1,6 @@
 package com.trustdrop.app.ui.screens
 
+import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import androidx.activity.compose.BackHandler
@@ -32,9 +33,11 @@ import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.CornerBasedShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.automirrored.rounded.Send
@@ -61,6 +64,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -83,6 +87,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -886,7 +891,36 @@ private fun TvSettingsPane(
         }
     }
 
+    val ctx = LocalContext.current
     var confirmUnpair by remember { mutableStateOf(false) }
+    var customPathInput by remember(store.settings.saveRelativePath) {
+        mutableStateOf(store.settings.saveRelativePath)
+    }
+
+    val folderPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree(),
+    ) { treeUri ->
+        if (treeUri != null) {
+            val seg = treeUri.lastPathSegment?.substringAfterLast(':')?.ifBlank { null } ?: "Selected Folder"
+            store.updateSaveTreeUri(treeUri, seg)
+        }
+    }
+
+    val hasTreePicker = remember(ctx) {
+        runCatching {
+            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
+            intent.resolveActivity(ctx.packageManager) != null
+        }.getOrDefault(false)
+    }
+
+    val presets = remember {
+        listOf(
+            "Download/TrustDrop" to "TrustDrop",
+            "Download" to "Downloads",
+            "Download/Movies" to "Movies",
+            "Documents/TrustDrop" to "Documents",
+        )
+    }
 
     Row(
         modifier = Modifier.fillMaxSize(),
@@ -895,24 +929,118 @@ private fun TvSettingsPane(
         Column(
             modifier = Modifier
                 .weight(1f)
+                .fillMaxHeight()
                 .frostedGlassCard(RoundedCornerShape(26.dp))
+                .verticalScroll(rememberScrollState())
                 .padding(24.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Text("Device & Account", fontWeight = FontWeight.W800, fontSize = 18.sp, color = Color.White)
             Text("Owner: ${store.userProfile.displayName} (${store.userProfile.username})", color = Color(0xFFC2CEE6), fontSize = 14.sp)
-            Text("Invite Code: ${store.userProfile.inviteCode.ifBlank { "—" }}", color = Color(0xFFC2CEE6), fontSize = 14.sp)
-            Text("Registered Devices: ${store.myDevices.count { !it.isRevoked }}", color = Color(0xFFC2CEE6), fontSize = 14.sp)
+            Text("Invite Code: ${store.userProfile.inviteCode.ifBlank { "—" }} · Devices: ${store.myDevices.count { !it.isRevoked }}", color = Color(0xFFC2CEE6), fontSize = 13.sp)
 
             val sharedMembers = if (!currentDeviceId.isNullOrBlank()) store.sharedMembersByDevice[currentDeviceId].orEmpty() else emptyList()
             if (sharedMembers.isNotEmpty()) {
-                Text("Household Members (${sharedMembers.size})", fontWeight = FontWeight.W700, fontSize = 14.sp, color = TrustDropColors.AccentSoft)
-                sharedMembers.take(4).forEach { m ->
-                    Text("• ${m.displayName} (${m.username}) · ${m.role}", color = Color(0xFFD6E0F5), fontSize = 13.sp)
+                Text("Household Members (${sharedMembers.size})", fontWeight = FontWeight.W700, fontSize = 13.sp, color = TrustDropColors.AccentSoft)
+                sharedMembers.take(3).forEach { m ->
+                    Text("• ${m.displayName} (${m.username}) · ${m.role}", color = Color(0xFFD6E0F5), fontSize = 12.sp)
                 }
             }
 
-            Spacer(Modifier.weight(1f))
+            Spacer(Modifier.height(4.dp))
+            Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(Color.White.copy(alpha = 0.12f)))
+            Spacer(Modifier.height(2.dp))
+
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Icon(Icons.Rounded.FolderOpen, contentDescription = null, tint = TrustDropColors.AccentSoft, modifier = Modifier.size(18.dp))
+                Text("Save Files To", fontWeight = FontWeight.W800, fontSize = 17.sp, color = Color.White)
+            }
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = Color.White.copy(alpha = 0.08f),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)) {
+                    Text("Active Path", fontSize = 11.sp, color = Color(0xFFA2B4D4))
+                    Text(
+                        text = store.currentSaveLocationDisplay(),
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.W700,
+                        color = TrustDropColors.AccentSoft,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                presets.take(2).forEach { (rel, label) ->
+                    val selected = store.settings.saveTreeUri == null &&
+                        store.sanitizeRelativeSavePath(store.settings.saveRelativePath).equals(rel, ignoreCase = true)
+                    TvActionButton(
+                        label = label,
+                        icon = if (selected) Icons.Rounded.CheckCircle else Icons.Rounded.FolderOpen,
+                        containerColor = if (selected) TrustDropColors.Accent else Color.White.copy(alpha = 0.11f),
+                        modifier = Modifier.weight(1f),
+                        onClick = { store.updateSaveRelativePath(rel) },
+                    )
+                }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                presets.drop(2).forEach { (rel, label) ->
+                    val selected = store.settings.saveTreeUri == null &&
+                        store.sanitizeRelativeSavePath(store.settings.saveRelativePath).equals(rel, ignoreCase = true)
+                    TvActionButton(
+                        label = label,
+                        icon = if (selected) Icons.Rounded.CheckCircle else Icons.Rounded.FolderOpen,
+                        containerColor = if (selected) TrustDropColors.Accent else Color.White.copy(alpha = 0.11f),
+                        modifier = Modifier.weight(1f),
+                        onClick = { store.updateSaveRelativePath(rel) },
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                OutlinedTextField(
+                    value = customPathInput,
+                    onValueChange = { customPathInput = it },
+                    singleLine = true,
+                    label = { Text("Custom Folder (e.g. Download/TV)", color = Color(0xFFA8B9D6), fontSize = 12.sp) },
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedTextColor = Color.White,
+                        unfocusedTextColor = Color.White,
+                        focusedBorderColor = TrustDropColors.AccentSoft,
+                        unfocusedBorderColor = Color.White.copy(alpha = 0.25f),
+                        cursorColor = TrustDropColors.AccentSoft,
+                    ),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.weight(1f),
+                )
+                TvActionButton(
+                    label = "Set Path",
+                    icon = Icons.Rounded.CheckCircle,
+                    containerColor = TrustDropColors.Accent,
+                    onClick = { store.updateSaveRelativePath(customPathInput) },
+                )
+                if (hasTreePicker) {
+                    TvActionButton(
+                        label = "Browse",
+                        icon = Icons.Rounded.FolderOpen,
+                        containerColor = Color.White.copy(alpha = 0.14f),
+                        onClick = {
+                            runCatching { folderPicker.launch(null) }.onFailure {
+                                store.showMessage("TV firmware does not support folder picker — use presets or Set Path")
+                            }
+                        },
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(6.dp))
             if (!confirmUnpair) {
                 TvActionButton(
                     label = "Unpair / Reset This TV",

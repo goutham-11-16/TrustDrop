@@ -14,6 +14,9 @@ data class PersistedSession(
     val displayName: String? = null,
     val inviteCode: String? = null,
     val themeMode: ThemeMode = ThemeMode.DARK,
+    val saveRelativePath: String = DEFAULT_SAVE_RELATIVE_PATH,
+    val saveTreeUri: String? = null,
+    val saveTreeLabel: String = "",
 ) {
     val hasSession: Boolean
         get() = (!authToken.isNullOrBlank() || !refreshToken.isNullOrBlank()) && !deviceId.isNullOrBlank()
@@ -21,6 +24,7 @@ data class PersistedSession(
     companion object {
         const val DEFAULT_BACKEND_URL = "https://3000-agrfsfzpytccx5pfvelbqk77cu.instabox.tech"
         const val DEFAULT_BACKUP_BACKEND_URL = "https://trustdrop-backend-three.vercel.app"
+        const val DEFAULT_SAVE_RELATIVE_PATH = "Download/TrustDrop"
     }
 }
 
@@ -48,6 +52,12 @@ class TrustDropSessionPrefs(context: Context?) {
             displayName = prefs.getString("display_name", null),
             inviteCode = prefs.getString("invite_code", null),
             themeMode = theme,
+            saveRelativePath = prefs.getString("save_relative_path", PersistedSession.DEFAULT_SAVE_RELATIVE_PATH)
+                ?.trim()
+                ?.ifBlank { PersistedSession.DEFAULT_SAVE_RELATIVE_PATH }
+                ?: PersistedSession.DEFAULT_SAVE_RELATIVE_PATH,
+            saveTreeUri = prefs.getString("save_tree_uri", null)?.takeIf { it.isNotBlank() },
+            saveTreeLabel = prefs.getString("save_tree_label", "") ?: "",
         )
     }
 
@@ -83,6 +93,14 @@ class TrustDropSessionPrefs(context: Context?) {
 
     fun saveThemeMode(mode: ThemeMode) {
         prefs?.edit()?.putString("theme_mode", mode.name)?.apply()
+    }
+
+    fun saveDownloadLocation(relativePath: String, treeUri: String?, treeLabel: String) {
+        prefs?.edit()
+            ?.putString("save_relative_path", relativePath.trim().ifBlank { PersistedSession.DEFAULT_SAVE_RELATIVE_PATH })
+            ?.putString("save_tree_uri", treeUri)
+            ?.putString("save_tree_label", treeLabel)
+            ?.apply()
     }
 
     fun clearAuth() {
