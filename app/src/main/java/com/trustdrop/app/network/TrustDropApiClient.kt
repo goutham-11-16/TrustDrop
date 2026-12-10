@@ -56,6 +56,12 @@ data class UsernameCheckResult(
     val reason: String? = null,
 )
 
+data class IceServerSpec(
+    val urls: List<String>,
+    val username: String? = null,
+    val credential: String? = null,
+)
+
 class ApiException(val statusCode: Int, message: String) : Exception(message)
 
 class TrustDropApiClient {
@@ -563,6 +569,37 @@ class TrustDropApiClient {
             isOnline = res.optBoolean("isOnline", true),
             expiresAt = res.optString("expiresAt"),
         )
+    }
+
+    suspend fun getIceServers(serverUrl: String, token: String): List<IceServerSpec> {
+        val res = executeJson(serverUrl, "/ice-servers", token = token)
+        val arr = res.optJSONArray("iceServers") ?: return emptyList()
+        return buildList {
+            for (i in 0 until arr.length()) {
+                val entry = arr.optJSONObject(i) ?: continue
+                val urls = buildList {
+                    val urlsArr = entry.optJSONArray("urls")
+                    if (urlsArr != null) {
+                        for (j in 0 until urlsArr.length()) {
+                            val u = urlsArr.optString(j).trim()
+                            if (u.isNotBlank()) add(u)
+                        }
+                    } else {
+                        val single = entry.optString("urls").trim()
+                        if (single.isNotBlank()) add(single)
+                    }
+                }
+                if (urls.isNotEmpty()) {
+                    add(
+                        IceServerSpec(
+                            urls = urls,
+                            username = entry.optString("username").takeIf { it.isNotBlank() && it != "null" },
+                            credential = entry.optString("credential").takeIf { it.isNotBlank() && it != "null" },
+                        ),
+                    )
+                }
+            }
+        }
     }
 
     fun openWebSocket(

@@ -12,6 +12,7 @@ okhttp = "4.12.0"
 tink = "1.8.0"
 zxingCore = "3.5.3"
 camerax = "1.4.1"
+streamWebrtc = "1.3.10"
 junit = "4.13.2"
 
 [libraries]
@@ -37,6 +38,7 @@ camera-core = { group = "androidx.camera", name = "camera-core", version.ref = "
 camera-camera2 = { group = "androidx.camera", name = "camera-camera2", version.ref = "camerax" }
 camera-lifecycle = { group = "androidx.camera", name = "camera-lifecycle", version.ref = "camerax" }
 camera-view = { group = "androidx.camera", name = "camera-view", version.ref = "camerax" }
+stream-webrtc = { group = "io.getstream", name = "stream-webrtc-android", version.ref = "streamWebrtc" }
 junit = { group = "junit", name = "junit", version.ref = "junit" }
 
 [plugins]

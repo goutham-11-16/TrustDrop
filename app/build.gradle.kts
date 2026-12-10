@@ -82,6 +82,7 @@ dependencies {
     implementation(libs.camera.camera2)
     implementation(libs.camera.lifecycle)
     implementation(libs.camera.view)
+    implementation(libs.stream.webrtc)
 
     testImplementation(libs.junit)
     testImplementation("org.robolectric:robolectric:4.13")
