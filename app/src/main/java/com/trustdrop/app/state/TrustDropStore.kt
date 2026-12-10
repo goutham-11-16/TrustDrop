@@ -1547,7 +1547,7 @@ class TrustDropStore(
         tvPairStatusMessage = "Waiting for your phone to scan this QR…"
 
         while (scope.isActive && showOnboarding) {
-            delay(2_500L)
+            delay(1_500L)
             val pollResult = runCatching {
                 api.pollTvPairSession(settings.backendUrl, session.pairToken)
             }
@@ -1600,7 +1600,7 @@ class TrustDropStore(
 
     fun pairTv(tvName: String, pairToken: String? = null) {
         val clean = tvName.trim().ifBlank { "Android TV" }
-        if (!isBackendConnected || (authToken.isNullOrBlank() && refreshToken.isNullOrBlank())) {
+        if (authToken.isNullOrBlank() && refreshToken.isNullOrBlank()) {
             showError("Sign in first to pair Android TV")
             return
         }
@@ -1608,7 +1608,11 @@ class TrustDropStore(
             showError("Scan a valid TV pairing QR token (tvpair_...)")
             return
         }
+        showMessage("Pairing $clean…")
         scope.launch {
+            if (!isBackendConnected) {
+                resumeAuthenticatedSession()
+            }
             runCatching { executeAuthed { tok -> api.claimTvPair(settings.backendUrl, tok, pairToken, clean) } }
                 .onSuccess { dev ->
                     myDevices = myDevices.filterNot { it.deviceId == dev.deviceId } + dev
@@ -1804,11 +1808,10 @@ class TrustDropStore(
                     .substringBefore("?")
                     .trim()
                 val queryPart = raw.substringAfter("?", "")
-                val nameParam = queryPart.split("&")
+                val rawNameParam = queryPart.split("&")
                     .firstOrNull { it.startsWith("name=", ignoreCase = true) }
                     ?.substringAfter("=")
-                    ?.replace("%20", " ")
-                    ?.trim()
+                val nameParam = rawNameParam?.let { runCatching { Uri.decode(it) }.getOrDefault(it) }?.trim()
                 val isBackendToken = segment.startsWith("tvpair_", ignoreCase = true)
                 val tvName = nameParam?.takeIf { it.isNotBlank() } ?: "Android TV"
                 pairTv(tvName, pairToken = segment.takeIf { isBackendToken })

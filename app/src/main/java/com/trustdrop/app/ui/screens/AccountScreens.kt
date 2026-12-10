@@ -677,13 +677,19 @@ fun DeviceManagementScreen(
                                     raw.startsWith("tvpair_", ignoreCase = true) -> raw
                                     else -> ""
                                 }
-                                val queryName = raw.substringAfter("name=", "")
+                                val rawQueryName = raw.substringAfter("name=", "")
                                     .substringBefore("&")
-                                    .replace("%20", " ")
+                                val queryName = runCatching { android.net.Uri.decode(rawQueryName) }
+                                    .getOrDefault(rawQueryName.replace("%20", " "))
                                     .trim()
                                 val cleanName = queryName.ifBlank { tvNameInput }
-                                store.pairTv(cleanName, token.ifBlank { null })
-                                showTvPairDialog = false
+                                if (token.isNotBlank()) {
+                                    store.pairTv(cleanName, token)
+                                    showTvPairDialog = false
+                                } else {
+                                    store.handleScannedQrPayload(raw)
+                                    showTvPairDialog = false
+                                }
                             },
                         )
                     } else {

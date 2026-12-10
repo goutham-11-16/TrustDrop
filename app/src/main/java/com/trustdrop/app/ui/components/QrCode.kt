@@ -7,16 +7,23 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.provider.Settings
+import android.util.Log
+import android.util.Size as AndroidSize
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.delay
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -90,6 +97,7 @@ import com.google.zxing.EncodeHintType
 import com.google.zxing.MultiFormatReader
 import com.google.zxing.PlanarYUVLuminanceSource
 import com.google.zxing.common.BitMatrix
+import com.google.zxing.common.GlobalHistogramBinarizer
 import com.google.zxing.common.HybridBinarizer
 import com.google.zxing.qrcode.QRCodeWriter
 import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
@@ -124,17 +132,15 @@ fun QrCode(
                 val modules = matrix.width
                 val side = this.size.minDimension
                 val cell = side / modules
-                val dot = cell * 0.86f
-                val radius = CornerRadius(dot * 0.32f, dot * 0.32f)
-                val inset = (cell - dot) / 2f
+                // Draw solid contiguous modules so camera scanners reliably lock onto TV & phone screens
+                val overlap = 0.6f
                 for (y in 0 until modules) {
                     for (x in 0 until modules) {
                         if (!matrix.get(x, y)) continue
-                        drawRoundRect(
+                        drawRect(
                             color = foreground,
-                            topLeft = Offset(x * cell + inset, y * cell + inset),
-                            size = Size(dot, dot),
-                            cornerRadius = radius,
+                            topLeft = Offset(x * cell, y * cell),
+                            size = Size(cell + overlap, cell + overlap),
                         )
                     }
                 }
@@ -153,7 +159,7 @@ private fun encodeQrMatrix(content: String): BitMatrix? {
             0,
             mapOf(
                 EncodeHintType.ERROR_CORRECTION to ErrorCorrectionLevel.M,
-                EncodeHintType.MARGIN to 0,
+                EncodeHintType.MARGIN to 2,
                 EncodeHintType.CHARACTER_SET to "UTF-8",
             ),
         )
@@ -491,7 +497,12 @@ private fun LiveCameraPreview(
     val lifecycleOwner = LocalLifecycleOwner.current
     val mainExecutor = remember(context) { ContextCompat.getMainExecutor(context) }
     val analyzerExecutor = remember { Executors.newSingleThreadExecutor() }
-    val handled = remember { AtomicBoolean(false) }
+    val latestOnDecoded by rememberUpdatedState(onQrDecoded)
+    val latestOnBound by rememberUpdatedState(onCameraBound)
+    val latestOnError by rememberUpdatedState(onCameraError)
+    var lastDecodedValue by remember { mutableStateOf<String?>(null) }
+    var lastDecodedAtMs by remember { mutableStateOf(0L) }
+    var activeCamera by remember { mutableStateOf<Camera?>(null) }
 
     val previewView = remember(context) {
         PreviewView(context).apply {
@@ -502,6 +513,21 @@ private fun LiveCameraPreview(
 
     var cameraProviderRef by remember { mutableStateOf<ProcessCameraProvider?>(null) }
 
+    // Keep continuous center auto-focus engaged so TV / monitor QRs stay crisp
+    LaunchedEffect(activeCamera, previewView) {
+        val cam = activeCamera ?: return@LaunchedEffect
+        while (true) {
+            runCatching {
+                val point = previewView.meteringPointFactory.createPoint(0.5f, 0.5f)
+                val action = FocusMeteringAction.Builder(point, FocusMeteringAction.FLAG_AF)
+                    .setAutoCancelDuration(2, TimeUnit.SECONDS)
+                    .build()
+                cam.cameraControl.startFocusAndMetering(action)
+            }
+            delay(2200L)
+        }
+    }
+
     DisposableEffect(lifecycleOwner, previewView) {
         val future = ProcessCameraProvider.getInstance(context)
         future.addListener(
@@ -509,9 +535,20 @@ private fun LiveCameraPreview(
                 runCatching {
                     val provider = future.get()
                     cameraProviderRef = provider
-                    val preview = Preview.Builder().build().also {
-                        it.surfaceProvider = previewView.surfaceProvider
-                    }
+                    val resSelector = ResolutionSelector.Builder()
+                        .setResolutionStrategy(
+                            ResolutionStrategy(
+                                AndroidSize(1280, 720),
+                                ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER,
+                            ),
+                        )
+                        .build()
+                    val preview = Preview.Builder()
+                        .setResolutionSelector(resSelector)
+                        .build()
+                        .also {
+                            it.surfaceProvider = previewView.surfaceProvider
+                        }
                     val reader = MultiFormatReader().apply {
                         setHints(
                             mapOf(
@@ -521,15 +558,20 @@ private fun LiveCameraPreview(
                         )
                     }
                     val analysis = ImageAnalysis.Builder()
+                        .setResolutionSelector(resSelector)
                         .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                         .build()
                         .also { imageAnalysis ->
                             imageAnalysis.setAnalyzer(analyzerExecutor) { imageProxy ->
                                 try {
-                                    if (!handled.get()) {
-                                        val decoded = decodeQrFromYPlane(imageProxy, reader)
-                                        if (!decoded.isNullOrBlank() && handled.compareAndSet(false, true)) {
-                                            mainExecutor.execute { onQrDecoded(decoded) }
+                                    val decoded = decodeQrFromYPlane(imageProxy, reader)
+                                    if (!decoded.isNullOrBlank()) {
+                                        val now = System.currentTimeMillis()
+                                        if (decoded != lastDecodedValue || (now - lastDecodedAtMs) > 2500L) {
+                                            lastDecodedValue = decoded
+                                            lastDecodedAtMs = now
+                                            Log.d("TrustDropQR", "Decoded QR payload: $decoded")
+                                            mainExecutor.execute { latestOnDecoded(decoded) }
                                         }
                                     }
                                 } finally {
@@ -545,17 +587,21 @@ private fun LiveCameraPreview(
                         preview,
                         analysis,
                     )
-                    onCameraBound(camera)
+                    activeCamera = camera
+                    latestOnBound(camera)
                 }.onFailure { err ->
-                    onCameraBound(null)
-                    onCameraError(err.message ?: "Unable to start camera")
+                    Log.e("TrustDropQR", "CameraX start failed", err)
+                    activeCamera = null
+                    latestOnBound(null)
+                    latestOnError(err.message ?: "Unable to start camera")
                 }
             },
             mainExecutor,
         )
 
         onDispose {
-            onCameraBound(null)
+            activeCamera = null
+            latestOnBound(null)
             runCatching { cameraProviderRef?.unbindAll() }
             runCatching { analyzerExecutor.shutdown() }
         }
@@ -574,19 +620,23 @@ private fun decodeQrFromYPlane(imageProxy: ImageProxy, reader: MultiFormatReader
     if (width <= 0 || height <= 0) return null
 
     val rowStride = plane.rowStride
+    val pixelStride = plane.pixelStride
     val buffer = plane.buffer
     buffer.rewind()
     val raw = ByteArray(buffer.remaining())
     buffer.get(raw)
 
-    val data = if (rowStride == width && raw.size >= width * height) {
+    val data = if (pixelStride == 1 && rowStride == width && raw.size >= width * height) {
         raw
     } else {
         val normalized = ByteArray(width * height)
         for (row in 0 until height) {
-            val srcOffset = row * rowStride
-            if (srcOffset + width > raw.size) break
-            System.arraycopy(raw, srcOffset, normalized, row * width, width)
+            val rowStart = row * rowStride
+            for (col in 0 until width) {
+                val idx = rowStart + col * pixelStride
+                if (idx >= raw.size) break
+                normalized[row * width + col] = raw[idx]
+            }
         }
         normalized
     }
@@ -601,9 +651,21 @@ private fun decodeQrFromYPlane(imageProxy: ImageProxy, reader: MultiFormatReader
         height,
         false,
     )
-    return runCatching {
+
+    // 1. Standard HybridBinarizer
+    val hybrid = runCatching {
         reader.decodeWithState(BinaryBitmap(HybridBinarizer(source))).text
-    }.also {
-        reader.reset()
-    }.getOrNull()
+    }.also { reader.reset() }.getOrNull()
+    if (!hybrid.isNullOrBlank()) return hybrid
+
+    // 2. GlobalHistogramBinarizer (works much better for bright backlit TV screens)
+    val global = runCatching {
+        reader.decodeWithState(BinaryBitmap(GlobalHistogramBinarizer(source))).text
+    }.also { reader.reset() }.getOrNull()
+    if (!global.isNullOrBlank()) return global
+
+    // 3. Inverted luminance fallback
+    return runCatching {
+        reader.decodeWithState(BinaryBitmap(HybridBinarizer(source.invert()))).text
+    }.also { reader.reset() }.getOrNull()
 }
