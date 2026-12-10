@@ -12,6 +12,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -125,10 +126,13 @@ fun Modifier.frostedGlassCard(
             .border(0.5.dp, MaterialTheme.colorScheme.outline, shape)
     }
 
-    val topGlow = accentGlow?.copy(alpha = if (light) 0.10f else 0.18f)
-        ?: if (light) Color.White.copy(alpha = 0.94f) else Color(0xFF22222B).copy(alpha = 0.76f)
+    val topGlow = if (light) {
+        accentGlow?.copy(alpha = 0.08f)?.compositeOver(Color.White) ?: Color(0xFFFFFFFF)
+    } else {
+        accentGlow?.copy(alpha = 0.18f) ?: Color(0xFF22222B).copy(alpha = 0.76f)
+    }
     val bottomTint = if (light) {
-        Color(0xFFF4F6FB).copy(alpha = 0.88f)
+        Color(0xFFF4F6FB)
     } else {
         Color(0xFF141419).copy(alpha = 0.88f)
     }

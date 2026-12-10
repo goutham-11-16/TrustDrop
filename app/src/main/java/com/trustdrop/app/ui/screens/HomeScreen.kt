@@ -71,6 +71,7 @@ import com.trustdrop.app.ui.components.TrustDropPullToRefresh
 import com.trustdrop.app.ui.components.bouncyPress
 import com.trustdrop.app.ui.components.frostedGlassCard
 import com.trustdrop.app.ui.components.liquidGlass
+import com.trustdrop.app.ui.theme.LocalIsDarkTheme
 import com.trustdrop.app.ui.theme.TrustDropColors
 
 @Composable
@@ -135,6 +136,8 @@ fun HomeScreen(
 
         item {
             Spacer(Modifier.height(16.dp))
+            val isDark = LocalIsDarkTheme.current
+            val quickAccent = if (isDark) TrustDropColors.AccentSoft else TrustDropColors.Accent
             GroupedCard(
                 accentGlow = TrustDropColors.Accent,
                 onClick = { onOpenQuickTransfer(null) },
@@ -145,13 +148,13 @@ fun HomeScreen(
                             modifier = Modifier
                                 .size(38.dp)
                                 .clip(RoundedCornerShape(11.dp))
-                                .background(TrustDropColors.Accent.copy(alpha = 0.2f)),
+                                .background(TrustDropColors.Accent.copy(alpha = if (isDark) 0.22f else 0.12f)),
                             contentAlignment = Alignment.Center,
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.Bolt,
                                 contentDescription = null,
-                                tint = TrustDropColors.AccentSoft,
+                                tint = quickAccent,
                                 modifier = Modifier.size(22.dp),
                             )
                         }
@@ -161,6 +164,7 @@ fun HomeScreen(
                                 text = "Quick Transfer",
                                 style = MaterialTheme.typography.titleMedium,
                                 fontSize = 16.sp,
+                                color = MaterialTheme.colorScheme.onSurface,
                             )
                             Text(
                                 text = "Instant QR send & receive without adding contacts",
@@ -206,21 +210,21 @@ fun HomeScreen(
                                 .height(40.dp)
                                 .bouncyPress { onOpenQuickTransfer(1) }
                                 .clip(CircleShape)
-                                .background(MaterialTheme.colorScheme.surfaceContainerHigh),
+                                .background(if (isDark) MaterialTheme.colorScheme.surfaceContainerHigh else Color(0xFFE8EDF6)),
                             horizontalArrangement = Arrangement.Center,
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Icon(
                                 Icons.Rounded.QrCode2,
                                 contentDescription = null,
-                                tint = TrustDropColors.AccentSoft,
+                                tint = quickAccent,
                                 modifier = Modifier.size(17.dp),
                             )
                             Spacer(Modifier.width(6.dp))
                             Text(
                                 "Receive",
                                 style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onBackground,
+                                color = MaterialTheme.colorScheme.onSurface,
                             )
                         }
                     }

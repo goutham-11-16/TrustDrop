@@ -107,6 +107,7 @@ import com.trustdrop.app.ui.screens.TransfersScreen
 import com.trustdrop.app.ui.screens.TrustDropTvRoot
 import com.trustdrop.app.ui.theme.LocalIsDarkTheme
 import com.trustdrop.app.ui.theme.SystemBarIcons
+import com.trustdrop.app.ui.theme.ThemeMode
 import com.trustdrop.app.ui.theme.TrustDropColors
 import com.trustdrop.app.ui.theme.TrustDropTheme
 import kotlinx.coroutines.delay
@@ -223,7 +224,7 @@ fun TrustDropRoot(
     val context = LocalContext.current
     val isTv = forceTvMode || remember(context) { isTelevisionDevice(context) }
 
-    TrustDropTheme(themeMode = store.settings.themeMode) {
+    TrustDropTheme(themeMode = if (isTv) ThemeMode.DARK else store.settings.themeMode) {
         val isDark = LocalIsDarkTheme.current
         SystemBarIcons(dark = if (isTv || store.showOnboarding) false else !isDark)
 

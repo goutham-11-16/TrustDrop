@@ -564,7 +564,7 @@ private fun TvDashboardScreen(store: TrustDropStore) {
                 TvActionButton(
                     label = if (store.isRefreshing) "Syncing…" else "Refresh",
                     icon = Icons.Rounded.Refresh,
-                    containerColor = Color.White.copy(alpha = 0.12f),
+                    containerColor = TrustDropColors.AccentDark,
                     onClick = { store.manualRefresh() },
                 )
             }
@@ -634,7 +634,7 @@ private fun TvReceivePane(store: TrustDropStore) {
             TvActionButton(
                 label = "Refresh Quick QR",
                 icon = Icons.Rounded.Refresh,
-                containerColor = Color.White.copy(alpha = 0.14f),
+                containerColor = TrustDropColors.Accent,
                 modifier = Modifier.fillMaxWidth(),
                 onClick = { store.generateQuickDropSession() },
             )
@@ -659,7 +659,7 @@ private fun TvReceivePane(store: TrustDropStore) {
                         Text("Waiting for incoming files", fontWeight = FontWeight.W700, fontSize = 17.sp, color = Color.White)
                         Spacer(Modifier.height(4.dp))
                         Text(
-                            "Files dropped from your phones, household members, or Quick Transfer QR appear here live and save to Downloads/TrustDrop.",
+                            "Files dropped from your phones, household members, or Quick Transfer QR appear here live and save to ${store.currentSaveLocationDisplay()}.",
                             fontSize = 13.sp,
                             color = Color(0xFFAABBD8),
                         )

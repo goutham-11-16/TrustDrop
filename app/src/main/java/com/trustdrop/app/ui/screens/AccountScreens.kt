@@ -101,6 +101,7 @@ import com.trustdrop.app.ui.components.SectionHeader
 import com.trustdrop.app.ui.components.ShimmerSkeletonCard
 import com.trustdrop.app.ui.components.StatusBadgePill
 import com.trustdrop.app.ui.components.TrustDropPullToRefresh
+import com.trustdrop.app.ui.theme.LocalIsDarkTheme
 import com.trustdrop.app.ui.theme.ThemeMode
 import com.trustdrop.app.ui.theme.TrustDropColors
 
@@ -259,7 +260,7 @@ fun ProfileScreen(
                         Text(
                             store.userProfile.username,
                             style = MaterialTheme.typography.titleMedium,
-                            color = TrustDropColors.AccentSoft,
+                            color = if (LocalIsDarkTheme.current) TrustDropColors.AccentSoft else TrustDropColors.Accent,
                         )
                         Text(
                             "User ID: ${store.userProfile.userId}",
@@ -1029,7 +1030,7 @@ fun MyQrSheet(
                         Text(
                             store.userProfile.username,
                             style = MaterialTheme.typography.titleMedium,
-                            color = TrustDropColors.AccentSoft,
+                            color = if (LocalIsDarkTheme.current) TrustDropColors.AccentSoft else TrustDropColors.Accent,
                         )
                         Spacer(Modifier.height(14.dp))
                         QrCode(
