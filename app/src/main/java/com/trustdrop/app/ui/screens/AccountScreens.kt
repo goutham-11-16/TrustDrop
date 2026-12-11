@@ -901,10 +901,10 @@ fun SettingsScreen(
                 GroupedToggleRow(
                     icon = Icons.Rounded.Notifications,
                     title = "FCM High-Priority Push",
-                    subtitle = if (store.fcmPushActiveOnServer) {
-                        "Default ON · Instant wake active via Google Firebase Push"
-                    } else {
-                        "Default ON · Needs Firebase google-services.json to wake when closed"
+                    subtitle = when {
+                        store.fcmPushActiveOnServer -> "Default ON · Instant wake active via Google Firebase Push"
+                        com.trustdrop.app.state.TrustDropAppHolder.hasConfiguredFirebaseApp(context) -> "Default ON · Firebase linked (add server Admin key for closed-app push)"
+                        else -> "Default ON · Add google-services.json to enable Firebase Push"
                     },
                     checked = store.settings.fcmPushEnabled,
                     onCheckedChange = { checked -> store.setFcmPushEnabled(checked) },

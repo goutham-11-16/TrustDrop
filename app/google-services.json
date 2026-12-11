@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "836533628567",
+    "project_id": "trustdrop-app-1116",
+    "storage_bucket": "trustdrop-app-1116.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:836533628567:android:19bb57ddc836298b1ec3d2",
+        "android_client_info": {
+          "package_name": "com.trustdrop.app"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyDTKQf7TkMJ-xIFiXf-d4aK0H8tpDUPycc"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

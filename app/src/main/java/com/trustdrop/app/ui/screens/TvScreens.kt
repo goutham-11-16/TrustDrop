@@ -1546,12 +1546,13 @@ private fun TvSettingsPane(
                 Column(Modifier.weight(1f)) {
                     Text("FCM High-Priority Push", fontWeight = FontWeight.W700, fontSize = 15.sp, color = Color.White)
                     Text(
-                        text = if (store.fcmPushActiveOnServer) {
-                            "Active — instant wake via Google Firebase Push"
-                        } else if (store.settings.fcmPushEnabled) {
-                            "Default ON — needs Firebase google-services.json to wake when closed"
-                        } else {
-                            "Paused — enable to wake TV via push"
+                        text = when {
+                            store.fcmPushActiveOnServer -> "Active — instant wake via Google Firebase Push"
+                            store.settings.fcmPushEnabled && com.trustdrop.app.state.TrustDropAppHolder.hasConfiguredFirebaseApp(ctx) ->
+                                "Default ON — Firebase linked (add server Admin key for closed-app push)"
+                            store.settings.fcmPushEnabled ->
+                                "Default ON — needs Firebase google-services.json to wake when closed"
+                            else -> "Paused — enable to wake TV via push"
                         },
                         color = Color(0xFFA2B4D4),
                         fontSize = 12.sp,
