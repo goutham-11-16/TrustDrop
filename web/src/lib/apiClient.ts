@@ -21,8 +21,14 @@ import {
   UserProfile,
 } from '../types/trustdrop';
 
-export const DEFAULT_BACKEND_URL = 'https://3000-agrfsfzpytccx5pfvelbqk77cu.instabox.tech';
-export const DEFAULT_BACKUP_BACKEND_URL = 'https://trustdrop-backend-three.vercel.app';
+export const DEFAULT_BACKEND_URL =
+  import.meta.env.DEV && typeof window !== 'undefined'
+    ? window.location.origin
+    : 'https://3000-agrfsfzpytccx5pfvelbqk77cu.instabox.tech';
+export const DEFAULT_BACKUP_BACKEND_URL =
+  import.meta.env.DEV && typeof window !== 'undefined'
+    ? window.location.origin
+    : 'https://trustdrop-backend-three.vercel.app';
 
 export class ApiError extends Error {
   constructor(
