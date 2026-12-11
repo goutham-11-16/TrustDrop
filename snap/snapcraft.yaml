@@ -1,0 +1,51 @@
+name: trustdrop
+base: core22
+version: "1.0.0"
+summary: Trusted cross-device file sharing for Phone, Android TV & Linux
+description: |
+  TrustDrop lets you share files effortlessly across your own registered devices,
+  trusted contacts, and groups over local LAN (LocalSend HTTP + multicast),
+  encrypted WebRTC P2P DataChannels, and real-time relay fallback with SHA-256 verification.
+grade: stable
+confinement: strict
+
+apps:
+  trustdrop:
+    command: bin/TrustDrop
+    desktop: share/applications/trustdrop.desktop
+    plugs:
+      - network
+      - network-bind
+      - desktop
+      - desktop-legacy
+      - x11
+      - wayland
+      - home
+      - removable-media
+      - unity7
+
+parts:
+  trustdrop:
+    plugin: dump
+    source: desktop/build/compose/binaries/main/app/TrustDrop
+    stage-packages:
+      - libnotify-bin
+      - libxtst6
+      - libxrender1
+      - libxi6
+      - libfontconfig1
+      - libfreetype6
+    override-prime: |
+      craftctl default
+      mkdir -p $CRAFT_PRIME/share/applications $CRAFT_PRIME/share/icons/hicolor/512x512/apps
+      cp $CRAFT_PRIME/lib/TrustDrop.png $CRAFT_PRIME/share/icons/hicolor/512x512/apps/trustdrop.png || true
+      cat > $CRAFT_PRIME/share/applications/trustdrop.desktop << 'EOF'
+      [Desktop Entry]
+      Type=Application
+      Name=TrustDrop
+      Comment=Trusted cross-device file sharing
+      Exec=trustdrop %U
+      Icon=${SNAP}/share/icons/hicolor/512x512/apps/trustdrop.png
+      Terminal=false
+      Categories=Network;FileTransfer;
+      EOF
