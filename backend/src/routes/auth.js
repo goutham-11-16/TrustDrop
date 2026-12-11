@@ -1375,6 +1375,7 @@ export function createAuthRouter({ config, configOverrides = {}, db, requireAuth
         const now = new Date().toISOString();
         const wasScheduledForDeletion = Boolean(ownerClash.deletion_scheduled_for);
         const prevScheduledFor = ownerClash.deletion_scheduled_for || null;
+        const movedDevices = await db.all('SELECT device_id FROM devices WHERE user_id = $1', [sourceUserId]);
 
         const session = await db.transaction(async (tx) => {
           // 1. Move all devices (including current phone & paired TVs) to target Google account
@@ -1466,9 +1467,30 @@ export function createAuthRouter({ config, configOverrides = {}, db, requireAuth
           return issueSessionTokens(tx, config, targetUserId, req.auth.deviceId);
         });
 
-        hub.disconnectDevice(req.auth.deviceId, 'Profile linked & merged into Google account');
         const targetUser = await db.get('SELECT * FROM users WHERE user_id = $1', [targetUserId]);
         const currentDevice = await db.get('SELECT * FROM devices WHERE device_id = $1', [req.auth.deviceId]);
+
+        // Notify every other connected device moved from the temporary account so they seamlessly refresh into targetUserId without signing out
+        for (const d of movedDevices) {
+          if (d.device_id !== req.auth.deviceId && typeof hub.migrateDeviceSession === 'function') {
+            hub.migrateDeviceSession(d.device_id, {
+              targetUserId,
+              username: targetUser.username,
+              googleEmail: identity.email,
+            });
+          }
+        }
+        if (typeof hub.broadcastUserEvent === 'function') {
+          hub.broadcastUserEvent(
+            targetUserId,
+            {
+              type: 'profile:updated',
+              googleEmail: identity.email,
+              mergedFromUserId: sourceUserId,
+            },
+            req.auth.deviceId,
+          );
+        }
 
         return res.json({
           linked: true,
@@ -1508,6 +1530,17 @@ export function createAuthRouter({ config, configOverrides = {}, db, requireAuth
          WHERE user_id = $5`,
         [identity.googleSub, identity.firebaseUid, identity.email, now, req.auth.userId],
       );
+
+      if (typeof hub.broadcastUserEvent === 'function') {
+        hub.broadcastUserEvent(
+          req.auth.userId,
+          {
+            type: 'profile:updated',
+            googleEmail: identity.email,
+          },
+          req.auth.deviceId,
+        );
+      }
 
       return res.json({
         linked: true,

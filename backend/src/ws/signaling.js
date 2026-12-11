@@ -140,6 +140,26 @@ export function createSignalingHub({ config, db, pubSubFactory = null, fcm = nul
     }
   }
 
+  function migrateLocalDevice(deviceId, info = {}) {
+    const sockets = deviceSockets.get(deviceId);
+    if (!sockets) return;
+    const reason = 'Account synced with Google';
+    for (const ws of sockets) {
+      try {
+        sendJson(ws, {
+          type: 'session:migrated',
+          targetUserId: info.targetUserId || null,
+          username: info.username || null,
+          googleEmail: info.googleEmail || null,
+          reason,
+        });
+        ws.close(4002, reason);
+      } catch {
+        // ignore close failures
+      }
+    }
+  }
+
   async function publishCluster(msg) {
     if (!bus) return;
     try {
@@ -177,6 +197,8 @@ export function createSignalingHub({ config, db, pubSubFactory = null, fcm = nul
       deliverLocalUser(msg.userId, msg.payload, msg.excludeDeviceId || null);
     } else if (msg.kind === 'disconnect_device') {
       disconnectLocalDevice(msg.deviceId, msg.reason || 'Session closed');
+    } else if (msg.kind === 'migrate_device') {
+      migrateLocalDevice(msg.deviceId, msg.info || {});
     }
   }
 
@@ -294,6 +316,14 @@ export function createSignalingHub({ config, db, pubSubFactory = null, fcm = nul
     disconnectLocalDevice(deviceId, reason);
     if (bus) {
       publishCluster({ kind: 'disconnect_device', deviceId, reason }).catch(() => {});
+    }
+  }
+
+  function migrateDeviceSession(deviceId, info = {}) {
+    invalidatePolicyCacheForDevice(deviceId);
+    migrateLocalDevice(deviceId, info);
+    if (bus) {
+      publishCluster({ kind: 'migrate_device', deviceId, info }).catch(() => {});
     }
   }
 
@@ -858,6 +888,7 @@ export function createSignalingHub({ config, db, pubSubFactory = null, fcm = nul
     onlineDeviceCount,
     broadcastUserEvent,
     disconnectDevice,
+    migrateDeviceSession,
     close,
   };
 }
