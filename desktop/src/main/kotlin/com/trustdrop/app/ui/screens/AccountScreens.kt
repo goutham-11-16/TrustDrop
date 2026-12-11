@@ -37,6 +37,7 @@ import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Devices
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Lock
@@ -77,7 +78,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
-import com.trustdrop.app.platform.LinuxFilePicker
+import com.trustdrop.app.platform.DesktopFilePicker
+import com.trustdrop.app.platform.PlatformInfo
+import com.trustdrop.app.platform.WindowsShellIntegration
 import java.net.URLDecoder
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
@@ -284,7 +287,7 @@ fun ProfileScreen(
                     icon = Icons.Rounded.AccountCircle,
                     title = if (store.linkedGoogleEmail != null) "Google Account Connected" else "Sign in with Google",
                     subtitle = if (store.linkedGoogleEmail != null) {
-                        "Synced to ${store.linkedGoogleEmail} across your Phone & Linux devices"
+                        "Synced to ${store.linkedGoogleEmail} across your Phone & ${PlatformInfo.osLabel} devices"
                     } else {
                         "Open default browser to sign in with Gmail & unify devices"
                     },
@@ -806,7 +809,7 @@ fun SecurityScreen(
                     subtitle = if (store.linkedGoogleEmail != null) {
                         "Same Google account (${store.linkedGoogleEmail}) auto-trusts own devices"
                     } else {
-                        "Open default browser to unify Phone & Linux devices"
+                        "Open default browser to unify Phone & ${PlatformInfo.osLabel} devices"
                     },
                     value = store.linkedGoogleEmail ?: "Link",
                     iconTint = if (store.linkedGoogleEmail != null) TrustDropColors.Online else TrustDropColors.AccentSoft,
@@ -933,7 +936,11 @@ fun SettingsScreen(
                 GroupedToggleRow(
                     icon = Icons.Rounded.Notifications,
                     title = "Desktop Notifications",
-                    subtitle = "Notify via freedesktop/libnotify on incoming drops & completions",
+                    subtitle = if (PlatformInfo.isWindows) {
+                        "Notify via Windows tray toast on incoming drops & completions"
+                    } else {
+                        "Notify via freedesktop/libnotify on incoming drops & completions"
+                    },
                     checked = store.settings.notificationsEnabled,
                     onCheckedChange = { checked -> store.updateSettings { it.copy(notificationsEnabled = checked) } },
                 )
@@ -941,7 +948,7 @@ fun SettingsScreen(
                 GroupedToggleRow(
                     icon = Icons.Rounded.Shield,
                     title = "Always Ready in Background",
-                    subtitle = "Keep WebSocket & LAN discovery active in the Linux system tray",
+                    subtitle = "Keep WebSocket & LAN discovery active in the ${PlatformInfo.osLabel} system tray",
                     checked = store.settings.alwaysReadyEnabled,
                     onCheckedChange = { checked -> store.setAlwaysReadyBackground(checked) },
                 )
@@ -956,11 +963,36 @@ fun SettingsScreen(
                 GroupedDivider()
                 GroupedToggleRow(
                     icon = Icons.Rounded.AutoAwesome,
-                    title = "Launch on Linux Login",
-                    subtitle = "Auto-start TrustDrop minimized via ~/.config/autostart",
+                    title = "Launch on ${PlatformInfo.osLabel} Login",
+                    subtitle = if (PlatformInfo.isWindows) {
+                        "Auto-start TrustDrop minimized via Windows Startup"
+                    } else {
+                        "Auto-start TrustDrop minimized via ~/.config/autostart"
+                    },
                     checked = store.settings.launchOnLogin,
                     onCheckedChange = { checked -> store.setLaunchOnLogin(checked) },
                 )
+                if (PlatformInfo.isWindows) {
+                    var sendToEnabled by remember { mutableStateOf(WindowsShellIntegration.isSendToEnabled()) }
+                    GroupedDivider()
+                    GroupedToggleRow(
+                        icon = Icons.Rounded.FolderOpen,
+                        title = "Explorer \"Send to → TrustDrop\"",
+                        subtitle = "Right-click any file in Windows Explorer to send with TrustDrop",
+                        checked = sendToEnabled,
+                        onCheckedChange = { checked ->
+                            if (WindowsShellIntegration.setSendToEnabled(checked)) {
+                                sendToEnabled = checked
+                                store.showMessage(
+                                    if (checked) "Added TrustDrop to Windows Explorer Send To menu"
+                                    else "Removed TrustDrop from Windows Explorer Send To menu",
+                                )
+                            } else {
+                                store.showError("Could not update Windows Explorer SendTo shortcut")
+                            }
+                        },
+                    )
+                }
                 GroupedDivider()
                 GroupedRow(
                     icon = Icons.Rounded.Notifications,
@@ -1004,7 +1036,7 @@ fun SettingsScreen(
                     subtitle = store.currentSaveLocationDisplay(),
                     value = "Change",
                     onClick = {
-                        val picked = LinuxFilePicker.pickDirectory(
+                        val picked = DesktopFilePicker.pickDirectory(
                             title = "Select TrustDrop Download Folder",
                             initialDir = store.resolveSaveDirectory(),
                         )
@@ -1017,7 +1049,11 @@ fun SettingsScreen(
                 GroupedRow(
                     icon = Icons.Rounded.Info,
                     title = "Open Download Folder",
-                    subtitle = "View received files in your Linux file manager",
+                    subtitle = if (PlatformInfo.isWindows) {
+                        "View received files in Windows Explorer"
+                    } else {
+                        "View received files in your Linux file manager"
+                    },
                     onClick = { store.openDownloadDirectory() },
                 )
                 GroupedDivider()
@@ -1031,7 +1067,7 @@ fun SettingsScreen(
                 GroupedDivider()
                 GroupedRow(
                     icon = Icons.Rounded.Info,
-                    title = "TrustDrop Linux Client",
+                    title = "TrustDrop ${PlatformInfo.osLabel} Client",
                     subtitle = "Ed25519 + REST + WebSocket + LocalSend LAN + WebRTC",
                     value = "v1.0",
                     showChevron = false,
@@ -1056,7 +1092,7 @@ fun SettingsScreen(
                         icon = Icons.Rounded.AccountCircle,
                         title = if (store.linkedGoogleEmail != null) "Google Account Linked" else "Link Google Account",
                         subtitle = if (store.linkedGoogleEmail != null) {
-                            "Phone & Linux signed into ${store.linkedGoogleEmail} auto-trust each other"
+                            "Phone & ${PlatformInfo.osLabel} signed into ${store.linkedGoogleEmail} auto-trust each other"
                         } else {
                             "Open default browser to sign in with Gmail & auto-sync devices"
                         },

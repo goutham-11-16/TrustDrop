@@ -1,5 +1,7 @@
 package com.trustdrop.app.data
 
+import com.trustdrop.app.crypto.WindowsDpapiVault
+import com.trustdrop.app.platform.PlatformInfo
 import com.trustdrop.app.ui.theme.ThemeMode
 import org.json.JSONObject
 import java.io.File
@@ -40,23 +42,18 @@ data class PersistedSession(
         const val DEFAULT_BACKEND_URL = "https://3000-agrfsfzpytccx5pfvelbqk77cu.instabox.tech"
         const val DEFAULT_BACKUP_BACKEND_URL = "https://trustdrop-backend-three.vercel.app"
 
-        fun defaultDownloadDir(): String {
-            val home = System.getProperty("user.home").orEmpty().ifBlank { "/tmp" }
-            val downloads = File(home, "Downloads")
-            val base = if (downloads.exists() && downloads.isDirectory) downloads else File(home, "Downloads")
-            return File(base, "TrustDrop").absolutePath
-        }
+        fun defaultDownloadDir(): String = PlatformInfo.defaultDownloadDir()
     }
 }
 
 /**
- * XDG-compliant persistent session, settings, and dashboard cache store for Linux Desktop.
- * - Config/session: $XDG_CONFIG_HOME/trustdrop/session.json (chmod 600)
- * - Cache/history:  $XDG_DATA_HOME/trustdrop/
+ * Cross-platform persistent session, settings, and dashboard cache store for Desktop.
+ * - Windows: `%APPDATA%\TrustDrop\session.json` (tokens DPAPI-sealed) & `%LOCALAPPDATA%\TrustDrop\`
+ * - Linux: `$XDG_CONFIG_HOME/trustdrop/session.json` (`chmod 600`) & `$XDG_DATA_HOME/trustdrop/`
  */
 class TrustDropSessionPrefs(
-    private val configDir: File = resolveXdgDir("XDG_CONFIG_HOME", ".config"),
-    private val dataDir: File = resolveXdgDir("XDG_DATA_HOME", ".local/share"),
+    private val configDir: File = PlatformInfo.configDir(),
+    private val dataDir: File = PlatformInfo.dataDir(),
 ) {
     private val sessionFile = File(configDir, "session.json")
     private val snapshotFile = File(dataDir, "dashboard_snapshot.json")
@@ -78,8 +75,17 @@ class TrustDropSessionPrefs(
         val tmp = File(file.parentFile, "${file.name}.tmp")
         tmp.writeText(obj.toString(2), Charsets.UTF_8)
         if (privateFile) {
-            runCatching {
-                Files.setPosixFilePermissions(tmp.toPath(), PosixFilePermissions.fromString("rw-------"))
+            if (PlatformInfo.isWindows) {
+                runCatching {
+                    tmp.setReadable(false, false)
+                    tmp.setWritable(false, false)
+                    tmp.setReadable(true, true)
+                    tmp.setWritable(true, true)
+                }
+            } else {
+                runCatching {
+                    Files.setPosixFilePermissions(tmp.toPath(), PosixFilePermissions.fromString("rw-------"))
+                }
             }
         }
         if (!tmp.renameTo(file)) {
@@ -87,8 +93,17 @@ class TrustDropSessionPrefs(
             tmp.delete()
         }
         if (privateFile) {
-            runCatching {
-                Files.setPosixFilePermissions(file.toPath(), PosixFilePermissions.fromString("rw-------"))
+            if (PlatformInfo.isWindows) {
+                runCatching {
+                    file.setReadable(false, false)
+                    file.setWritable(false, false)
+                    file.setReadable(true, true)
+                    file.setWritable(true, true)
+                }
+            } else {
+                runCatching {
+                    Files.setPosixFilePermissions(file.toPath(), PosixFilePermissions.fromString("rw-------"))
+                }
             }
         }
     }
@@ -99,13 +114,17 @@ class TrustDropSessionPrefs(
         val theme = ThemeMode.entries.firstOrNull { it.name == themeName } ?: ThemeMode.DARK
         val permName = obj.optString("default_permission", TransferPermission.ASK_EVERY_TIME.name)
         val perm = TransferPermission.entries.firstOrNull { it.name == permName } ?: TransferPermission.ASK_EVERY_TIME
+        val authToken = WindowsDpapiVault.unprotectString(obj.optString("auth_token_dpapi", ""))
+            ?: obj.optString("auth_token", "").ifBlank { null }
+        val refreshToken = WindowsDpapiVault.unprotectString(obj.optString("refresh_token_dpapi", ""))
+            ?: obj.optString("refresh_token", "").ifBlank { null }
         return PersistedSession(
             serverUrl = obj.optString("server_url", PersistedSession.DEFAULT_BACKEND_URL)
                 .trim().ifBlank { PersistedSession.DEFAULT_BACKEND_URL },
             backupServerUrl = obj.optString("backup_server_url", PersistedSession.DEFAULT_BACKUP_BACKEND_URL)
                 .trim().ifBlank { PersistedSession.DEFAULT_BACKUP_BACKEND_URL },
-            authToken = obj.optString("auth_token", "").ifBlank { null },
-            refreshToken = obj.optString("refresh_token", "").ifBlank { null },
+            authToken = authToken,
+            refreshToken = refreshToken,
             userId = obj.optString("user_id", "").ifBlank { null },
             deviceId = obj.optString("device_id", "").ifBlank { null },
             username = obj.optString("username", "").ifBlank { null },
@@ -143,8 +162,8 @@ class TrustDropSessionPrefs(
     ) {
         val obj = readJson(sessionFile)
         obj.put("server_url", serverUrl.trim().trimEnd('/'))
-        if (authToken.isNullOrBlank()) obj.remove("auth_token") else obj.put("auth_token", authToken)
-        if (refreshToken.isNullOrBlank()) obj.remove("refresh_token") else obj.put("refresh_token", refreshToken)
+        writeProtectedToken(obj, "auth_token", "auth_token_dpapi", authToken)
+        writeProtectedToken(obj, "refresh_token", "refresh_token_dpapi", refreshToken)
         if (userId.isNullOrBlank()) obj.remove("user_id") else obj.put("user_id", userId)
         if (deviceId.isNullOrBlank()) obj.remove("device_id") else obj.put("device_id", deviceId)
         if (username.isNullOrBlank()) obj.remove("username") else obj.put("username", username)
@@ -193,13 +212,32 @@ class TrustDropSessionPrefs(
     fun clearAuth() {
         val obj = readJson(sessionFile)
         obj.remove("auth_token")
+        obj.remove("auth_token_dpapi")
         obj.remove("refresh_token")
+        obj.remove("refresh_token_dpapi")
         obj.remove("device_id")
         obj.remove("recovery_key_preview")
         obj.remove("passkey_count")
         obj.remove("linked_google_email")
         writeJson(sessionFile, obj, privateFile = true)
         snapshotFile.delete()
+    }
+
+    private fun writeProtectedToken(
+        obj: JSONObject,
+        plainKey: String,
+        dpapiKey: String,
+        value: String?,
+    ) {
+        obj.remove(plainKey)
+        obj.remove(dpapiKey)
+        if (value.isNullOrBlank()) return
+        val sealed = WindowsDpapiVault.protectString(value)
+        if (sealed != null) {
+            obj.put(dpapiKey, sealed)
+        } else {
+            obj.put(plainKey, value)
+        }
     }
 
     fun saveDashboardSnapshotJson(json: String) = synchronized(lock) {

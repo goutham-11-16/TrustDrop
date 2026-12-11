@@ -31,7 +31,7 @@ import java.util.Collections
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * WebRTC DataChannel transport for Linux Desktop powered by `webrtc-java` (libwebrtc JNI),
+ * WebRTC DataChannel transport for Desktop (Windows & Linux) powered by `webrtc-java` (libwebrtc JNI),
  * interoperable with TrustDrop Android Phone & TV over `/ws` SDP/ICE signaling.
  */
 class WebRtcP2PTransport(
@@ -61,7 +61,7 @@ class WebRtcP2PTransport(
 
     init {
         ensureFactoryInitialized()
-        val factory = sharedFactory ?: throw IllegalStateException("WebRTC PeerConnectionFactory unavailable on Linux")
+        val factory = sharedFactory ?: throw IllegalStateException("WebRTC PeerConnectionFactory unavailable on Desktop")
         val rtcConfig = RTCConfiguration().apply {
             iceServers = buildIceServersList(iceServerSpecs)
             iceTransportPolicy = RTCIceTransportPolicy.ALL

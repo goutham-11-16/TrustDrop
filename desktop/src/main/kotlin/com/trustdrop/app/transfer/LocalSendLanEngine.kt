@@ -1,6 +1,7 @@
 package com.trustdrop.app.transfer
 
 import com.trustdrop.app.data.TransferPath
+import com.trustdrop.app.platform.PlatformInfo
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -87,8 +88,57 @@ data class LanDiscoveredPeer(
 )
 
 object LocalSendLanNetwork {
+    private val VIRTUAL_ADAPTER_TOKENS = listOf(
+        "vethernet",
+        "hyper-v",
+        "wsl",
+        "vmware",
+        "virtualbox",
+        "vbox",
+        "docker",
+        "virbr",
+        "tailscale",
+        "wireguard",
+        "zerotier",
+        "hamachi",
+        "tap-windows",
+        "wintun",
+        "npcap",
+        "bluetooth",
+        "teredo",
+        "isatap",
+    )
+
+    internal fun isVirtualOrTunnelAdapterName(name: String, displayName: String = ""): Boolean {
+        val n = name.trim().lowercase()
+        val d = displayName.trim().lowercase()
+        if (n.startsWith("tun") || n.startsWith("tap") || n.startsWith("ppp") || n.startsWith("dummy")) {
+            return true
+        }
+        return VIRTUAL_ADAPTER_TOKENS.any { token -> n.contains(token) || d.contains(token) }
+    }
+
+    internal fun collectPhysicalMulticastInterfaces(): List<NetworkInterface> {
+        val out = mutableListOf<NetworkInterface>()
+        runCatching {
+            val ifaces = NetworkInterface.getNetworkInterfaces() ?: return@runCatching
+            while (ifaces.hasMoreElements()) {
+                val nif = ifaces.nextElement()
+                if (!nif.isUp || nif.isLoopback || nif.isVirtual) continue
+                if (!nif.supportsMulticast()) continue
+                if (isVirtualOrTunnelAdapterName(nif.name.orEmpty(), nif.displayName.orEmpty())) continue
+                val hasPrivateIpv4 = nif.inetAddresses.asSequence().any { addr ->
+                    addr is Inet4Address && !addr.isLoopbackAddress && !addr.isLinkLocalAddress && !addr.isMulticastAddress
+                }
+                if (hasPrivateIpv4) out.add(nif)
+            }
+        }
+        return out
+    }
+
     /**
-     * Enumerates active private IPv4 addresses on LAN/Wi-Fi/Ethernet interfaces.
+     * Enumerates active private IPv4 addresses on physical LAN/Wi-Fi/Ethernet interfaces,
+     * excluding Windows virtual switches (Hyper-V/WSL), VPN tunnels, and loopback adapters.
      */
     fun collectLocalLanIpv4s(): List<String> {
         val primary = mutableListOf<String>()
@@ -99,14 +149,18 @@ object LocalSendLanNetwork {
                 val iface = ifaces.nextElement()
                 if (!iface.isUp || iface.isLoopback || iface.isVirtual) continue
                 val name = iface.name.orEmpty().lowercase()
-                if (name.startsWith("tun") || name.startsWith("ppp") || name.startsWith("dummy")) continue
+                val display = iface.displayName.orEmpty().lowercase()
+                if (isVirtualOrTunnelAdapterName(name, display)) continue
                 val addrs = iface.inetAddresses
                 while (addrs.hasMoreElements()) {
                     val addr = addrs.nextElement()
                     if (addr is Inet4Address && !addr.isLoopbackAddress && !addr.isLinkLocalAddress && !addr.isMulticastAddress) {
                         val host = addr.hostAddress?.trim().orEmpty()
                         if (host.isNotBlank()) {
-                            if (addr.isSiteLocalAddress || name.startsWith("wlan") || name.startsWith("eth") || name.startsWith("ap")) {
+                            val isPhysicalLan = addr.isSiteLocalAddress ||
+                                name.startsWith("wlan") || name.startsWith("eth") || name.startsWith("en") ||
+                                display.contains("wi-fi") || display.contains("wifi") || display.contains("ethernet")
+                            if (isPhysicalLan) {
                                 primary.add(host)
                             } else {
                                 secondary.add(host)
@@ -244,12 +298,9 @@ class LocalSendLanDiscovery(
                         timeToLive = 2
                         runCatching { joinGroup(groupAddr) }
                         runCatching {
-                            val ifaces = NetworkInterface.getNetworkInterfaces()
-                            while (ifaces != null && ifaces.hasMoreElements()) {
-                                val nif = ifaces.nextElement()
-                                if (nif.isUp && !nif.isLoopback && nif.supportsMulticast()) {
-                                    runCatching { joinGroup(InetSocketAddress(groupAddr, multicastPort), nif) }
-                                }
+                            val ifaces = LocalSendLanNetwork.collectPhysicalMulticastInterfaces()
+                            ifaces.forEach { nif ->
+                                runCatching { joinGroup(InetSocketAddress(groupAddr, multicastPort), nif) }
                             }
                         }
                     }
@@ -368,6 +419,20 @@ class LocalSendLanDiscovery(
         runCatching {
             val sock = multicastSocket ?: return
             sock.send(DatagramPacket(payload, payload.size, targetAddr, targetPort))
+        }
+        if (PlatformInfo.isWindows && targetAddr.isMulticastAddress) {
+            val nifs = LocalSendLanNetwork.collectPhysicalMulticastInterfaces()
+            if (nifs.size > 1) {
+                nifs.forEach { nif ->
+                    runCatching {
+                        MulticastSocket().use { ms ->
+                            ms.timeToLive = 2
+                            ms.networkInterface = nif
+                            ms.send(DatagramPacket(payload, payload.size, targetAddr, targetPort))
+                        }
+                    }
+                }
+            }
         }
     }
 

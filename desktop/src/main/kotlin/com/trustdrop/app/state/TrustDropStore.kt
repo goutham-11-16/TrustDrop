@@ -4,16 +4,17 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import com.trustdrop.app.auth.LinuxBrowserGoogleAuth
+import com.trustdrop.app.auth.DesktopBrowserGoogleAuth
 import com.trustdrop.app.crypto.DeviceKeyManager
 import com.trustdrop.app.data.*
 import com.trustdrop.app.network.ApiException
 import com.trustdrop.app.network.AuthResult
 import com.trustdrop.app.network.IceServerSpec
 import com.trustdrop.app.network.TrustDropApiClient
-import com.trustdrop.app.notifications.LinuxDesktopNotifier
-import com.trustdrop.app.platform.LinuxAutostart
-import com.trustdrop.app.platform.LinuxFilePicker
+import com.trustdrop.app.notifications.DesktopNotifier
+import com.trustdrop.app.platform.DesktopAutostart
+import com.trustdrop.app.platform.DesktopFilePicker
+import com.trustdrop.app.platform.PlatformInfo
 import java.net.InetAddress
 import java.net.URLDecoder
 import java.nio.file.Files
@@ -135,7 +136,7 @@ class TrustDropStore(
             saveDirectoryPath = initialPersisted.saveDirectoryPath,
             alwaysReadyEnabled = initialPersisted.alwaysReadyEnabled,
             minimizeToTrayOnClose = initialPersisted.minimizeToTrayOnClose,
-            launchOnLogin = initialPersisted.launchOnLogin || LinuxAutostart.isEnabled(),
+            launchOnLogin = initialPersisted.launchOnLogin || DesktopAutostart.isEnabled(),
             backendUrl = initialPersisted.serverUrl,
             backupBackendUrl = initialPersisted.backupServerUrl,
         ),
@@ -2031,7 +2032,7 @@ class TrustDropStore(
     }
 
     private fun uniqueDestinationFile(dir: File, rawName: String): File {
-        val safe = rawName.replace(Regex("[/\\\u0000]"), "_").ifBlank { "received_file.bin" }
+        val safe = PlatformInfo.sanitizeFileName(rawName)
         var candidate = File(dir, safe)
         if (!candidate.exists()) return candidate
         val stem = safe.substringBeforeLast('.', safe)
@@ -2052,7 +2053,7 @@ class TrustDropStore(
                 return@launch
             }
             val opened = withContext(Dispatchers.IO) {
-                LinuxDesktopNotifier.openFileWithDefaultApp(resolved.absolutePath)
+                DesktopNotifier.openFileWithDefaultApp(resolved.absolutePath)
             }
             if (!opened) {
                 showError("No installed app can open ${item.fileName}")
@@ -2065,8 +2066,9 @@ class TrustDropStore(
             val resolved = withContext(Dispatchers.IO) { resolveHistoryFile(item) }
             val folder = resolved?.parentFile ?: resolveSaveDirectory()
             if (!folder.exists()) folder.mkdirs()
+            val targetPath = resolved?.absolutePath ?: folder.absolutePath
             withContext(Dispatchers.IO) {
-                LinuxDesktopNotifier.openFileWithDefaultApp(folder.absolutePath)
+                DesktopNotifier.revealInFileManager(targetPath)
             }
         }
     }
@@ -2074,7 +2076,7 @@ class TrustDropStore(
     fun openDownloadDirectory() {
         val dir = resolveSaveDirectory().apply { mkdirs() }
         scope.launch(Dispatchers.IO) {
-            LinuxDesktopNotifier.openFileWithDefaultApp(dir.absolutePath)
+            DesktopNotifier.openFileWithDefaultApp(dir.absolutePath)
         }
     }
 
@@ -2224,7 +2226,7 @@ class TrustDropStore(
     fun currentSaveLocationDisplay(): String = resolveSaveDirectory().absolutePath
 
     fun setLaunchOnLogin(enabled: Boolean) {
-        val ok = LinuxAutostart.setEnabled(enabled)
+        val ok = DesktopAutostart.setEnabled(enabled)
         updateSettings { it.copy(launchOnLogin = enabled && ok) }
         if (ok) {
             showMessage(
@@ -2232,7 +2234,10 @@ class TrustDropStore(
                 else "Removed TrustDrop from login autostart",
             )
         } else {
-            showError("Could not update ~/.config/autostart/trustdrop.desktop")
+            showError(
+                if (PlatformInfo.isWindows) "Could not update Windows Startup registry entry"
+                else "Could not update ~/.config/autostart/trustdrop.desktop",
+            )
         }
     }
 
@@ -2721,13 +2726,13 @@ class TrustDropStore(
     }
 
     fun pickFilesFromPaths(files: List<File>): List<PickedFileItem> {
-        return LinuxFilePicker.toPickedFileItems(files)
+        return DesktopFilePicker.toPickedFileItems(files)
     }
 
     fun stageSharedFiles(files: List<File>) {
         if (files.isEmpty()) return
         scope.launch {
-            val staged = withContext(Dispatchers.IO) { LinuxFilePicker.toPickedFileItems(files) }
+            val staged = withContext(Dispatchers.IO) { DesktopFilePicker.toPickedFileItems(files) }
             if (staged.isNotEmpty()) {
                 pendingSharedFiles = staged
                 pendingQuickSendFromShare = true
@@ -3717,7 +3722,7 @@ class TrustDropStore(
     ) {
         if (!settings.notificationsEnabled) return
         scope.launch(Dispatchers.IO) {
-            LinuxDesktopNotifier.notify(
+            DesktopNotifier.notify(
                 title = title,
                 body = body,
                 urgency = if (isError) "critical" else "normal",
@@ -3875,7 +3880,7 @@ class TrustDropStore(
             )
             if (settings.notificationsEnabled) {
                 scope.launch(Dispatchers.IO) {
-                    LinuxDesktopNotifier.notify(
+                    DesktopNotifier.notify(
                         title = "Incoming file from $fromDisplay",
                         body = "$fileName (${req.fileSizeLabel}) from $fromDeviceName",
                         urgency = "normal",
@@ -4188,7 +4193,7 @@ class TrustDropStore(
             restoreError = null
             restoreRealtimePrimaryIfStuckOnVercel()
             showMessage("Opening your default browser for Google Sign-In…")
-            val googleRes = LinuxBrowserGoogleAuth.signInViaDefaultBrowser(mode = "signin")
+            val googleRes = DesktopBrowserGoogleAuth.signInViaDefaultBrowser(mode = "signin")
             val gs = googleRes.getOrElse { err ->
                 restoreBusy = false
                 onboardingRegistering = false
@@ -4256,7 +4261,7 @@ class TrustDropStore(
             restoreError = null
             showMessage("Opening your default browser to link your Google account…")
             runCatching {
-                val gs = LinuxBrowserGoogleAuth.signInViaDefaultBrowser(mode = "link").getOrThrow()
+                val gs = DesktopBrowserGoogleAuth.signInViaDefaultBrowser(mode = "link").getOrThrow()
                 executeAuthed { tok ->
                     api.linkGoogleAccount(settings.backendUrl, tok, gs.idToken, mergeExisting = true)
                 }
@@ -4328,13 +4333,9 @@ class TrustDropStore(
     }
 
     companion object {
-        fun resolveLinuxDeviceName(): String {
-            val host = runCatching { InetAddress.getLocalHost().hostName }.getOrNull()
-                ?.substringBefore('.')
-                ?.trim()
-                ?.takeIf { it.isNotBlank() && it != "localhost" }
-            return host?.let { "$it (Linux)" } ?: "My Linux PC"
-        }
+        fun resolveDesktopDeviceName(): String = PlatformInfo.defaultDeviceName()
+
+        fun resolveLinuxDeviceName(): String = resolveDesktopDeviceName()
         private val Adjectives = listOf("swift", "blue", "silent", "lunar", "bright", "crisp", "amber", "nordic")
         private val Nouns = listOf("fox", "falcon", "tiger", "otter", "lynx", "raven", "cedar", "comet")
 

@@ -1,7 +1,7 @@
 package com.trustdrop.app.crypto
 
 import com.google.crypto.tink.subtle.Ed25519Sign
-import com.trustdrop.app.data.TrustDropSessionPrefs
+import com.trustdrop.app.platform.PlatformInfo
 import org.json.JSONObject
 import java.io.File
 import java.nio.charset.StandardCharsets
@@ -13,13 +13,14 @@ import java.util.Base64
 import java.util.concurrent.TimeUnit
 
 /**
- * Manages this Linux device's Ed25519 cryptographic identity keypair.
- * Stores the private seed in the desktop Secret Service (GNOME Keyring / KWallet via `secret-tool`)
- * when available, with a strict `0600` keyfile fallback under `$XDG_DATA_HOME/trustdrop/` for
- * headless or minimal window manager environments.
+ * Manages this Desktop device's Ed25519 cryptographic identity keypair.
+ * - On Windows: protects the private seed using Windows DPAPI (`CryptProtectData`),
+ *   scoped to the current Windows user, under `%LOCALAPPDATA%\TrustDrop\device_identity.json`.
+ * - On Linux: stores the private seed in the desktop Secret Service (`secret-tool`)
+ *   when available, with a strict `0600` keyfile fallback under `$XDG_DATA_HOME/trustdrop/`.
  */
 class DeviceKeyManager(
-    dataDir: File = TrustDropSessionPrefs.resolveXdgDir("XDG_DATA_HOME", ".local/share"),
+    dataDir: File = PlatformInfo.dataDir(),
 ) {
     private val keyFile = File(dataDir, "device_identity.json")
     private var inMemoryPub: ByteArray? = null
@@ -61,18 +62,23 @@ class DeviceKeyManager(
                 val pubB64 = obj.optString("pub", "")
                 if (pubB64.isNotBlank()) {
                     val pub = Base64.getDecoder().decode(pubB64)
-                    val privB64 = if (obj.optBoolean("inKeyring", false)) {
-                        lookupFromSecretTool() ?: obj.optString("priv", "")
-                    } else {
-                        obj.optString("priv", "")
-                    }
-                    if (privB64.isNotBlank()) {
-                        val priv = Base64.getDecoder().decode(privB64)
-                        if (pub.size == 32 && priv.size >= 32) {
-                            inMemoryPub = pub
-                            inMemoryPriv = priv
-                            return pub to priv
+                    val priv: ByteArray? = when {
+                        obj.optBoolean("inDpapi", false) -> {
+                            WindowsDpapiVault.unprotectFromBase64(obj.optString("privDpapi", ""))
+                                ?: obj.optString("priv", "").takeIf { it.isNotBlank() }?.let { Base64.getDecoder().decode(it) }
                         }
+                        obj.optBoolean("inKeyring", false) -> {
+                            val b64 = lookupFromSecretTool() ?: obj.optString("priv", "")
+                            b64.takeIf { it.isNotBlank() }?.let { Base64.getDecoder().decode(it) }
+                        }
+                        else -> {
+                            obj.optString("priv", "").takeIf { it.isNotBlank() }?.let { Base64.getDecoder().decode(it) }
+                        }
+                    }
+                    if (priv != null && pub.size == 32 && priv.size >= 32) {
+                        inMemoryPub = pub
+                        inMemoryPriv = priv
+                        return pub to priv
                     }
                 }
             }
@@ -84,32 +90,50 @@ class DeviceKeyManager(
         val pubB64 = Base64.getEncoder().encodeToString(pub)
         val privB64 = Base64.getEncoder().encodeToString(priv)
 
-        val storedInKeyring = storeInSecretTool(privB64)
         keyFile.parentFile?.mkdirs()
-        val obj = JSONObject()
-            .put("pub", pubB64)
-            .put("inKeyring", storedInKeyring)
-        // Always persist private key sealed with 0600 permissions as fallback if keyring locks/restarts
-        if (!storedInKeyring) {
-            obj.put("priv", privB64)
+        val obj = JSONObject().put("pub", pubB64)
+
+        if (PlatformInfo.isWindows) {
+            val dpapiBlob = WindowsDpapiVault.protectToBase64(priv)
+            if (dpapiBlob != null) {
+                obj.put("inDpapi", true).put("privDpapi", dpapiBlob)
+            } else {
+                obj.put("inDpapi", false).put("priv", privB64)
+            }
         } else {
-            // Keep encrypted/backup copy? Only keyring if secret-tool succeeded, or test lookup first
-            if (lookupFromSecretTool() == null) {
+            val storedInKeyring = storeInSecretTool(privB64)
+            obj.put("inKeyring", storedInKeyring)
+            if (!storedInKeyring || lookupFromSecretTool() == null) {
                 obj.put("inKeyring", false)
                 obj.put("priv", privB64)
             }
         }
+
         keyFile.writeText(obj.toString(2), Charsets.UTF_8)
-        runCatching {
-            Files.setPosixFilePermissions(keyFile.toPath(), PosixFilePermissions.fromString("rw-------"))
-        }
+        applyPrivatePermissions(keyFile)
 
         inMemoryPub = pub
         inMemoryPriv = priv
         return pub to priv
     }
 
+    private fun applyPrivatePermissions(file: File) {
+        if (PlatformInfo.isWindows) {
+            runCatching {
+                file.setReadable(false, false)
+                file.setWritable(false, false)
+                file.setReadable(true, true)
+                file.setWritable(true, true)
+            }
+        } else {
+            runCatching {
+                Files.setPosixFilePermissions(file.toPath(), PosixFilePermissions.fromString("rw-------"))
+            }
+        }
+    }
+
     private fun storeInSecretTool(privB64: String): Boolean {
+        if (!PlatformInfo.isLinux) return false
         return runCatching {
             val proc = ProcessBuilder(
                 "secret-tool",
@@ -126,6 +150,7 @@ class DeviceKeyManager(
     }
 
     private fun lookupFromSecretTool(): String? {
+        if (!PlatformInfo.isLinux) return null
         return runCatching {
             val proc = ProcessBuilder(
                 "secret-tool",

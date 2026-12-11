@@ -98,7 +98,7 @@
 </head>
 <body>
   <div class="card">
-    <span class="badge">TrustDrop Desktop · Linux</span>
+    <span class="badge" id="platformBadge">TrustDrop Desktop</span>
     <h1 id="title">Continue with Google</h1>
     <p id="subtitle">
       Sign in with the same Google account used on your Android phone so your devices
@@ -146,8 +146,17 @@
     const port = Number(params.get("port") || "0");
     const state = (params.get("state") || "").trim();
     const mode = params.get("mode") || "signin";
+    const osName = (params.get("os") || "").trim().toLowerCase();
     const statusEl = document.getElementById("status");
     const btn = document.getElementById("googleBtn");
+    const badgeEl = document.getElementById("platformBadge");
+    if (badgeEl) {
+      badgeEl.textContent = osName === "windows"
+        ? "TrustDrop Desktop · Windows"
+        : osName === "linux"
+          ? "TrustDrop Desktop · Linux"
+          : "TrustDrop Desktop";
+    }
 
     if (mode === "link") {
       document.getElementById("title").textContent = "Link Google Account";
@@ -160,7 +169,7 @@
 
     if (!port || port < 1024 || port > 65535 || !state) {
       btn.disabled = true;
-      setStatus("Missing desktop callback parameters. Please launch Google Sign-In from the TrustDrop Linux app.", "err");
+      setStatus("Missing desktop callback parameters. Please launch Google Sign-In from the TrustDrop Desktop app.", "err");
     } else {
       sessionStorage.setItem("td_port", String(port));
       sessionStorage.setItem("td_state", state);

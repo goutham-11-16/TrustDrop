@@ -53,7 +53,7 @@ import com.google.zxing.common.BitMatrix
 import com.google.zxing.common.HybridBinarizer
 import com.google.zxing.qrcode.QRCodeWriter
 import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
-import com.trustdrop.app.platform.LinuxFilePicker
+import com.trustdrop.app.platform.DesktopFilePicker
 import com.trustdrop.app.ui.theme.TrustDropColors
 import org.jetbrains.skia.Bitmap
 import org.jetbrains.skia.ColorAlphaType
@@ -207,7 +207,7 @@ fun QrScannerPanel(
             label = "Scan QR from Image File",
             onClick = {
                 imageError = null
-                val picked = LinuxFilePicker.pickSingleFile(title = "Select QR Code Image")
+                val picked = DesktopFilePicker.pickSingleFile(title = "Select QR Code Image")
                 if (picked != null) {
                     val decoded = decodeQrFromImageFile(picked)
                     if (decoded != null) {

@@ -76,6 +76,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
+import com.trustdrop.app.platform.PlatformInfo
 import java.net.URLDecoder
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.font.FontWeight
@@ -526,7 +527,7 @@ private fun ColumnScope.DeviceStep(
     OnboardingCapsuleField(
         value = deviceName,
         onValueChange = onDeviceNameChange,
-        hint = "My Linux PC",
+        hint = "My ${PlatformInfo.osLabel} PC",
         onDone = onFinish,
     )
 
@@ -554,7 +555,7 @@ private fun ColumnScope.OnboardingPasskeyStep(
     OnboardingTitle("Sync & Recovery.")
     Spacer(Modifier.height(10.dp))
     Text(
-        text = "Link your Google account in your default browser so your Phone and Linux devices automatically belong to the same trusted TrustDrop account, or keep your Recovery Key safe.",
+        text = "Link your Google account in your default browser so your Phone and ${PlatformInfo.osLabel} devices automatically belong to the same trusted TrustDrop account, or keep your Recovery Key safe.",
         style = MaterialTheme.typography.bodyLarge,
         color = Color.White.copy(alpha = 0.80f),
     )
@@ -928,7 +929,7 @@ private fun ColumnScope.RestoreStep(
             OnboardingCapsuleField(
                 value = deviceNameInput,
                 onValueChange = { deviceNameInput = it.take(36) },
-                hint = "My Linux PC",
+                hint = "My ${PlatformInfo.osLabel} PC",
                 onDone = {
                     store?.recoverAccountWithKey(handleInput, recoveryKeyInput, deviceNameInput)
                 },
@@ -1010,7 +1011,7 @@ private fun ColumnScope.RestoreStep(
             OnboardingCapsuleField(
                 value = deviceNameInput,
                 onValueChange = { deviceNameInput = it.take(36) },
-                hint = "My Linux PC",
+                hint = "My ${PlatformInfo.osLabel} PC",
                 onDone = {
                     store?.signInWithGoogle(deviceName = deviceNameInput)
                 },

@@ -1,6 +1,6 @@
 package com.trustdrop.app.ui.screens
 
-import com.trustdrop.app.platform.LinuxFilePicker
+import com.trustdrop.app.platform.DesktopFilePicker
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.background
@@ -87,7 +87,7 @@ fun QuickTransferScreen(
 
 
     val launchFilePicker: () -> Unit = {
-        val pickedFiles = LinuxFilePicker.pickMultipleFiles("Select Files for Quick Drop")
+        val pickedFiles = DesktopFilePicker.pickMultipleFiles("Select Files for Quick Drop")
         if (pickedFiles.isNotEmpty()) {
             val picked = store.pickFilesFromPaths(pickedFiles)
             if (picked.isNotEmpty()) {

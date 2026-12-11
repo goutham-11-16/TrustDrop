@@ -58,13 +58,17 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Notification
 import androidx.compose.ui.window.Tray
 import androidx.compose.ui.window.Window
 import androidx.compose.ui.window.application
 import androidx.compose.ui.window.rememberTrayState
 import androidx.compose.ui.window.rememberWindowState
 import com.trustdrop.app.data.ContactStatus
-import com.trustdrop.app.platform.LinuxFilePicker
+import com.trustdrop.app.notifications.DesktopNotifier
+import com.trustdrop.app.platform.DesktopFilePicker
+import com.trustdrop.app.platform.PlatformInfo
+import com.trustdrop.app.platform.SingleInstanceLock
 import com.trustdrop.app.state.TrustDropStore
 import com.trustdrop.app.ui.components.BottomFadeScrim
 import com.trustdrop.app.ui.components.BottomTab
@@ -132,8 +136,26 @@ sealed interface AppRoute {
 }
 
 fun main(args: Array<String>) {
-    val wmClass = configureLinuxWindowClassAndIcons()
-    ensureLocalDesktopIntegration(wmClass)
+    if (PlatformInfo.isLinux) {
+        val wmClass = configureLinuxWindowClassAndIcons()
+        ensureLocalDesktopIntegration(wmClass)
+    } else {
+        configureTaskbarIcon()
+    }
+
+    val externalActivatedFiles = java.util.concurrent.ConcurrentLinkedQueue<List<File>>()
+    val externalFocusTrigger = java.util.concurrent.atomic.AtomicInteger(0)
+    val instanceLock = SingleInstanceLock()
+    val isPrimary = instanceLock.acquireOrForward(args) { forwardedArgs ->
+        val files = forwardedArgs.filter { !it.startsWith("--") }.map { File(it) }.filter { it.exists() }
+        if (files.isNotEmpty()) {
+            externalActivatedFiles.add(files)
+        }
+        externalFocusTrigger.incrementAndGet()
+    }
+    if (!isPrimary) {
+        return
+    }
 
     application {
         val startMinimized = args.any { it == "--minimized" }
@@ -146,6 +168,13 @@ fun main(args: Array<String>) {
         val windowState = rememberWindowState(size = DpSize(560.dp, 860.dp))
         val appIcon = painterResource("icon.png")
 
+        DisposableEffect(Unit) {
+            onDispose {
+                DesktopNotifier.setTrayNotificationHandler(null)
+                instanceLock.close()
+            }
+        }
+
         LaunchedEffect(cliFiles) {
             if (cliFiles.isNotEmpty()) {
                 store.stageSharedFiles(cliFiles)
@@ -153,8 +182,42 @@ fun main(args: Array<String>) {
             }
         }
 
+        LaunchedEffect(Unit) {
+            var lastHandled = 0
+            while (true) {
+                val cur = externalFocusTrigger.get()
+                if (cur != lastHandled) {
+                    lastHandled = cur
+                    isWindowVisible = true
+                    store.onAppResumed()
+                }
+                while (true) {
+                    val batch = externalActivatedFiles.poll() ?: break
+                    if (batch.isNotEmpty()) {
+                        store.stageSharedFiles(batch)
+                        isWindowVisible = true
+                    }
+                }
+                delay(250L)
+            }
+        }
+
         if (traySupported) {
             val trayState = rememberTrayState()
+            DisposableEffect(trayState) {
+                DesktopNotifier.setTrayNotificationHandler { title, body, isError ->
+                    trayState.sendNotification(
+                        Notification(
+                            title = title,
+                            message = body,
+                            type = if (isError) Notification.Type.Error else Notification.Type.Info,
+                        ),
+                    )
+                }
+                onDispose {
+                    DesktopNotifier.setTrayNotificationHandler(null)
+                }
+            }
             Tray(
                 state = trayState,
                 icon = appIcon,
@@ -170,7 +233,7 @@ fun main(args: Array<String>) {
                     }
                     Item("Quick Send Files…") {
                         isWindowVisible = true
-                        val picked = LinuxFilePicker.pickMultipleFiles("Select Files for Quick Drop")
+                        val picked = DesktopFilePicker.pickMultipleFiles("Select Files for Quick Drop")
                         if (picked.isNotEmpty()) {
                             store.stageSharedFiles(picked)
                         }
@@ -199,7 +262,7 @@ fun main(args: Array<String>) {
             title = "TrustDrop",
             icon = appIcon,
         ) {
-            // Attach explicit AWT window icon + OS Drag & Drop onto the desktop window
+            // Attach explicit AWT window icon + OS Drag & Drop onto the desktop window so dropped files stage into Quick Send
             DisposableEffect(window) {
                 runCatching {
                     val img = Thread.currentThread().contextClassLoader
@@ -242,18 +305,7 @@ fun main(args: Array<String>) {
     }
 }
 
-private fun configureLinuxWindowClassAndIcons(): String {
-    var wmClass = "com-trustdrop-app-MainKt"
-    runCatching {
-        val toolkit = Toolkit.getDefaultToolkit()
-        val xToolkitClass = Class.forName("sun.awt.X11.XToolkit")
-        if (xToolkitClass.isInstance(toolkit)) {
-            val field = xToolkitClass.getDeclaredField("awtAppClassName")
-            field.isAccessible = true
-            field.set(null, "TrustDrop")
-            wmClass = "TrustDrop"
-        }
-    }
+private fun configureTaskbarIcon() {
     runCatching {
         if (Taskbar.isTaskbarSupported()) {
             val tb = Taskbar.getTaskbar()
@@ -267,6 +319,21 @@ private fun configureLinuxWindowClassAndIcons(): String {
             }
         }
     }
+}
+
+private fun configureLinuxWindowClassAndIcons(): String {
+    var wmClass = "com-trustdrop-app-MainKt"
+    runCatching {
+        val toolkit = Toolkit.getDefaultToolkit()
+        val xToolkitClass = Class.forName("sun.awt.X11.XToolkit")
+        if (xToolkitClass.isInstance(toolkit)) {
+            val field = xToolkitClass.getDeclaredField("awtAppClassName")
+            field.isAccessible = true
+            field.set(null, "TrustDrop")
+            wmClass = "TrustDrop"
+        }
+    }
+    configureTaskbarIcon()
     return wmClass
 }
 
@@ -294,7 +361,7 @@ private fun ensureLocalDesktopIntegration(wmClass: String) {
             [Desktop Entry]
             Type=Application
             Name=TrustDrop
-            Comment=Trusted cross-device file sharing for Phone, Android TV & Linux
+            Comment=Trusted cross-device file sharing for Phone, Android TV, Windows & Linux
             Exec=$quotedExec %U
             Icon=${iconFile.absolutePath}
             Terminal=false
@@ -314,7 +381,7 @@ fun TrustDropRoot(store: TrustDropStore) {
             OnboardingScreen(
                 initialUsername = store.userProfile.username,
                 initialDisplayName = store.userProfile.displayName,
-                initialDeviceName = currentDevice?.name ?: TrustDropStore.resolveLinuxDeviceName(),
+                initialDeviceName = currentDevice?.name ?: TrustDropStore.resolveDesktopDeviceName(),
                 permanentUserId = store.userProfile.userId,
                 initialBackendUrl = store.settings.backendUrl,
                 onBackendUrlChange = store::updateBackendUrl,
