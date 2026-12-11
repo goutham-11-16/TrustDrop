@@ -4,7 +4,7 @@ import { formatPublicKeyFingerprint, issueSessionTokens, newId } from '../securi
 
 const createDeviceSchema = z.object({
   deviceName: z.string().min(1).max(80),
-  deviceType: z.enum(['PHONE', 'ANDROID_TV', 'DESKTOP']),
+  deviceType: z.enum(['PHONE', 'ANDROID_TV', 'DESKTOP', 'WEB']),
   publicKey: z.string().min(16),
 });
 

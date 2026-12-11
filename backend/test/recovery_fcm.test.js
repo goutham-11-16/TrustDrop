@@ -878,3 +878,174 @@ test('Skipped Google Sign-In maps/merges temporary account data into existing Go
     await backend.close();
   }
 });
+
+test('Multi-device Google link and merge notifies and migrates all other connected devices cleanly', async () => {
+  const tokenMap = new Map([
+    ['tok_existing_multi', { googleSub: 'sub_multi_1', firebaseUid: 'fb_multi_1', email: 'multi@gmail.com', name: 'Multi User' }],
+    ['tok_fresh_multi', { googleSub: 'sub_fresh_2', firebaseUid: 'fb_fresh_2', email: 'freshmulti@gmail.com', name: 'Fresh Multi' }],
+  ]);
+
+  const backend = await createTrustDropBackend({
+    nodeEnv: 'test',
+    databaseUrl: '',
+    sqlitePath: ':memory:',
+    disableRateLimit: true,
+    googleTokenVerifier: async (tok) => {
+      const hit = tokenMap.get(tok);
+      if (!hit) throw new Error('bad test google token');
+      return hit;
+    },
+  });
+
+  const port = await backend.listen(0);
+  const baseUrl = `http://127.0.0.1:${port}/api/v1`;
+  const wsUrl = `ws://127.0.0.1:${port}/ws`;
+
+  try {
+    // 1. Existing Google account (@multi_owner) with 1 initial phone
+    const gExisting = await api(baseUrl, '/auth/google', {
+      method: 'POST',
+      body: {
+        idToken: 'tok_existing_multi',
+        deviceName: 'Primary Google Phone',
+        deviceType: 'PHONE',
+        publicKey: genEdKey(),
+      },
+    });
+    assert.equal(gExisting.status, 201);
+
+    // 2. User skips Google on Phone A (@temp_multi) and pairs/adds Phone B + TV on that temporary account
+    const tempPhoneA = await api(baseUrl, '/auth/register', {
+      method: 'POST',
+      body: {
+        username: '@temp_multi',
+        displayName: 'Temp Multi',
+        deviceName: 'Temp Phone A',
+        deviceType: 'PHONE',
+        publicKey: genEdKey(),
+      },
+    });
+    assert.equal(tempPhoneA.status, 201);
+
+    const tempPhoneB = await api(baseUrl, '/devices', {
+      method: 'POST',
+      token: tempPhoneA.data.token,
+      body: {
+        deviceName: 'Temp Phone B',
+        deviceType: 'PHONE',
+        publicKey: genEdKey(),
+      },
+    });
+    assert.equal(tempPhoneB.status, 201);
+
+    // Connect Phone B's WebSocket on the temporary account
+    const phoneBEvents = [];
+    let phoneBCloseCode = null;
+    await new Promise((resolve, reject) => {
+      const ws = new WebSocket(wsUrl, {
+        headers: { Authorization: `Bearer ${tempPhoneB.data.token}` },
+      });
+      const timer = setTimeout(() => reject(new Error('Phone B WS ready timeout')), 5000);
+      ws.on('message', (buf) => {
+        const msg = JSON.parse(buf.toString());
+        phoneBEvents.push(msg);
+        if (msg.type === 'session:ready') {
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+      ws.on('close', (code) => {
+        phoneBCloseCode = code;
+      });
+      ws.on('error', reject);
+    });
+
+    // 3. Phone A links existing Google account (`mergeExisting: true`)
+    const mergeRes = await api(baseUrl, '/auth/google/link', {
+      method: 'POST',
+      token: tempPhoneA.data.token,
+      body: { idToken: 'tok_existing_multi', mergeExisting: true },
+    });
+    assert.equal(mergeRes.status, 200);
+    assert.equal(mergeRes.data.merged, true);
+
+    // Wait briefly for close frame delivery to Phone B
+    await new Promise((r) => setTimeout(r, 80));
+    const migratedFrame = phoneBEvents.find((e) => e.type === 'session:migrated');
+    const revokedFrame = phoneBEvents.find((e) => e.type === 'session:revoked');
+    assert.ok(migratedFrame, 'Phone B should receive session:migrated');
+    assert.equal(revokedFrame, undefined, 'Phone B must NOT receive session:revoked');
+    assert.equal(migratedFrame.targetUserId, gExisting.data.user.userId);
+    assert.equal(migratedFrame.googleEmail, 'multi@gmail.com');
+    assert.equal(phoneBCloseCode, 4002);
+
+    // Phone B refreshes with its existing refresh token -> seamlessly gets migrated into gExisting!
+    const phoneBRefresh = await api(baseUrl, '/auth/refresh', {
+      method: 'POST',
+      body: { refreshToken: tempPhoneB.data.refreshToken },
+    });
+    assert.equal(phoneBRefresh.status, 200);
+
+    const phoneBMe = await api(baseUrl, '/auth/me', { token: phoneBRefresh.data.token });
+    assert.equal(phoneBMe.status, 200);
+    assert.equal(phoneBMe.data.user.userId, gExisting.data.user.userId);
+    assert.equal(phoneBMe.data.devices.length, 3);
+
+    const phoneBRecovery = await api(baseUrl, '/auth/recovery-status', { token: phoneBRefresh.data.token });
+    assert.equal(phoneBRecovery.status, 200);
+    assert.equal(phoneBRecovery.data.googleEmail, 'multi@gmail.com');
+
+    // 4. Fresh-Gmail link on a multi-device account broadcasts live profile:updated to Phone 2
+    const freshA = await api(baseUrl, '/auth/register', {
+      method: 'POST',
+      body: {
+        username: '@fresh_multi_a',
+        displayName: 'Fresh A',
+        deviceName: 'Fresh Phone A',
+        deviceType: 'PHONE',
+        publicKey: genEdKey(),
+      },
+    });
+    const freshB = await api(baseUrl, '/devices', {
+      method: 'POST',
+      token: freshA.data.token,
+      body: {
+        deviceName: 'Fresh Phone B',
+        deviceType: 'PHONE',
+        publicKey: genEdKey(),
+      },
+    });
+    const freshBEvents = [];
+    const freshWs = await new Promise((resolve, reject) => {
+      const ws = new WebSocket(wsUrl, {
+        headers: { Authorization: `Bearer ${freshB.data.token}` },
+      });
+      ws.on('message', (buf) => {
+        const msg = JSON.parse(buf.toString());
+        freshBEvents.push(msg);
+        if (msg.type === 'session:ready') resolve(ws);
+      });
+      ws.on('error', reject);
+    });
+
+    const freshLink = await api(baseUrl, '/auth/google/link', {
+      method: 'POST',
+      token: freshA.data.token,
+      body: { idToken: 'tok_fresh_multi', mergeExisting: true },
+    });
+    assert.equal(freshLink.status, 200);
+    assert.equal(freshLink.data.merged, false);
+
+    await new Promise((r) => setTimeout(r, 80));
+    freshWs.close();
+    const profUpd = freshBEvents.find((e) => e.type === 'profile:updated');
+    assert.ok(profUpd, 'Phone B should receive profile:updated broadcast');
+    assert.equal(profUpd.googleEmail, 'freshmulti@gmail.com');
+
+    const freshBRec = await api(baseUrl, '/auth/recovery-status', { token: freshB.data.token });
+    assert.equal(freshBRec.status, 200);
+    assert.equal(freshBRec.data.googleEmail, 'freshmulti@gmail.com');
+  } finally {
+    await backend.close();
+  }
+});
