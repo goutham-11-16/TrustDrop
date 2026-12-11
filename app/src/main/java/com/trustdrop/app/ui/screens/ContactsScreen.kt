@@ -187,7 +187,11 @@ fun ContactsScreen(
 
         item {
             Spacer(Modifier.height(16.dp))
-            SectionHeader(title = "Trusted People & Devices")
+            SectionHeader(
+                title = "Trusted People & Devices",
+                actionLabel = "Send Request",
+                onAction = onOpenAddContact,
+            )
             PillSegmentedControl(
                 options = filters,
                 selectedIndex = filterIndex,
@@ -206,7 +210,7 @@ fun ContactsScreen(
                 EmptyStateCard(
                     icon = Icons.Rounded.Devices,
                     title = "No devices in this view",
-                    description = "Add trusted contacts via QR code, username search, or invite link.",
+                    description = "Tap Send Request above to add trusted friends via @username, invite code, or QR.",
                 )
             }
         } else {

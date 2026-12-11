@@ -667,11 +667,46 @@ private fun TvReceivePane(store: TrustDropStore) {
             )
         }
 
+        val pendingTrustRequests = store.contacts.filter { it.status == ContactStatus.PENDING_INCOMING }
+
         LazyColumn(
             modifier = Modifier.weight(1f).fillMaxHeight(),
             verticalArrangement = Arrangement.spacedBy(12.dp),
             contentPadding = PaddingValues(bottom = 12.dp),
         ) {
+            if (pendingTrustRequests.isNotEmpty()) {
+                item {
+                    Text("Incoming Trust Requests (${pendingTrustRequests.size})", fontWeight = FontWeight.W700, fontSize = 16.sp, color = TrustDropColors.AccentSoft)
+                }
+                items(pendingTrustRequests, key = { it.contactId }) { req ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .frostedGlassCard(RoundedCornerShape(20.dp), accentGlow = TrustDropColors.Accent.copy(alpha = 0.25f))
+                            .padding(16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text("${req.displayName} (${req.username})", fontWeight = FontWeight.W700, fontSize = 15.sp, color = Color.White)
+                            Text("Wants to share files with this TV", fontSize = 12.sp, color = Color(0xFFAABBD8))
+                        }
+                        TvActionButton(
+                            label = "Accept",
+                            icon = Icons.Rounded.CheckCircle,
+                            containerColor = TrustDropColors.Accent,
+                            onClick = { store.acceptFriendRequest(req.contactId) },
+                        )
+                        TvActionButton(
+                            label = "Decline",
+                            icon = Icons.Rounded.Close,
+                            containerColor = Color(0xFF3A1D24),
+                            contentColor = TrustDropColors.Error,
+                            onClick = { store.rejectFriendRequest(req.contactId) },
+                        )
+                    }
+                }
+            }
             item {
                 Text("Live Transfers", fontWeight = FontWeight.W700, fontSize = 16.sp, color = Color(0xFFD6E0F5))
             }
@@ -723,6 +758,7 @@ private fun TvSendPane(
     val context = LocalContext.current
     var files by remember { mutableStateOf(emptyList<PickedFileItem>()) }
     var showTvStorageBrowser by remember { mutableStateOf(false) }
+    var showSendRequestDialog by remember { mutableStateOf(false) }
     var permissionRefreshTick by remember { mutableIntStateOf(0) }
 
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris: List<Uri> ->
@@ -782,6 +818,12 @@ private fun TvSendPane(
                 icon = Icons.Rounded.FolderOpen,
                 containerColor = TrustDropColors.Accent,
                 onClick = openTvPicker,
+            )
+            TvActionButton(
+                label = "Send Request",
+                icon = Icons.Rounded.Verified,
+                containerColor = Color(0xFF1F2A3E),
+                onClick = { showSendRequestDialog = true },
             )
             if (files.isNotEmpty()) {
                 Text(
@@ -888,6 +930,82 @@ private fun TvSendPane(
             },
             onDismiss = { showTvStorageBrowser = false },
         )
+    }
+
+    if (showSendRequestDialog) {
+        TvSendRequestDialog(
+            store = store,
+            onDismiss = { showSendRequestDialog = false },
+        )
+    }
+}
+
+@Composable
+private fun TvSendRequestDialog(
+    store: TrustDropStore,
+    onDismiss: () -> Unit,
+) {
+    var peerInput by remember { mutableStateOf("") }
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth(0.58f)
+                .frostedGlassCard(RoundedCornerShape(26.dp), accentGlow = TrustDropColors.Accent.copy(alpha = 0.25f))
+                .background(Color(0xF50D1422), RoundedCornerShape(26.dp))
+                .padding(24.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            Text("Send Trust Request", fontWeight = FontWeight.W800, fontSize = 20.sp, color = Color.White)
+            Text(
+                text = "Enter a peer's @username or TD-... invite code to connect from this TV.",
+                fontSize = 13.sp,
+                color = Color(0xFFAABBD8),
+            )
+            OutlinedTextField(
+                value = peerInput,
+                onValueChange = { peerInput = it.take(80) },
+                singleLine = true,
+                label = { Text("@username or TD-XXXX-XXXX-XXXX", color = Color(0xFFA8B9D6), fontSize = 12.sp) },
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedTextColor = Color.White,
+                    unfocusedTextColor = Color.White,
+                    focusedBorderColor = TrustDropColors.AccentSoft,
+                    unfocusedBorderColor = Color.White.copy(alpha = 0.25f),
+                    cursorColor = TrustDropColors.AccentSoft,
+                ),
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                TvActionButton(
+                    label = "Cancel",
+                    icon = Icons.Rounded.Close,
+                    containerColor = Color(0xFF242B3A),
+                    modifier = Modifier.weight(1f),
+                    onClick = onDismiss,
+                )
+                TvActionButton(
+                    label = "Send Request",
+                    icon = Icons.AutoMirrored.Rounded.Send,
+                    containerColor = if (peerInput.trim().length >= 3) TrustDropColors.Accent else Color(0xFF283246),
+                    modifier = Modifier.weight(1f),
+                    onClick = {
+                        if (peerInput.trim().length >= 3) {
+                            store.handleScannedQrPayload(peerInput.trim())
+                            onDismiss()
+                        } else {
+                            store.showError("Enter a valid @username or invite code")
+                        }
+                    },
+                )
+            }
+        }
     }
 }
 
@@ -1429,9 +1547,9 @@ private fun TvSettingsPane(
                     Text("FCM High-Priority Push", fontWeight = FontWeight.W700, fontSize = 15.sp, color = Color.White)
                     Text(
                         text = if (store.fcmPushActiveOnServer) {
-                            "Active — wakes TV instantly on incoming drops"
+                            "Active — instant wake via Google Firebase Push"
                         } else if (store.settings.fcmPushEnabled) {
-                            "Default ON — wakes TV on incoming drops once Firebase is linked"
+                            "Default ON — needs Firebase google-services.json to wake when closed"
                         } else {
                             "Paused — enable to wake TV via push"
                         },

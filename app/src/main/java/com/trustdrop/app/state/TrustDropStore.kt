@@ -973,17 +973,19 @@ class TrustDropStore(
         if (periodicSyncJob?.isActive == true) return
         periodicSyncJob = scope.launch {
             while (isActive) {
-                delay(120_000L)
+                delay(15_000L)
                 if (isBackendConnected && !showOnboarding) {
                     restoreRealtimePrimaryIfStuckOnVercel()
                     val wsAlive = wsConnected && liveWs != null
-                    val staleSync = (System.currentTimeMillis() - lastSyncCompletedAtMs) > 120_000L
-                    if (!wsAlive || staleSync) {
-                        refreshAllFromBackend()
-                    }
-                    if (!wsConnected) {
+                    if (wsAlive) {
+                        val ageMs = System.currentTimeMillis() - lastWsFrameAtMs
+                        if (ageMs >= 20_000L) {
+                            runCatching { liveWs?.send("""{"type":"ping"}""") }
+                        }
+                    } else {
                         connectWebSocketAsync()
                     }
+                    refreshAllFromBackend()
                 }
             }
         }
@@ -1064,23 +1066,52 @@ class TrustDropStore(
             val notifsDef = async { runCatching { executeAuthed { tok -> api.getNotifications(url, tok) } } }
 
             var firstError: String? = null
+            var changed = false
             devicesDef?.await()
-                ?.onSuccess { myDevices = it }
+                ?.onSuccess { nextDevs ->
+                    if (myDevices != nextDevs) {
+                        myDevices = nextDevs
+                        changed = true
+                    }
+                }
                 ?.onFailure { firstError = firstError ?: friendlyThrowable(it) }
             contactsDef.await()
-                .onSuccess { contacts = it }
+                .onSuccess { nextContacts ->
+                    if (contacts != nextContacts) {
+                        contacts = nextContacts
+                        changed = true
+                    }
+                }
                 .onFailure { firstError = firstError ?: friendlyThrowable(it) }
             groupsDef.await()
-                .onSuccess { groups = it }
+                .onSuccess { nextGroups ->
+                    if (groups != nextGroups) {
+                        groups = nextGroups
+                        changed = true
+                    }
+                }
                 .onFailure { firstError = firstError ?: friendlyThrowable(it) }
             historyDef.await()
-                .onSuccess { remoteHistory -> transferHistory = mergeHistoryWithLocalUris(remoteHistory) }
+                .onSuccess { remoteHistory ->
+                    val merged = mergeHistoryWithLocalUris(remoteHistory)
+                    if (transferHistory != merged) {
+                        transferHistory = merged
+                        changed = true
+                    }
+                }
                 .onFailure { firstError = firstError ?: friendlyThrowable(it) }
             notifsDef.await()
-                .onSuccess { notifications = it }
+                .onSuccess { nextNotifs ->
+                    if (notifications != nextNotifs) {
+                        notifications = nextNotifs
+                        changed = true
+                    }
+                }
                 .onFailure { firstError = firstError ?: friendlyThrowable(it) }
             lastSyncCompletedAtMs = System.currentTimeMillis()
-            persistDashboardSnapshot()
+            if (changed) {
+                persistDashboardSnapshot()
+            }
             firstError
         }
     }
@@ -1243,23 +1274,44 @@ class TrustDropStore(
                 val uId = frame.optString("userId")
                 val dId = frame.optString("deviceId")
                 val online = frame.optBoolean("isOnline", false)
+                var knownDevice = false
                 if (uId == userProfile.userId) {
                     myDevices = myDevices.map { d ->
-                        if (d.deviceId == dId) d.copy(isOnline = online, lastSeen = if (online) "Online" else "Offline")
-                        else d
+                        if (d.deviceId == dId) {
+                            knownDevice = true
+                            d.copy(isOnline = online, lastSeen = if (online) "Online" else "Offline")
+                        } else d
                     }
                 }
                 contacts = contacts.map { c ->
                     if (c.userId != uId) c
-                    else c.copy(
-                        devices = c.devices.map { d ->
-                            if (d.deviceId == dId) d.copy(isOnline = online, lastSeen = if (online) "Online" else "Offline")
-                            else d
+                    else {
+                        val updatedDevs = c.devices.map { d ->
+                            if (d.deviceId == dId) {
+                                knownDevice = true
+                                d.copy(isOnline = online, lastSeen = if (online) "Online" else "Offline")
+                            } else d
+                        }
+                        if (updatedDevs.any { it.deviceId == dId }) {
+                            c.copy(devices = updatedDevs)
+                        } else {
+                            c
+                        }
+                    }
+                }
+                groups = groups.map { g ->
+                    if (g.members.none { it.userId == uId }) g
+                    else g.copy(
+                        members = g.members.map { m ->
+                            if (m.userId == uId) m.copy(isOnline = online) else m
                         },
                     )
                 }
+                if (!knownDevice && dId.isNotBlank()) {
+                    scope.launch { refreshAllFromBackend() }
+                }
             }
-            "contact:request", "contact:accepted", "profile:updated" -> {
+            "contact:request", "contact:accepted", "contact:rejected", "contact:removed", "profile:updated", "device:updated" -> {
                 scope.launch { refreshAllFromBackend() }
                 if (frame.optString("type") == "contact:request") {
                     val u = frame.optJSONObject("fromUser")?.optString("username").orEmpty()

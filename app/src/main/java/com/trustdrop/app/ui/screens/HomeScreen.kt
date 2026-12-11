@@ -353,13 +353,33 @@ fun HomeScreen(
             if (store.isInitialLoading && store.contacts.isEmpty()) {
                 ShimmerHorizontalTiles(count = 3)
             } else if (onlineContacts.isEmpty()) {
-                GroupedCard {
-                    Text(
-                        text = "No matching contacts online right now.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(16.dp),
-                    )
+                GroupedCard(onClick = onOpenAddContact) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = if (acceptedContacts.isEmpty()) {
+                                "No trusted contacts yet. Add a friend to send files."
+                            } else {
+                                "No matching contacts online right now."
+                            },
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        Box(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(TrustDropColors.Accent)
+                                .padding(horizontal = 12.dp, vertical = 7.dp),
+                        ) {
+                            Text("Send Request", style = MaterialTheme.typography.labelMedium, color = Color.White)
+                        }
+                    }
                 }
             } else {
                 LazyRow(

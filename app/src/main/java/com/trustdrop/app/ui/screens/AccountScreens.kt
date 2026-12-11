@@ -902,9 +902,9 @@ fun SettingsScreen(
                     icon = Icons.Rounded.Notifications,
                     title = "FCM High-Priority Push",
                     subtitle = if (store.fcmPushActiveOnServer) {
-                        "Default ON · Instant wake active for closed devices"
+                        "Default ON · Instant wake active via Google Firebase Push"
                     } else {
-                        "Default ON · Auto-activates instant wake once Firebase is linked"
+                        "Default ON · Needs Firebase google-services.json to wake when closed"
                     },
                     checked = store.settings.fcmPushEnabled,
                     onCheckedChange = { checked -> store.setFcmPushEnabled(checked) },

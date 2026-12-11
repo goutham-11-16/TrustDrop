@@ -79,6 +79,7 @@ class MainActivityLaunchTest {
         assertTrue(composeTestRule.onAllNodesWithContentDescription("Scan QR Code").fetchSemanticsNodes().isEmpty())
         assertTrue(composeTestRule.onAllNodesWithContentDescription("Add Trusted Device").fetchSemanticsNodes().isEmpty())
         assertTrue(composeTestRule.onAllNodesWithContentDescription("Refresh").fetchSemanticsNodes().isEmpty())
+        assertTrue(composeTestRule.onAllNodesWithText("Send Request").fetchSemanticsNodes().isNotEmpty())
 
         composeTestRule.onNodeWithText("Groups").performClick()
         repeat(6) { composeTestRule.mainClock.advanceTimeBy(50) }
