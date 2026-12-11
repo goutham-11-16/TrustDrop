@@ -214,6 +214,13 @@ fun OnboardingScreen(
                                 runCatching { focusManager.clearFocus(force = true) }
                                 page = 2
                             },
+                            onRestore = if (store != null) {
+                                {
+                                    runCatching { focusManager.clearFocus(force = true) }
+                                    store.clearRestoreError()
+                                    page = 4
+                                }
+                            } else null,
                         )
                         2 -> DeviceStep(
                             deviceName = deviceName,
@@ -258,7 +265,7 @@ private fun ColumnScope.WelcomeStep(
     onContinue: () -> Unit,
     onRestore: (() -> Unit)? = null,
 ) {
-    Spacer(Modifier.height(40.dp))
+    Spacer(Modifier.height(24.dp))
     Row(verticalAlignment = Alignment.CenterVertically) {
         TrustDropGlyph(size = 38.dp, color = Color.White)
         Spacer(Modifier.width(10.dp))
@@ -268,18 +275,18 @@ private fun ColumnScope.WelcomeStep(
             color = Color.White,
         )
     }
-    Spacer(Modifier.height(26.dp))
+    Spacer(Modifier.height(22.dp))
     OnboardingTitle("Share files with people you trust.")
-    Spacer(Modifier.height(14.dp))
+    Spacer(Modifier.height(12.dp))
     Text(
         text = "Direct device-to-device transfers across your own phones, Android TV, and trusted contacts — without re-pairing every time.",
         style = MaterialTheme.typography.bodyLarge,
-        fontSize = 17.sp,
-        lineHeight = 24.sp,
+        fontSize = 16.sp,
+        lineHeight = 23.sp,
         color = Color.White.copy(alpha = 0.78f),
     )
 
-    Spacer(Modifier.height(28.dp))
+    Spacer(Modifier.height(22.dp))
     OnboardingFeatureRow(
         icon = Icons.Rounded.VerifiedUser,
         title = "Persistent Identity",
@@ -299,12 +306,22 @@ private fun ColumnScope.WelcomeStep(
     )
 
     Spacer(Modifier.weight(1f))
+    Spacer(Modifier.height(16.dp))
     OnboardingPillButton(label = "Create Account", primary = true, onClick = onContinue)
     if (onRestore != null) {
         Spacer(Modifier.height(10.dp))
         OnboardingPillButton(label = "Restore Existing Account", primary = false, onClick = onRestore)
+        Spacer(Modifier.height(6.dp))
+        Text(
+            text = "1-Tap Passkey · Recovery Key / QR · Approve from Other Device",
+            style = MaterialTheme.typography.bodySmall,
+            fontSize = 11.sp,
+            color = Color.White.copy(alpha = 0.65f),
+            textAlign = TextAlign.Center,
+            modifier = Modifier.fillMaxWidth(),
+        )
     }
-    Spacer(Modifier.height(16.dp))
+    Spacer(Modifier.height(14.dp))
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -319,6 +336,7 @@ private fun ColumnScope.IdentityStep(
     onRegenerate: () -> Unit,
     onBack: () -> Unit,
     onNext: () -> Unit,
+    onRestore: (() -> Unit)? = null,
 ) {
     val keyboardUp = WindowInsets.isImeVisible
     OnboardingBackButton(onBack)
@@ -413,6 +431,27 @@ private fun ColumnScope.IdentityStep(
         enabled = isAvailable && displayName.isNotBlank(),
         onClick = onNext,
     )
+    if (onRestore != null) {
+        Spacer(Modifier.height(10.dp))
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(CircleShape)
+                .clickable(onClick = onRestore)
+                .padding(vertical = 10.dp),
+            horizontalArrangement = Arrangement.Center,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(Icons.Rounded.Key, contentDescription = null, tint = Color.White.copy(alpha = 0.85f), modifier = Modifier.size(16.dp))
+            Spacer(Modifier.width(6.dp))
+            Text(
+                text = "Already have an account? Restore Account",
+                color = Color.White.copy(alpha = 0.88f),
+                fontSize = 13.sp,
+                fontWeight = FontWeight.W600,
+            )
+        }
+    }
     Spacer(Modifier.height(12.dp))
 }
 

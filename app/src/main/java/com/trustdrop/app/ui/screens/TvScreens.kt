@@ -38,18 +38,26 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.CornerBasedShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.InsertDriveFile
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.Bolt
+import androidx.compose.material.icons.rounded.CheckBox
+import androidx.compose.material.icons.rounded.CheckBoxOutlineBlank
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.Movie
+import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PhoneAndroid
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -92,15 +100,23 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.trustdrop.app.data.ActiveTransfer
 import com.trustdrop.app.data.ContactStatus
+import com.trustdrop.app.data.FileCategory
+import com.trustdrop.app.data.LocalStorageEntry
 import com.trustdrop.app.data.PickedFileItem
 import com.trustdrop.app.data.TransferDirection
 import com.trustdrop.app.data.TransferHistoryItem
 import com.trustdrop.app.data.TransferState
+import com.trustdrop.app.data.hasAnyStorageReadPermission
+import com.trustdrop.app.data.hasRealDocumentPicker
+import com.trustdrop.app.data.requiredStorageReadPermissions
+import com.trustdrop.app.data.scanLocalStorageEntries
 import com.trustdrop.app.state.TrustDropStore
 import com.trustdrop.app.ui.components.LocalLiquidGlassEnabled
 import com.trustdrop.app.ui.components.LocalReduceBlur
@@ -693,11 +709,38 @@ private fun TvSendPane(
     store: TrustDropStore,
     onSent: () -> Unit,
 ) {
+    val context = LocalContext.current
     var files by remember { mutableStateOf(emptyList<PickedFileItem>()) }
+    var showTvStorageBrowser by remember { mutableStateOf(false) }
+    var permissionRefreshTick by remember { mutableIntStateOf(0) }
+
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris: List<Uri> ->
         if (uris.isNotEmpty()) {
             val picked = store.pickFilesFromUris(uris, copyToCache = false)
-            if (picked.isNotEmpty()) files = picked + files
+            if (picked.isNotEmpty()) {
+                val existingUris = files.mapNotNull { it.contentUri }.toSet()
+                files = picked.filter { it.contentUri !in existingUris } + files
+                showTvStorageBrowser = false
+            }
+        }
+    }
+
+    val storagePermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions(),
+    ) { _ ->
+        permissionRefreshTick += 1
+        showTvStorageBrowser = true
+    }
+
+    val openTvPicker: () -> Unit = {
+        if (hasAnyStorageReadPermission(context)) {
+            showTvStorageBrowser = true
+        } else {
+            runCatching {
+                storagePermissionLauncher.launch(requiredStorageReadPermissions())
+            }.onFailure {
+                showTvStorageBrowser = true
+            }
         }
     }
 
@@ -727,7 +770,7 @@ private fun TvSendPane(
                 label = if (files.isEmpty()) "Pick Files from TV Storage" else "Add More Files (${files.size} selected)",
                 icon = Icons.Rounded.FolderOpen,
                 containerColor = TrustDropColors.Accent,
-                onClick = { picker.launch(arrayOf("*/*")) },
+                onClick = openTvPicker,
             )
             if (files.isNotEmpty()) {
                 Text(
@@ -796,6 +839,328 @@ private fun TvSendPane(
                         }
                         StatusBadgePill(if (files.isEmpty()) "Pick File First" else "Send ${files.size}", TrustDropColors.AccentSoft)
                     }
+                }
+            }
+        }
+    }
+
+    if (showTvStorageBrowser) {
+        TvStorageBrowserDialog(
+            refreshTick = permissionRefreshTick,
+            alreadySelectedUris = files.mapNotNull { it.contentUri }.toSet(),
+            hasPermission = hasAnyStorageReadPermission(context),
+            onRequestPermission = {
+                runCatching {
+                    storagePermissionLauncher.launch(requiredStorageReadPermissions())
+                }.onFailure {
+                    store.showError("Permission prompt unavailable on this TV")
+                }
+            },
+            onLaunchSystemPicker = if (hasRealDocumentPicker(context)) {
+                {
+                    runCatching {
+                        picker.launch(arrayOf("*/*"))
+                    }.onFailure {
+                        store.showError("No external file picker app found on TV")
+                    }
+                }
+            } else {
+                null
+            },
+            onConfirmSelection = { chosen ->
+                val existingUris = files.mapNotNull { it.contentUri }.toSet()
+                val added = chosen.map { it.toPickedFileItem() }.filter { it.contentUri !in existingUris }
+                if (added.isNotEmpty()) {
+                    files = added + files
+                }
+                showTvStorageBrowser = false
+            },
+            onDismiss = { showTvStorageBrowser = false },
+        )
+    }
+}
+
+@Composable
+private fun TvStorageBrowserDialog(
+    refreshTick: Int,
+    alreadySelectedUris: Set<String>,
+    hasPermission: Boolean,
+    onRequestPermission: () -> Unit,
+    onLaunchSystemPicker: (() -> Unit)?,
+    onConfirmSelection: (List<LocalStorageEntry>) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val context = LocalContext.current
+    var entries by remember { mutableStateOf<List<LocalStorageEntry>>(emptyList()) }
+    var loading by remember { mutableStateOf(true) }
+    var activeFilter by remember { mutableStateOf("All") }
+    var selectedIds by remember { mutableStateOf(emptySet<String>()) }
+
+    LaunchedEffect(refreshTick, hasPermission) {
+        loading = true
+        entries = scanLocalStorageEntries(context)
+        loading = false
+    }
+
+    val filterOptions = listOf("All", "TrustDrop", "Downloads", "Videos", "Photos", "Docs / Other")
+    val filteredEntries = remember(entries, activeFilter) {
+        when (activeFilter) {
+            "TrustDrop" -> entries.filter { it.sourceLabel == "TrustDrop" }
+            "Downloads" -> entries.filter { it.sourceLabel == "Downloads" || it.sourceLabel == "TrustDrop" }
+            "Videos" -> entries.filter { it.category == FileCategory.VIDEO }
+            "Photos" -> entries.filter { it.category == FileCategory.IMAGE }
+            "Docs / Other" -> entries.filter { it.category == FileCategory.DOCUMENT || it.category == FileCategory.ARCHIVE }
+            else -> entries
+        }
+    }
+    val selectedEntries = remember(entries, selectedIds) {
+        entries.filter { it.id in selectedIds }
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth(0.9f)
+                .fillMaxHeight(0.86f)
+                .frostedGlassCard(RoundedCornerShape(28.dp), accentGlow = TrustDropColors.Accent.copy(alpha = 0.2f))
+                .background(Color(0xF20D1422), RoundedCornerShape(28.dp))
+                .padding(24.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Icon(Icons.Rounded.FolderOpen, contentDescription = null, tint = TrustDropColors.AccentSoft, modifier = Modifier.size(26.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        text = "TV Storage Browser",
+                        fontWeight = FontWeight.W800,
+                        fontSize = 20.sp,
+                        color = Color.White,
+                    )
+                    Text(
+                        text = if (loading) {
+                            "Scanning TV internal storage & USB drives…"
+                        } else {
+                            "${filteredEntries.size} files shown · Use D-pad OK to select multiple files"
+                        },
+                        fontSize = 12.sp,
+                        color = Color(0xFFAABBD8),
+                    )
+                }
+                if (!hasPermission) {
+                    TvActionButton(
+                        label = "Allow Storage",
+                        icon = Icons.Rounded.FolderOpen,
+                        containerColor = TrustDropColors.Accent,
+                        onClick = onRequestPermission,
+                    )
+                }
+                if (onLaunchSystemPicker != null) {
+                    TvActionButton(
+                        label = "System Picker",
+                        icon = Icons.AutoMirrored.Rounded.OpenInNew,
+                        containerColor = Color(0xFF1D293D),
+                        onClick = onLaunchSystemPicker,
+                    )
+                }
+                TvActionButton(
+                    label = "Close",
+                    icon = Icons.Rounded.Close,
+                    containerColor = Color(0xFF283246),
+                    onClick = onDismiss,
+                )
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                filterOptions.forEach { option ->
+                    val selected = activeFilter == option
+                    TvActionButton(
+                        label = option,
+                        icon = when (option) {
+                            "Videos" -> Icons.Rounded.Movie
+                            "Photos" -> Icons.Rounded.Image
+                            "Docs / Other" -> Icons.Rounded.Description
+                            "TrustDrop", "Downloads" -> Icons.Rounded.Download
+                            else -> Icons.Rounded.FolderOpen
+                        },
+                        containerColor = if (selected) TrustDropColors.Accent else Color(0xFF192234),
+                        onClick = { activeFilter = option },
+                    )
+                }
+            }
+
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+            ) {
+                when {
+                    loading -> {
+                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                CircularProgressIndicator(color = TrustDropColors.AccentSoft)
+                                Text("Scanning TV folders…", color = Color(0xFFC2CEE6), fontSize = 14.sp)
+                            }
+                        }
+                    }
+
+                    filteredEntries.isEmpty() -> {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .frostedGlassCard(RoundedCornerShape(20.dp))
+                                .padding(24.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text(
+                                    text = if (!hasPermission) {
+                                        "Storage access needed to list TV media & downloads"
+                                    } else {
+                                        "No files found in $activeFilter"
+                                    },
+                                    fontWeight = FontWeight.W700,
+                                    fontSize = 16.sp,
+                                    color = Color.White,
+                                )
+                                Text(
+                                    text = "Files saved in Download/TrustDrop, Downloads, Movies, Pictures, or connected USB drives appear here.",
+                                    fontSize = 13.sp,
+                                    color = Color(0xFFAABBD8),
+                                )
+                                if (!hasPermission) {
+                                    Spacer(Modifier.height(6.dp))
+                                    TvActionButton(
+                                        label = "Grant Storage Permission",
+                                        icon = Icons.Rounded.FolderOpen,
+                                        containerColor = TrustDropColors.Accent,
+                                        onClick = onRequestPermission,
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    else -> {
+                        LazyColumn(
+                            modifier = Modifier.fillMaxSize(),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            items(filteredEntries, key = { it.id }) { entry ->
+                                val isChecked = entry.id in selectedIds
+                                val alreadyAdded = entry.contentUri in alreadySelectedUris
+                                val icon = when (entry.category) {
+                                    FileCategory.IMAGE -> Icons.Rounded.Image
+                                    FileCategory.VIDEO -> Icons.Rounded.Movie
+                                    FileCategory.DOCUMENT -> Icons.Rounded.Description
+                                    else -> if (entry.mimeLabel in setOf("MP3", "M4A", "WAV", "FLAC", "AAC")) {
+                                        Icons.Rounded.MusicNote
+                                    } else {
+                                        Icons.AutoMirrored.Rounded.InsertDriveFile
+                                    }
+                                }
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .tvGlassFocusable(
+                                            shape = RoundedCornerShape(18.dp),
+                                            accentGlow = if (isChecked) TrustDropColors.Accent.copy(alpha = 0.25f) else null,
+                                        ) {
+                                            selectedIds = if (isChecked) {
+                                                selectedIds - entry.id
+                                            } else {
+                                                selectedIds + entry.id
+                                            }
+                                        }
+                                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = if (isChecked) Icons.Rounded.CheckBox else Icons.Rounded.CheckBoxOutlineBlank,
+                                        contentDescription = null,
+                                        tint = if (isChecked) TrustDropColors.Online else Color(0xFF9FB2D3),
+                                        modifier = Modifier.size(22.dp),
+                                    )
+                                    Icon(
+                                        imageVector = icon,
+                                        contentDescription = null,
+                                        tint = TrustDropColors.AccentSoft,
+                                        modifier = Modifier.size(22.dp),
+                                    )
+                                    Column(Modifier.weight(1f)) {
+                                        Text(
+                                            text = entry.name,
+                                            fontWeight = FontWeight.W700,
+                                            fontSize = 15.sp,
+                                            color = Color.White,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Text(
+                                            text = "${entry.sourceLabel} · ${entry.sizeLabel} · ${entry.mimeLabel}" +
+                                                if (alreadyAdded) " · Already staged" else "",
+                                            fontSize = 12.sp,
+                                            color = Color(0xFFAABBD8),
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text(
+                    text = if (selectedEntries.isEmpty()) {
+                        "Select one or more files to send"
+                    } else {
+                        "${selectedEntries.size} file(s) selected"
+                    },
+                    color = Color(0xFFD6E2F7),
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.W600,
+                    modifier = Modifier.weight(1f),
+                )
+                if (selectedEntries.isNotEmpty()) {
+                    TvActionButton(
+                        label = "Clear",
+                        icon = Icons.Rounded.Close,
+                        containerColor = Color(0xFF283246),
+                        onClick = { selectedIds = emptySet() },
+                    )
+                }
+                TvActionButton(
+                    label = "Cancel",
+                    icon = Icons.Rounded.Close,
+                    containerColor = Color(0xFF242B3A),
+                    onClick = onDismiss,
+                )
+                if (selectedEntries.isNotEmpty()) {
+                    TvActionButton(
+                        label = "Use Selected (${selectedEntries.size})",
+                        icon = Icons.Rounded.CheckCircle,
+                        containerColor = TrustDropColors.Accent,
+                        onClick = { onConfirmSelection(selectedEntries) },
+                    )
                 }
             }
         }

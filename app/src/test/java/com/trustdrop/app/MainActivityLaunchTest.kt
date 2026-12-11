@@ -199,4 +199,47 @@ class MainActivityLaunchTest {
         assertTrue(composeTestRule.onAllNodesWithText("Scan from Phone").fetchSemanticsNodes().isNotEmpty())
         assertTrue(composeTestRule.onAllNodesWithText("Shared Household TV").fetchSemanticsNodes().isNotEmpty())
     }
+
+    @Test
+    fun onboardingRestoreAccountAccessibleFromWelcomeAndIdentitySteps() {
+        composeTestRule.mainClock.autoAdvance = false
+        composeTestRule.setContent {
+            val scope = rememberCoroutineScope()
+            val store = remember { TrustDropStore(scope) }
+            TrustDropRoot(store = store)
+        }
+        composeTestRule.mainClock.advanceTimeBy(100)
+        assertTrue(composeTestRule.onAllNodesWithText("Restore Existing Account").fetchSemanticsNodes().isNotEmpty())
+
+        composeTestRule.onNodeWithText("Create Account").performClick()
+        repeat(10) { composeTestRule.mainClock.advanceTimeBy(50) }
+        assertTrue(composeTestRule.onAllNodesWithText("Already have an account? Restore Account").fetchSemanticsNodes().isNotEmpty())
+
+        composeTestRule.onNodeWithText("Already have an account? Restore Account").performClick()
+        repeat(10) { composeTestRule.mainClock.advanceTimeBy(50) }
+        assertTrue(composeTestRule.onAllNodesWithText("Restore account.").fetchSemanticsNodes().isNotEmpty())
+        assertTrue(composeTestRule.onAllNodesWithText("Recovery Key").fetchSemanticsNodes().isNotEmpty())
+        assertTrue(composeTestRule.onAllNodesWithText("Other Device").fetchSemanticsNodes().isNotEmpty())
+        assertTrue(composeTestRule.onAllNodesWithText("Passkey").fetchSemanticsNodes().isNotEmpty())
+
+        composeTestRule.onNodeWithText("Passkey").performSemanticsAction(SemanticsActions.OnClick)
+        repeat(8) { composeTestRule.mainClock.advanceTimeBy(50) }
+        assertTrue(composeTestRule.onAllNodesWithText("1-Tap Passkey Sign-In").fetchSemanticsNodes().isNotEmpty())
+    }
+
+    @Test
+    fun localStorageScannerFindsAppFilesAndIgnoresTvStubPicker() {
+        val ctx = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
+        assertTrue(!com.trustdrop.app.data.hasRealDocumentPicker(ctx))
+        val recvDir = java.io.File(ctx.filesDir, "received").apply { mkdirs() }
+        val sample = java.io.File(recvDir, "tv_sample_clip.mp4").apply {
+            writeBytes(ByteArray(2048) { 0x42 })
+        }
+        try {
+            val entries = kotlinx.coroutines.runBlocking { com.trustdrop.app.data.scanLocalStorageEntries(ctx) }
+            assertTrue(entries.any { it.name == "tv_sample_clip.mp4" && it.sizeBytes == 2048L })
+        } finally {
+            sample.delete()
+        }
+    }
 }
