@@ -48,4 +48,5 @@ parts:
       Icon=${SNAP}/share/icons/hicolor/512x512/apps/trustdrop.png
       Terminal=false
       Categories=Network;FileTransfer;
+      StartupWMClass=TrustDrop
       EOF

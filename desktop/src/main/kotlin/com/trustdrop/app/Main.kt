@@ -102,12 +102,15 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import java.awt.SystemTray
+import java.awt.Taskbar
+import java.awt.Toolkit
 import java.awt.datatransfer.DataFlavor
 import java.awt.dnd.DnDConstants
 import java.awt.dnd.DropTarget
 import java.awt.dnd.DropTargetAdapter
 import java.awt.dnd.DropTargetDropEvent
 import java.io.File
+import javax.imageio.ImageIO
 
 sealed interface AppRoute {
     data object Root : AppRoute
@@ -128,101 +131,178 @@ sealed interface AppRoute {
     data object Settings : AppRoute
 }
 
-fun main(args: Array<String>) = application {
-    val startMinimized = args.any { it == "--minimized" }
-    val cliFiles = args.filter { !it.startsWith("--") }.map { File(it) }.filter { it.exists() }
-    val traySupported = remember { runCatching { SystemTray.isSupported() }.getOrDefault(false) }
+fun main(args: Array<String>) {
+    val wmClass = configureLinuxWindowClassAndIcons()
+    ensureLocalDesktopIntegration(wmClass)
 
-    val appScope = remember { CoroutineScope(SupervisorJob() + Dispatchers.Main) }
-    val store = remember { TrustDropStore(scope = appScope) }
-    var isWindowVisible by remember { mutableStateOf(!startMinimized || !traySupported) }
-    val windowState = rememberWindowState(size = DpSize(560.dp, 860.dp))
-    val appIcon = painterResource("icon.png")
+    application {
+        val startMinimized = args.any { it == "--minimized" }
+        val cliFiles = args.filter { !it.startsWith("--") }.map { File(it) }.filter { it.exists() }
+        val traySupported = remember { runCatching { SystemTray.isSupported() }.getOrDefault(false) }
 
-    LaunchedEffect(cliFiles) {
-        if (cliFiles.isNotEmpty()) {
-            store.stageSharedFiles(cliFiles)
-            isWindowVisible = true
-        }
-    }
+        val appScope = remember { CoroutineScope(SupervisorJob() + Dispatchers.Main) }
+        val store = remember { TrustDropStore(scope = appScope) }
+        var isWindowVisible by remember { mutableStateOf(!startMinimized || !traySupported) }
+        val windowState = rememberWindowState(size = DpSize(560.dp, 860.dp))
+        val appIcon = painterResource("icon.png")
 
-    if (traySupported) {
-        val trayState = rememberTrayState()
-        Tray(
-            state = trayState,
-            icon = appIcon,
-            tooltip = "TrustDrop · ${if (store.wsConnected) "Live Ready" else "Standby"}",
-            onAction = {
+        LaunchedEffect(cliFiles) {
+            if (cliFiles.isNotEmpty()) {
+                store.stageSharedFiles(cliFiles)
                 isWindowVisible = true
-                store.onAppResumed()
-            },
-            menu = {
-                Item(if (isWindowVisible) "Focus TrustDrop" else "Open TrustDrop") {
+            }
+        }
+
+        if (traySupported) {
+            val trayState = rememberTrayState()
+            Tray(
+                state = trayState,
+                icon = appIcon,
+                tooltip = "TrustDrop · ${if (store.wsConnected) "Live Ready" else "Standby"}",
+                onAction = {
                     isWindowVisible = true
                     store.onAppResumed()
-                }
-                Item("Quick Send Files…") {
-                    isWindowVisible = true
-                    val picked = LinuxFilePicker.pickMultipleFiles("Select Files for Quick Drop")
-                    if (picked.isNotEmpty()) {
-                        store.stageSharedFiles(picked)
+                },
+                menu = {
+                    Item(if (isWindowVisible) "Focus TrustDrop" else "Open TrustDrop") {
+                        isWindowVisible = true
+                        store.onAppResumed()
                     }
-                }
-                Item("Sync Devices & Transfers") {
-                    store.manualRefresh()
-                }
-                Separator()
-                Item("Quit TrustDrop") {
-                    exitApplication()
-                }
-            },
-        )
-    }
-
-    Window(
-        onCloseRequest = {
-            if (traySupported && store.settings.minimizeToTrayOnClose && store.settings.alwaysReadyEnabled && !store.showOnboarding) {
-                isWindowVisible = false
-            } else {
-                exitApplication()
-            }
-        },
-        visible = isWindowVisible,
-        state = windowState,
-        title = "TrustDrop",
-        icon = appIcon,
-    ) {
-        // Attach OS Drag & Drop onto the desktop window so dropped files stage into Quick Send
-        DisposableEffect(window) {
-            val dropTarget = DropTarget(
-                window,
-                object : DropTargetAdapter() {
-                    override fun drop(dtde: DropTargetDropEvent) {
-                        runCatching {
-                            dtde.acceptDrop(DnDConstants.ACTION_COPY)
-                            val transferable = dtde.transferable
-                            if (transferable.isDataFlavorSupported(DataFlavor.javaFileListFlavor)) {
-                                @Suppress("UNCHECKED_CAST")
-                                val dropped = transferable.getTransferData(DataFlavor.javaFileListFlavor) as? List<File>
-                                if (!dropped.isNullOrEmpty()) {
-                                    store.stageSharedFiles(dropped)
-                                    dtde.dropComplete(true)
-                                    return
-                                }
-                            }
-                            dtde.dropComplete(false)
-                        }.onFailure {
-                            runCatching { dtde.dropComplete(false) }
+                    Item("Quick Send Files…") {
+                        isWindowVisible = true
+                        val picked = LinuxFilePicker.pickMultipleFiles("Select Files for Quick Drop")
+                        if (picked.isNotEmpty()) {
+                            store.stageSharedFiles(picked)
                         }
+                    }
+                    Item("Sync Devices & Transfers") {
+                        store.manualRefresh()
+                    }
+                    Separator()
+                    Item("Quit TrustDrop") {
+                        exitApplication()
                     }
                 },
             )
-            onDispose {
-                dropTarget.removeDropTargetListener(null)
-            }
         }
 
-        TrustDropRoot(store = store)
+        Window(
+            onCloseRequest = {
+                if (traySupported && store.settings.minimizeToTrayOnClose && store.settings.alwaysReadyEnabled && !store.showOnboarding) {
+                    isWindowVisible = false
+                } else {
+                    exitApplication()
+                }
+            },
+            visible = isWindowVisible,
+            state = windowState,
+            title = "TrustDrop",
+            icon = appIcon,
+        ) {
+            // Attach explicit AWT window icon + OS Drag & Drop onto the desktop window
+            DisposableEffect(window) {
+                runCatching {
+                    val img = Thread.currentThread().contextClassLoader
+                        ?.getResourceAsStream("icon.png")
+                        ?.use { ImageIO.read(it) }
+                    if (img != null) {
+                        window.iconImage = img
+                    }
+                }
+                val dropTarget = DropTarget(
+                    window,
+                    object : DropTargetAdapter() {
+                        override fun drop(dtde: DropTargetDropEvent) {
+                            runCatching {
+                                dtde.acceptDrop(DnDConstants.ACTION_COPY)
+                                val transferable = dtde.transferable
+                                if (transferable.isDataFlavorSupported(DataFlavor.javaFileListFlavor)) {
+                                    @Suppress("UNCHECKED_CAST")
+                                    val dropped = transferable.getTransferData(DataFlavor.javaFileListFlavor) as? List<File>
+                                    if (!dropped.isNullOrEmpty()) {
+                                        store.stageSharedFiles(dropped)
+                                        dtde.dropComplete(true)
+                                        return
+                                    }
+                                }
+                                dtde.dropComplete(false)
+                            }.onFailure {
+                                runCatching { dtde.dropComplete(false) }
+                            }
+                        }
+                    },
+                )
+                onDispose {
+                    dropTarget.removeDropTargetListener(null)
+                }
+            }
+
+            TrustDropRoot(store = store)
+        }
+    }
+}
+
+private fun configureLinuxWindowClassAndIcons(): String {
+    var wmClass = "com-trustdrop-app-MainKt"
+    runCatching {
+        val toolkit = Toolkit.getDefaultToolkit()
+        val xToolkitClass = Class.forName("sun.awt.X11.XToolkit")
+        if (xToolkitClass.isInstance(toolkit)) {
+            val field = xToolkitClass.getDeclaredField("awtAppClassName")
+            field.isAccessible = true
+            field.set(null, "TrustDrop")
+            wmClass = "TrustDrop"
+        }
+    }
+    runCatching {
+        if (Taskbar.isTaskbarSupported()) {
+            val tb = Taskbar.getTaskbar()
+            if (tb.isSupported(Taskbar.Feature.ICON_IMAGE)) {
+                val img = Thread.currentThread().contextClassLoader
+                    ?.getResourceAsStream("icon.png")
+                    ?.use { ImageIO.read(it) }
+                if (img != null) {
+                    tb.iconImage = img
+                }
+            }
+        }
+    }
+    return wmClass
+}
+
+private fun ensureLocalDesktopIntegration(wmClass: String) {
+    runCatching {
+        val home = System.getProperty("user.home").orEmpty().ifBlank { return }
+        val dataHome = System.getenv("XDG_DATA_HOME")?.takeIf { it.isNotBlank() }
+            ?: File(home, ".local/share").absolutePath
+        val iconDir = File(dataHome, "icons/hicolor/512x512/apps").apply { mkdirs() }
+        val iconFile = File(iconDir, "trustdrop.png")
+        Thread.currentThread().contextClassLoader?.getResourceAsStream("icon.png")?.use { input ->
+            iconFile.outputStream().use { out -> input.copyTo(out) }
+        }
+
+        val appsDir = File(dataHome, "applications").apply { mkdirs() }
+        val desktopFile = File(appsDir, "trustdrop.desktop")
+        val appImage = System.getenv("APPIMAGE")?.takeIf { it.isNotBlank() }
+        val execBinary = appImage
+            ?: ProcessHandle.current().info().command().orElse(null)
+                ?.takeIf { it.endsWith("/TrustDrop") }
+            ?: "trustdrop"
+        val quotedExec = if (execBinary.contains(" ")) "\"$execBinary\"" else execBinary
+
+        val content = """
+            [Desktop Entry]
+            Type=Application
+            Name=TrustDrop
+            Comment=Trusted cross-device file sharing for Phone, Android TV & Linux
+            Exec=$quotedExec %U
+            Icon=${iconFile.absolutePath}
+            Terminal=false
+            Categories=Network;FileTransfer;
+            StartupWMClass=$wmClass
+        """.trimIndent() + "\n"
+        desktopFile.writeText(content, Charsets.UTF_8)
+        runCatching { ProcessBuilder("update-desktop-database", appsDir.absolutePath).start() }
     }
 }
 
