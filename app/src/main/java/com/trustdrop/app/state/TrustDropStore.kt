@@ -171,6 +171,12 @@ class TrustDropStore(
     var restoreError by mutableStateOf<String?>(null)
         private set
 
+    var onboardingRegistering by mutableStateOf(false)
+        private set
+
+    var lastDeletionReceipt by mutableStateOf<DataDeletionResult?>(null)
+        private set
+
     private var deviceLinkPollJob: Job? = null
 
     var myDevices by mutableStateOf(
@@ -673,6 +679,7 @@ class TrustDropStore(
         username: String,
         displayName: String,
         currentDeviceName: String,
+        keepOnboardingForPasskey: Boolean = true,
     ) {
         val cleanUser = normalizeUsername(username)
         val cleanDisplay = displayName.trim().ifBlank { "TrustDrop User" }
@@ -686,13 +693,25 @@ class TrustDropStore(
         activeTransfers = emptyList()
         transferHistory = emptyList()
         notifications = emptyList()
-        showOnboarding = false
+        if (!keepOnboardingForPasskey) {
+            showOnboarding = false
+        }
         scope.launch {
-            registerWithBackend(cleanUser, cleanDisplay, cleanDevice)
+            registerWithBackend(cleanUser, cleanDisplay, cleanDevice, keepOnboardingOpen = keepOnboardingForPasskey)
         }
     }
 
-    private suspend fun registerWithBackend(username: String, displayName: String, deviceName: String) {
+    fun finishOnboardingPasskeyStep() {
+        showOnboarding = false
+    }
+
+    private suspend fun registerWithBackend(
+        username: String,
+        displayName: String,
+        deviceName: String,
+        keepOnboardingOpen: Boolean = false,
+    ) {
+        onboardingRegistering = true
         restoreRealtimePrimaryIfStuckOnVercel()
         val url = settings.backendUrl
         backendStatusText = "Registering with $url…"
@@ -706,12 +725,13 @@ class TrustDropStore(
                 publicKeyBase64 = keyManager.getOrCreatePublicKeyBase64(),
             )
         }
+        onboardingRegistering = false
         result.onSuccess { auth ->
-            applyAuthenticatedSession(auth, url = url)
-            showMessage("Registered as ${auth.user.username} — backup Recovery Key saved in Security")
+            applyAuthenticatedSession(auth, url = url, keepOnboardingOpen = keepOnboardingOpen)
+            showMessage("Registered as ${auth.user.username} — you can save a Passkey now or skip")
         }.onFailure { err ->
             if (tryPromoteBackupServer(allowHttpOnlyServer = true)) {
-                registerWithBackend(username, displayName, deviceName)
+                registerWithBackend(username, displayName, deviceName, keepOnboardingOpen = keepOnboardingOpen)
                 return
             }
             isBackendConnected = false
@@ -720,7 +740,11 @@ class TrustDropStore(
         }
     }
 
-    private fun applyAuthenticatedSession(auth: AuthResult, url: String = settings.backendUrl) {
+    private fun applyAuthenticatedSession(
+        auth: AuthResult,
+        url: String = settings.backendUrl,
+        keepOnboardingOpen: Boolean = false,
+    ) {
         authToken = auth.token
         refreshToken = auth.refreshToken
         tokenIssuedAtMs = System.currentTimeMillis()
@@ -729,7 +753,9 @@ class TrustDropStore(
         myDevices = listOf(auth.device)
         isBackendConnected = true
         isInitialLoading = false
-        showOnboarding = false
+        if (!keepOnboardingOpen) {
+            showOnboarding = false
+        }
         backendStatusText = "Connected ($url)"
         sessionPrefs.saveSession(
             serverUrl = url,
@@ -4188,7 +4214,7 @@ class TrustDropStore(
         }
     }
 
-    fun registerPasskey(activityContext: Context) {
+    fun registerPasskey(activityContext: Context, onSuccess: () -> Unit = {}) {
         if (!isBackendConnected) {
             showError("Connect to backend first to save a Passkey")
             return
@@ -4206,8 +4232,81 @@ class TrustDropStore(
                 passkeyCount += 1
                 sessionPrefs.savePasskeyCount(passkeyCount)
                 showMessage("Passkey saved! You can now 1-tap restore after uninstall")
+                onSuccess()
             }.onFailure { err ->
-                showError("Passkey setup: ${friendlyThrowable(err)}")
+                val msg = "Passkey setup: ${friendlyThrowable(err)}"
+                restoreError = msg
+                showError(msg)
+            }
+            restoreBusy = false
+        }
+    }
+
+    fun requestDataDeletion(
+        scopeType: String,
+        confirmUsername: String?,
+        reason: String?,
+        feedback: String?,
+        onCompleted: (DataDeletionResult) -> Unit = {},
+    ) {
+        if (!isBackendConnected) {
+            showError("Connect to TrustDrop before submitting a deletion request")
+            return
+        }
+        scope.launch {
+            restoreBusy = true
+            restoreError = null
+            val url = settings.backendUrl
+            runCatching {
+                executeAuthed { tok ->
+                    api.requestDataDeletion(
+                        serverUrl = url,
+                        token = tok,
+                        scope = scopeType,
+                        confirmUsername = confirmUsername,
+                        reason = reason,
+                        feedback = feedback,
+                    )
+                }
+            }.onSuccess { receipt ->
+                lastDeletionReceipt = receipt
+                if (receipt.accountDeleted) {
+                    appContext?.let { TrustDropAppHolder.syncAlwaysReadyService(it, enabled = false, hasSession = false) }
+                    periodicSyncJob?.cancel()
+                    periodicSyncJob = null
+                    stopLanTransport()
+                    closeWebSocket()
+                    sessionPrefs.clearAuth()
+                    authToken = null
+                    refreshToken = null
+                    tokenIssuedAtMs = 0L
+                    currentDeviceId = ""
+                    currentRecoveryKey = null
+                    recoveryKeyQrPayload = null
+                    fcmPushActiveOnServer = false
+                    passkeyCount = 0
+                    isBackendConnected = false
+                    wsConnected = false
+                    contacts = emptyList()
+                    groups = emptyList()
+                    activeTransfers = emptyList()
+                    transferHistory = emptyList()
+                    notifications = emptyList()
+                    myDevices = myDevices.filter { it.isCurrentDevice }
+                    userProfile = userProfile.copy(userId = "", inviteCode = "")
+                    backendStatusText = "Account Deleted"
+                    showOnboarding = true
+                    showMessage("Account permanently deleted (Ref: ${receipt.requestId})")
+                } else {
+                    transferHistory = emptyList()
+                    notifications = emptyList()
+                    showMessage("Deleted ${receipt.deletedHistoryCount} history items & alerts (Ref: ${receipt.requestId})")
+                }
+                onCompleted(receipt)
+            }.onFailure { err ->
+                val msg = friendlyThrowable(err, "Deletion request failed")
+                restoreError = msg
+                showError(msg)
             }
             restoreBusy = false
         }

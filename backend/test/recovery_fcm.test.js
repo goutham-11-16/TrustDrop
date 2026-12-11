@@ -441,3 +441,96 @@ test('FCM High-Priority Data Push wakes offline receiver and flushes queued offe
     await backend.close();
   }
 });
+
+test('Play Store Compliance: Legal HTML routes and Authenticated + Public Data Deletion requests', async () => {
+  const backend = await createTrustDropBackend({
+    sqlitePath: ':memory:',
+    disableRateLimit: true,
+  });
+  const port = await backend.listen(0);
+  const rootUrl = `http://127.0.0.1:${port}`;
+  const baseUrl = `${rootUrl}/api/v1`;
+
+  try {
+    for (const p of ['/privacy', '/terms', '/delete-account']) {
+      const r = await fetch(`${rootUrl}${p}`);
+      assert.equal(r.status, 200);
+      assert.ok((await r.text()).includes('TrustDrop'));
+    }
+
+    const reg = await api(baseUrl, '/auth/register', {
+      method: 'POST',
+      body: {
+        username: 'delete_me_user',
+        displayName: 'Delete User',
+        deviceName: 'Pixel Delete',
+        deviceType: 'PHONE',
+        publicKey: genEdKey(),
+      },
+    });
+    assert.equal(reg.status, 201);
+
+    // Log a history item then wipe HISTORY_ONLY
+    const histAdd = await api(baseUrl, '/transfers/history', {
+      method: 'POST',
+      token: reg.data.token,
+      body: {
+        transferId: 'tx_del_hist_1',
+        senderDeviceId: reg.data.device.deviceId,
+        receiverDeviceId: reg.data.device.deviceId,
+        fileName: 'temp.txt',
+        fileSizeBytes: 128,
+        sha256Hash: 'sha256:abcdef0123456789',
+        transferPath: 'LAN_DIRECT',
+        status: 'COMPLETED',
+        sha256Verified: true,
+      },
+    });
+    assert.equal(histAdd.status, 201);
+
+    const histDel = await api(baseUrl, '/auth/delete-request', {
+      method: 'POST',
+      token: reg.data.token,
+      body: { scope: 'HISTORY_ONLY', reason: 'Privacy' },
+    });
+    assert.equal(histDel.status, 200);
+    assert.equal(histDel.data.accountDeleted, false);
+    assert.ok(histDel.data.deletedHistoryCount >= 1);
+
+    // FULL_ACCOUNT requires matching confirmUsername
+    const badFullDel = await api(baseUrl, '/auth/delete-request', {
+      method: 'POST',
+      token: reg.data.token,
+      body: { scope: 'FULL_ACCOUNT', confirmUsername: '@wrong_name' },
+    });
+    assert.equal(badFullDel.status, 400);
+
+    // Confirm FULL_ACCOUNT via public web deletion endpoint using recoveryKey
+    const badPubDel = await api(baseUrl, '/public/delete-request', {
+      method: 'POST',
+      body: {
+        usernameOrHandle: '@delete_me_user',
+        recoveryKey: 'TD-REC-0000-0000-0000-0000-0000-0000',
+        scope: 'FULL_ACCOUNT',
+      },
+    });
+    assert.equal(badPubDel.status, 401);
+
+    const goodPubDel = await api(baseUrl, '/public/delete-request', {
+      method: 'POST',
+      body: {
+        usernameOrHandle: '@delete_me_user',
+        recoveryKey: reg.data.recoveryKey,
+        scope: 'FULL_ACCOUNT',
+      },
+    });
+    assert.equal(goodPubDel.status, 200);
+    assert.equal(goodPubDel.data.accountDeleted, true);
+
+    // Session token is now invalid / account gone
+    const meAfter = await api(baseUrl, '/auth/me', { token: reg.data.token });
+    assert.equal(meAfter.status, 401);
+  } finally {
+    await backend.close();
+  }
+});

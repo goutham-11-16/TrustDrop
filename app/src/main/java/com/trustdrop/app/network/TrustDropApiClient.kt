@@ -2,6 +2,7 @@ package com.trustdrop.app.network
 
 import com.trustdrop.app.data.AppNotification
 import com.trustdrop.app.data.ContactStatus
+import com.trustdrop.app.data.DataDeletionResult
 import com.trustdrop.app.data.DeviceLinkPollResult
 import com.trustdrop.app.data.DeviceLinkStartInfo
 import com.trustdrop.app.data.DeviceType
@@ -418,6 +419,29 @@ class TrustDropApiClient {
             expiresInSeconds = res.optInt("expiresInSeconds", 900),
             user = parseUser(res.getJSONObject("user")),
             device = parseDevice(res.getJSONObject("device"), isCurrentOverride = true),
+        )
+    }
+
+    suspend fun requestDataDeletion(
+        serverUrl: String,
+        token: String,
+        scope: String,
+        confirmUsername: String? = null,
+        reason: String? = null,
+        feedback: String? = null,
+    ): DataDeletionResult {
+        val body = JSONObject().put("scope", scope)
+        if (!confirmUsername.isNullOrBlank()) body.put("confirmUsername", confirmUsername.trim())
+        if (!reason.isNullOrBlank()) body.put("reason", reason.trim())
+        if (!feedback.isNullOrBlank()) body.put("feedback", feedback.trim())
+        val res = executeJson(serverUrl, "/auth/delete-request", method = "POST", token = token, body = body)
+        return DataDeletionResult(
+            requestId = res.optString("requestId"),
+            scope = res.optString("scope", scope),
+            accountDeleted = res.optBoolean("accountDeleted", false),
+            deletedHistoryCount = res.optInt("deletedHistoryCount", 0),
+            deletedNotificationCount = res.optInt("deletedNotificationCount", 0),
+            processedAt = res.optString("processedAt"),
         )
     }
 

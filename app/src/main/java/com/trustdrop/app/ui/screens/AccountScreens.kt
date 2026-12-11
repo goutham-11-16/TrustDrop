@@ -60,6 +60,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -834,6 +835,12 @@ fun SettingsScreen(
     store: TrustDropStore,
     contentPadding: PaddingValues,
 ) {
+    val context = LocalContext.current
+    var showRecoveryDialog by remember { mutableStateOf(false) }
+    var showTermsDialog by remember { mutableStateOf(false) }
+    var showPrivacyDialog by remember { mutableStateOf(false) }
+    var showDeleteFormDialog by remember { mutableStateOf(false) }
+
     TrustDropPullToRefresh(
         isRefreshing = store.isRefreshing,
         onRefresh = { store.manualRefresh() },
@@ -979,6 +986,23 @@ fun SettingsScreen(
                 if (store.isBackendConnected) {
                     GroupedDivider()
                     GroupedRow(
+                        icon = Icons.Rounded.Key,
+                        title = "Android Passkey (1-Tap Restore)",
+                        subtitle = "Save or add another passkey if you skipped during setup",
+                        value = if (store.passkeyCount > 0) "${store.passkeyCount} saved" else "Add Passkey",
+                        iconTint = TrustDropColors.AccentSoft,
+                        onClick = { store.registerPasskey(context) },
+                    )
+                    GroupedDivider()
+                    GroupedRow(
+                        icon = Icons.Rounded.Shield,
+                        title = "Recovery Key & Backup QR",
+                        subtitle = "View or rotate your TD-REC uninstall recovery key",
+                        value = if (store.currentRecoveryKey != null) "Saved" else "Manage",
+                        onClick = { showRecoveryDialog = true },
+                    )
+                    GroupedDivider()
+                    GroupedRow(
                         icon = Icons.Rounded.Cached,
                         title = "Rotate Invite Code",
                         subtitle = "Generate new 60-bit code (invalidates old code)",
@@ -995,7 +1019,48 @@ fun SettingsScreen(
                 }
             }
         }
+
+        item {
+            Spacer(Modifier.height(18.dp))
+            SectionHeader(title = "Legal, Privacy & Data")
+            GroupedCard {
+                GroupedRow(
+                    icon = Icons.Rounded.Info,
+                    title = "Terms & Conditions",
+                    subtitle = "Usage rules, user file responsibility & service disclaimers",
+                    onClick = { showTermsDialog = true },
+                )
+                GroupedDivider()
+                GroupedRow(
+                    icon = Icons.Rounded.Lock,
+                    title = "Privacy Policy",
+                    subtitle = "Data collected, zero file-byte storage & permissions explained",
+                    onClick = { showPrivacyDialog = true },
+                )
+                GroupedDivider()
+                GroupedRow(
+                    icon = Icons.Rounded.DeleteOutline,
+                    title = "Request Data / Account Deletion",
+                    subtitle = "Erase transfer history or permanently delete your TrustDrop account",
+                    iconTint = TrustDropColors.Error,
+                    onClick = { showDeleteFormDialog = true },
+                )
+            }
+        }
     }
+    }
+
+    if (showRecoveryDialog) {
+        RecoveryKeyBackupDialog(store = store, onDismiss = { showRecoveryDialog = false })
+    }
+    if (showTermsDialog) {
+        TermsAndConditionsDialog(onDismiss = { showTermsDialog = false })
+    }
+    if (showPrivacyDialog) {
+        PrivacyPolicyDialog(onDismiss = { showPrivacyDialog = false })
+    }
+    if (showDeleteFormDialog) {
+        DataDeletionFormDialog(store = store, onDismiss = { showDeleteFormDialog = false })
     }
 }
 
@@ -1043,6 +1108,225 @@ private fun EditUsernameDialog(
             ) { Text("Save") }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
+}
+
+@Composable
+private fun TermsAndConditionsDialog(onDismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Terms & Conditions") },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text("Effective Date: December 11, 2026", fontWeight = FontWeight.W700, fontSize = 12.sp)
+                Text(
+                    "1. Acceptance of Terms\nBy creating or restoring a TrustDrop account, you agree to these Terms & Conditions and our Privacy Policy.",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                Text(
+                    "2. User Responsibility for Shared Content\nYou are solely responsible for all files you send or receive. You agree not to share malware, illegal content, or copyrighted material without permission, and not to abuse signaling or discovery endpoints.",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                Text(
+                    "3. Cryptography & Backup Responsibility\nYour device authenticates using an on-device hardware-backed Ed25519 keypair. Keep a Passkey, Recovery Key (TD-REC), or secondary trusted device linked if you want to restore your account after uninstalling.",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                Text(
+                    "4. Direct Transfers & Availability\nTrustDrop routes transfers directly over local Wi-Fi HTTP, encrypted WebRTC DataChannels, or transient real-time relay frames when direct connectivity is blocked. Speed and wake reliability depend on network conditions and Android battery settings.",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                Text(
+                    "5. Account Deletion\nYou may permanently erase your TrustDrop account or transfer history anytime from Settings → Request Data / Account Deletion or online at /delete-account.",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("Close") } },
+    )
+}
+
+@Composable
+private fun PrivacyPolicyDialog(onDismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Privacy Policy") },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text("Effective Date: December 11, 2026", fontWeight = FontWeight.W700, fontSize = 12.sp)
+                Text(
+                    "1. Zero File Content Retention\nTrustDrop does not upload, store, scan, or sell your transferred files on backend servers. Direct LAN and WebRTC transfers flow device-to-device with SHA-256 verification.",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                Text(
+                    "2. Data Stored on Our Servers\n• Identity: @username, display name, permanent user ID, invite code.\n• Devices: Device name, type, public Ed25519 key & optional WebAuthn Passkey public key.\n• Recovery & Push: One-way SHA-256 hash of your Recovery Key and optional FCM token to wake closed devices.\n• History Metadata: File name, size, SHA-256 hash, transport path, and timestamp.",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                Text(
+                    "3. Why Permissions Are Requested\n• Camera: QR scanning for trusted contacts, Quick Transfer, TV pairing, and device linking.\n• Wi-Fi & Multicast: Discovering local TrustDrop peers on the same Wi-Fi network.\n• Notifications & Foreground Service: Accepting incoming drops and keeping transfers alive when leaving the app.",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                Text(
+                    "4. Data Deletion & Retention\nYou can delete your transfer history or entire TrustDrop account immediately inside Settings → Request Data / Account Deletion, or on the web at trustdrop backend /delete-account.",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("Close") } },
+    )
+}
+
+@Composable
+private fun DataDeletionFormDialog(
+    store: TrustDropStore,
+    onDismiss: () -> Unit,
+) {
+    var scopeChoice by remember { mutableStateOf("HISTORY_ONLY") }
+    var selectedReason by remember { mutableStateOf("No longer using TrustDrop") }
+    var feedback by remember { mutableStateOf("") }
+    var confirmUsername by remember { mutableStateOf("") }
+    var receiptRef by remember { mutableStateOf<String?>(null) }
+
+    val reasons = listOf(
+        "No longer using TrustDrop",
+        "Privacy / clear history",
+        "Switching to new phone",
+        "Other",
+    )
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Request Data / Account Deletion") },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                if (receiptRef != null) {
+                    Text(
+                        text = "Deletion request completed.\nReference ID: $receiptRef",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.W700,
+                        color = TrustDropColors.Online,
+                    )
+                } else {
+                    Text(
+                        text = "Choose what data should be erased from TrustDrop servers (${store.userProfile.username}):",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { scopeChoice = "HISTORY_ONLY" },
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        RadioButton(
+                            selected = scopeChoice == "HISTORY_ONLY",
+                            onClick = { scopeChoice = "HISTORY_ONLY" },
+                        )
+                        Column {
+                            Text("Transfer History & Alerts Only", fontWeight = FontWeight.W600, fontSize = 14.sp)
+                            Text("Clears server transfer logs & notifications; keeps account.", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { scopeChoice = "FULL_ACCOUNT" },
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        RadioButton(
+                            selected = scopeChoice == "FULL_ACCOUNT",
+                            onClick = { scopeChoice = "FULL_ACCOUNT" },
+                        )
+                        Column {
+                            Text("Delete Entire Account & All Data", fontWeight = FontWeight.W700, fontSize = 14.sp, color = TrustDropColors.Error)
+                            Text("Permanently erases profile, devices, contacts, groups, passkeys, and history.", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+
+                    Text("Reason", fontWeight = FontWeight.W600, fontSize = 13.sp)
+                    reasons.forEach { reason ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { selectedReason = reason },
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            RadioButton(
+                                selected = selectedReason == reason,
+                                onClick = { selectedReason = reason },
+                            )
+                            Text(reason, fontSize = 13.sp)
+                        }
+                    }
+
+                    OutlinedTextField(
+                        value = feedback,
+                        onValueChange = { feedback = it.take(400) },
+                        label = { Text("Optional notes") },
+                        singleLine = false,
+                        maxLines = 3,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+
+                    if (scopeChoice == "FULL_ACCOUNT") {
+                        OutlinedTextField(
+                            value = confirmUsername,
+                            onValueChange = { confirmUsername = it.take(36) },
+                            label = { Text("Type ${store.userProfile.username} to confirm") },
+                            placeholder = { Text(store.userProfile.username) },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            if (receiptRef != null) {
+                TextButton(onClick = onDismiss) { Text("Done") }
+            } else {
+                val canSubmit = !store.restoreBusy && (
+                    scopeChoice == "HISTORY_ONLY" ||
+                        confirmUsername.trim().equals(store.userProfile.username, ignoreCase = true)
+                    )
+                TextButton(
+                    enabled = canSubmit,
+                    onClick = {
+                        store.requestDataDeletion(
+                            scopeType = scopeChoice,
+                            confirmUsername = confirmUsername.takeIf { scopeChoice == "FULL_ACCOUNT" },
+                            reason = selectedReason,
+                            feedback = feedback,
+                        ) { res ->
+                            receiptRef = res.requestId
+                            if (res.accountDeleted) {
+                                onDismiss()
+                            }
+                        }
+                    },
+                ) {
+                    Text(
+                        text = if (store.restoreBusy) "Deleting…" else if (scopeChoice == "FULL_ACCOUNT") "Delete Account" else "Delete Data",
+                        color = if (scopeChoice == "FULL_ACCOUNT") TrustDropColors.Error else MaterialTheme.colorScheme.primary,
+                    )
+                }
+            }
+        },
+        dismissButton = {
+            if (receiptRef == null) {
+                TextButton(onClick = onDismiss) { Text("Cancel") }
+            }
+        },
     )
 }
 

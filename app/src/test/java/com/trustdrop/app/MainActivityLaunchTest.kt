@@ -59,7 +59,13 @@ class MainActivityLaunchTest {
         repeat(12) { composeTestRule.mainClock.advanceTimeBy(50) }
         assertTrue(composeTestRule.onAllNodesWithText("BACKEND SERVER URL").fetchSemanticsNodes().isEmpty())
 
-        composeTestRule.onNodeWithText("Enter TrustDrop").performClick()
+        // Device step -> Continue -> Passkey onboarding step with Add Passkey & Skip for now
+        composeTestRule.onNodeWithText("Continue").performClick()
+        repeat(12) { composeTestRule.mainClock.advanceTimeBy(50) }
+        assertTrue(composeTestRule.onAllNodesWithText("Add Passkey").fetchSemanticsNodes().isNotEmpty())
+        assertTrue(composeTestRule.onAllNodesWithText("Skip for now").fetchSemanticsNodes().isNotEmpty())
+
+        composeTestRule.onNodeWithText("Skip for now").performClick()
         repeat(12) { composeTestRule.mainClock.advanceTimeBy(50) }
 
         assertTrue(composeTestRule.onAllNodesWithText("Trusted Online").fetchSemanticsNodes().isNotEmpty())
@@ -99,7 +105,9 @@ class MainActivityLaunchTest {
         repeat(12) { composeTestRule.mainClock.advanceTimeBy(50) }
         composeTestRule.onNodeWithText("Continue").performClick()
         repeat(12) { composeTestRule.mainClock.advanceTimeBy(50) }
-        composeTestRule.onNodeWithText("Enter TrustDrop").performClick()
+        composeTestRule.onNodeWithText("Continue").performClick()
+        repeat(12) { composeTestRule.mainClock.advanceTimeBy(50) }
+        composeTestRule.onNodeWithText("Skip for now").performClick()
         repeat(12) { composeTestRule.mainClock.advanceTimeBy(50) }
 
         composeTestRule.onNodeWithContentDescription("My QR Code").performClick()
@@ -130,7 +138,9 @@ class MainActivityLaunchTest {
         repeat(12) { composeTestRule.mainClock.advanceTimeBy(50) }
         composeTestRule.onNodeWithText("Continue").performClick()
         repeat(12) { composeTestRule.mainClock.advanceTimeBy(50) }
-        composeTestRule.onNodeWithText("Enter TrustDrop").performClick()
+        composeTestRule.onNodeWithText("Continue").performClick()
+        repeat(12) { composeTestRule.mainClock.advanceTimeBy(50) }
+        composeTestRule.onNodeWithText("Skip for now").performClick()
         repeat(12) { composeTestRule.mainClock.advanceTimeBy(50) }
 
         // Quick Transfer card is present on Home with Send and Receive

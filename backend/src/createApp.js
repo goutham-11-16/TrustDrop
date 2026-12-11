@@ -12,6 +12,7 @@ import { createDevicesRouter } from './routes/devices.js';
 import { createContactsRouter } from './routes/contacts.js';
 import { createGroupsRouter } from './routes/groups.js';
 import { createTransfersRouter } from './routes/transfers.js';
+import { createLegalRouter } from './routes/legal.js';
 import { createSignalingHub } from './ws/signaling.js';
 import { createFcmSender } from './notifications/fcm.js';
 
@@ -125,6 +126,7 @@ export async function createTrustDropBackend(configOverrides = {}) {
     }
   });
 
+  app.use('/', createLegalRouter({ db, hub }));
   app.use('/api/v1', createAuthRouter({ config, db, requireAuth, hub }));
   app.use('/api/v1', createDevicesRouter({ config, db, requireAuth, hub, fcm }));
   app.use('/api/v1', createContactsRouter({ config, db, requireAuth, hub }));

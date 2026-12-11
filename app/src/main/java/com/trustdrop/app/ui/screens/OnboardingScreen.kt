@@ -124,12 +124,14 @@ fun OnboardingScreen(
     val focusManager = LocalFocusManager.current
 
     BackHandler(enabled = page > 0) {
-        if (page == 3) {
-            store?.cancelDeviceLinkSession()
-            store?.clearRestoreError()
-            page = 0
-        } else {
-            page -= 1
+        when (page) {
+            4 -> {
+                store?.cancelDeviceLinkSession()
+                store?.clearRestoreError()
+                page = 0
+            }
+            3 -> store?.finishOnboardingPasskeyStep()
+            else -> page -= 1
         }
     }
 
@@ -189,7 +191,7 @@ fun OnboardingScreen(
                                 {
                                     runCatching { focusManager.clearFocus(force = true) }
                                     store.clearRestoreError()
-                                    page = 3
+                                    page = 4
                                 }
                             } else null,
                         )
@@ -224,6 +226,14 @@ fun OnboardingScreen(
                                 runCatching { focusManager.clearFocus(force = true) }
                                 onBackendUrlChange(backendUrl)
                                 onComplete(username, displayName, deviceName)
+                                page = 3
+                            },
+                        )
+                        3 -> OnboardingPasskeyStep(
+                            store = store,
+                            onSkipOrDone = {
+                                runCatching { focusManager.clearFocus(force = true) }
+                                store?.finishOnboardingPasskeyStep()
                             },
                         )
                         else -> RestoreStep(
@@ -464,12 +474,108 @@ private fun ColumnScope.DeviceStep(
 
     Spacer(Modifier.height(22.dp))
     OnboardingPillButton(
-        label = "Enter TrustDrop",
+        label = "Continue",
         primary = true,
         enabled = deviceName.isNotBlank(),
         onClick = onFinish,
     )
     Spacer(Modifier.height(12.dp))
+}
+
+@Composable
+private fun ColumnScope.OnboardingPasskeyStep(
+    store: TrustDropStore?,
+    onSkipOrDone: () -> Unit,
+) {
+    val context = LocalContext.current
+    val registering = store?.onboardingRegistering == true
+    val busy = store?.restoreBusy == true || registering
+    val recKey = store?.currentRecoveryKey
+
+    Spacer(Modifier.height(24.dp))
+    OnboardingTitle("Add a Passkey.")
+    Spacer(Modifier.height(10.dp))
+    Text(
+        text = "Save a Passkey in Google Password Manager so uninstalling or switching phones restores your @username, contacts, and groups in 1 tap.",
+        style = MaterialTheme.typography.bodyLarge,
+        color = Color.White.copy(alpha = 0.80f),
+    )
+
+    Spacer(Modifier.height(22.dp))
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(18.dp))
+            .background(Color.White.copy(alpha = 0.12f))
+            .border(0.5.dp, Color.White.copy(alpha = 0.18f), RoundedCornerShape(18.dp))
+            .padding(16.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(Icons.Rounded.Key, contentDescription = null, tint = TrustDropColors.AccentSoft)
+        Spacer(Modifier.width(12.dp))
+        Column {
+            Text("1-Tap Uninstall Recovery", style = MaterialTheme.typography.titleMedium, color = Color.White)
+            Text(
+                text = if (!recKey.isNullOrBlank()) {
+                    "Backup Recovery Key also generated (available anytime in Settings → Security)."
+                } else {
+                    "You can skip now and add a Passkey anytime later inside Settings."
+                },
+                style = MaterialTheme.typography.bodyMedium,
+                fontSize = 12.sp,
+                color = Color.White.copy(alpha = 0.74f),
+            )
+        }
+    }
+
+    if (!store?.restoreError.isNullOrBlank()) {
+        Spacer(Modifier.height(12.dp))
+        Text(
+            text = store?.restoreError.orEmpty(),
+            color = Color(0xFFFFB4AB),
+            fontSize = 13.sp,
+            fontWeight = FontWeight.W600,
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .background(Color(0xFF690005).copy(alpha = 0.55f))
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+        )
+    }
+
+    if (registering) {
+        Spacer(Modifier.height(10.dp))
+        Text(
+            text = "Finalizing account registration…",
+            color = TrustDropColors.AccentSoft,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.W600,
+        )
+    }
+
+    Spacer(Modifier.weight(1f))
+    OnboardingPillButton(
+        label = if (store?.restoreBusy == true) "Opening Passkey Prompt…" else "Add Passkey",
+        primary = true,
+        enabled = !busy && (store?.isBackendConnected == true || store == null),
+        onClick = {
+            if (store == null) {
+                onSkipOrDone()
+            } else {
+                store.registerPasskey(context) {
+                    onSkipOrDone()
+                }
+            }
+        },
+    )
+    Spacer(Modifier.height(10.dp))
+    OnboardingPillButton(
+        label = "Skip for now",
+        primary = false,
+        enabled = true,
+        onClick = onSkipOrDone,
+    )
+    Spacer(Modifier.height(14.dp))
 }
 
 @Composable

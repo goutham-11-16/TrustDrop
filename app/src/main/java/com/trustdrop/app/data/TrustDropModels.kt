@@ -253,6 +253,15 @@ data class PasskeyChallengeOptions(
     val optionsJson: String,
 )
 
+data class DataDeletionResult(
+    val requestId: String,
+    val scope: String,
+    val accountDeleted: Boolean,
+    val deletedHistoryCount: Int = 0,
+    val deletedNotificationCount: Int = 0,
+    val processedAt: String = "",
+)
+
 data class QuickDropSession(
     val quickToken: String,
     val deviceId: String,

@@ -21,6 +21,7 @@ import {
   verifyPasskeyAssertion,
   verifyPasskeyRegistration,
 } from '../security/webauthn.js';
+import { executeUserDataDeletion } from './deletionHelper.js';
 
 const refreshSchema = z.object({
   refreshToken: z.string().min(12).max(256),
@@ -82,6 +83,13 @@ const passkeyLoginVerifySchema = z.object({
   deviceName: z.string().min(1).max(80).default('Android Phone'),
   deviceType: z.enum(['PHONE', 'ANDROID_TV', 'DESKTOP']).default('PHONE'),
   publicKey: z.string().min(16),
+});
+
+const deleteRequestSchema = z.object({
+  scope: z.enum(['HISTORY_ONLY', 'FULL_ACCOUNT']).default('HISTORY_ONLY'),
+  confirmUsername: z.string().max(80).optional(),
+  reason: z.string().max(120).optional(),
+  feedback: z.string().max(1000).optional(),
 });
 
 export function createAuthRouter({ config, db, requireAuth, hub }) {
@@ -1094,6 +1102,37 @@ export function createAuthRouter({ config, db, requireAuth, hub }) {
       if (err?.message && /passkey|signature|clientData|authenticatorData|rp id/i.test(err.message)) {
         return res.status(401).json({ error: err.message });
       }
+      next(err);
+    }
+  });
+
+  // --- Play Store Compliance: Data / Account Deletion Request ---
+
+  router.post('/auth/delete-request', requireAuth, async (req, res, next) => {
+    try {
+      const parsed = deleteRequestSchema.safeParse(req.body || {});
+      if (!parsed.success) {
+        return res.status(400).json({ error: 'Invalid deletion request payload', details: parsed.error.flatten() });
+      }
+      const { scope, confirmUsername } = parsed.data;
+      if (scope === 'FULL_ACCOUNT') {
+        const normConfirm = normalizeUsername(confirmUsername || '');
+        if (!confirmUsername || normConfirm !== req.auth.user.username) {
+          return res.status(400).json({
+            error: `Type ${req.auth.user.username} to confirm permanent account deletion`,
+          });
+        }
+      }
+      const result = await executeUserDataDeletion({
+        db,
+        hub,
+        userId: req.auth.userId,
+        scope,
+        currentJti: req.auth.jti || null,
+        currentTokenExp: req.auth.tokenExp || null,
+      });
+      return res.json(result);
+    } catch (err) {
       next(err);
     }
   });
