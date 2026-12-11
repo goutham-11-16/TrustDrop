@@ -21,7 +21,10 @@ import {
   verifyPasskeyAssertion,
   verifyPasskeyRegistration,
 } from '../security/webauthn.js';
-import { executeUserDataDeletion } from './deletionHelper.js';
+import {
+  cancelScheduledDeletionOnLogin,
+  executeUserDataDeletion,
+} from './deletionHelper.js';
 
 const refreshSchema = z.object({
   refreshToken: z.string().min(12).max(256),
@@ -286,12 +289,18 @@ export function createAuthRouter({ config, db, requireAuth, hub }) {
         return res.status(401).json({ error: 'Challenge already used' });
       }
       await db.run('UPDATE devices SET last_seen = $1 WHERE device_id = $2', [now, row.device_id]);
+      const deletionCheck = await cancelScheduledDeletionOnLogin(db, row.user_id, hub);
+      if (deletionCheck.expiredAndDeleted) {
+        return res.status(401).json({ error: 'Account permanently deleted after 30-day grace period' });
+      }
 
       const session = await issueSessionTokens(db, config, row.user_id, row.device_id);
       return res.json({
         token: session.token,
         refreshToken: session.refreshToken,
         expiresInSeconds: session.expiresInSeconds,
+        deletionCancelledOnLogin: deletionCheck.deletionCancelledOnLogin,
+        previousDeletionScheduledFor: deletionCheck.previousDeletionScheduledFor,
         user: {
           userId: row.user_id,
           username: row.username,
@@ -525,6 +534,13 @@ export function createAuthRouter({ config, db, requireAuth, hub }) {
   }
 
   async function enrollRecoveredDevice({ userId, deviceName, deviceType, publicKey, methodLabel }) {
+    const deletionCheck = await cancelScheduledDeletionOnLogin(db, userId, hub);
+    if (deletionCheck.expiredAndDeleted) {
+      const err = new Error('Account permanently deleted after 30-day grace period');
+      err.statusCode = 401;
+      throw err;
+    }
+
     const now = new Date().toISOString();
     const deviceId = newId('dev');
     const fingerprint = formatPublicKeyFingerprint(publicKey);
@@ -559,6 +575,8 @@ export function createAuthRouter({ config, db, requireAuth, hub }) {
       token: session.token,
       refreshToken: session.refreshToken,
       expiresInSeconds: session.expiresInSeconds,
+      deletionCancelledOnLogin: deletionCheck.deletionCancelledOnLogin,
+      previousDeletionScheduledFor: deletionCheck.previousDeletionScheduledFor,
       user: {
         userId: user.user_id,
         username: user.username,
@@ -646,14 +664,21 @@ export function createAuthRouter({ config, db, requireAuth, hub }) {
         return res.status(401).json({ error: 'Invalid @username or recovery key' });
       }
 
-      const payload = await enrollRecoveredDevice({
-        userId: user.user_id,
-        deviceName: parsed.data.deviceName,
-        deviceType: parsed.data.deviceType,
-        publicKey: parsed.data.publicKey,
-        methodLabel: 'Recovery Key',
-      });
-      return res.status(200).json(payload);
+      try {
+        const payload = await enrollRecoveredDevice({
+          userId: user.user_id,
+          deviceName: parsed.data.deviceName,
+          deviceType: parsed.data.deviceType,
+          publicKey: parsed.data.publicKey,
+          methodLabel: 'Recovery Key',
+        });
+        return res.status(200).json(payload);
+      } catch (err) {
+        if (err?.statusCode === 401) {
+          return res.status(401).json({ error: err.message });
+        }
+        throw err;
+      }
     } catch (err) {
       next(err);
     }
@@ -757,11 +782,18 @@ export function createAuthRouter({ config, db, requireAuth, hub }) {
         return res.status(410).json({ error: 'Device link session expired or already consumed' });
       }
 
+      const deletionCheck = await cancelScheduledDeletionOnLogin(db, delivery.userRow.user_id, hub);
+      if (deletionCheck.expiredAndDeleted) {
+        return res.status(401).json({ error: 'Account permanently deleted after 30-day grace period' });
+      }
+
       return res.json({
         status: 'APPROVED',
         token: delivery.tok.token,
         refreshToken: delivery.tok.refreshToken,
         expiresInSeconds: delivery.tok.expiresInSeconds,
+        deletionCancelledOnLogin: deletionCheck.deletionCancelledOnLogin,
+        previousDeletionScheduledFor: deletionCheck.previousDeletionScheduledFor,
         user: {
           userId: delivery.userRow.user_id,
           username: delivery.userRow.username,
@@ -1099,7 +1131,7 @@ export function createAuthRouter({ config, db, requireAuth, hub }) {
       });
       return res.json(payload);
     } catch (err) {
-      if (err?.message && /passkey|signature|clientData|authenticatorData|rp id/i.test(err.message)) {
+      if (err?.statusCode === 401 || (err?.message && /passkey|signature|clientData|authenticatorData|rp id/i.test(err.message))) {
         return res.status(401).json({ error: err.message });
       }
       next(err);

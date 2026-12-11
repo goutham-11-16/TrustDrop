@@ -61,6 +61,9 @@ async function applySafeColumnMigrations(runner, dialect) {
           'ALTER TABLE contacts ADD COLUMN IF NOT EXISTS expires_at TEXT',
           'ALTER TABLE users ADD COLUMN IF NOT EXISTS recovery_key_hash TEXT',
           'ALTER TABLE users ADD COLUMN IF NOT EXISTS recovery_key_updated_at TEXT',
+          'ALTER TABLE users ADD COLUMN IF NOT EXISTS deletion_requested_at TEXT',
+          'ALTER TABLE users ADD COLUMN IF NOT EXISTS deletion_scheduled_for TEXT',
+          'CREATE INDEX IF NOT EXISTS idx_users_deletion_scheduled ON users(deletion_scheduled_for)',
           'ALTER TABLE devices ADD COLUMN IF NOT EXISTS fcm_token TEXT',
           'ALTER TABLE devices ADD COLUMN IF NOT EXISTS fcm_updated_at TEXT',
         ]
@@ -72,6 +75,9 @@ async function applySafeColumnMigrations(runner, dialect) {
           'ALTER TABLE contacts ADD COLUMN expires_at TEXT',
           'ALTER TABLE users ADD COLUMN recovery_key_hash TEXT',
           'ALTER TABLE users ADD COLUMN recovery_key_updated_at TEXT',
+          'ALTER TABLE users ADD COLUMN deletion_requested_at TEXT',
+          'ALTER TABLE users ADD COLUMN deletion_scheduled_for TEXT',
+          'CREATE INDEX IF NOT EXISTS idx_users_deletion_scheduled ON users(deletion_scheduled_for)',
           'ALTER TABLE devices ADD COLUMN fcm_token TEXT',
           'ALTER TABLE devices ADD COLUMN fcm_updated_at TEXT',
         ];
@@ -193,6 +199,15 @@ export async function createDatabase(config) {
           "DELETE FROM contacts WHERE status IN ('PENDING_INCOMING', 'PENDING_OUTGOING') AND expires_at IS NOT NULL AND expires_at < $1",
           [now],
         );
+        const dueUsers = await pool.query(
+          'SELECT user_id FROM users WHERE deletion_scheduled_for IS NOT NULL AND deletion_scheduled_for <= $1',
+          [now],
+        );
+        for (const u of dueUsers.rows) {
+          await pool.query('DELETE FROM transfer_history WHERE sender_user_id = $1 OR receiver_user_id = $1', [u.user_id]);
+          await pool.query('DELETE FROM passkey_challenges WHERE user_id = $1', [u.user_id]);
+          await pool.query('DELETE FROM users WHERE user_id = $1', [u.user_id]);
+        }
       },
       async transaction(fn) {
         const client = await pool.connect();
@@ -277,6 +292,15 @@ export async function createDatabase(config) {
         "DELETE FROM contacts WHERE status IN ('PENDING_INCOMING', 'PENDING_OUTGOING') AND expires_at IS NOT NULL AND expires_at < $1",
         [now],
       );
+      const dueUsers = await txRunner.all(
+        'SELECT user_id FROM users WHERE deletion_scheduled_for IS NOT NULL AND deletion_scheduled_for <= $1',
+        [now],
+      );
+      for (const u of dueUsers) {
+        await txRunner.run('DELETE FROM transfer_history WHERE sender_user_id = $1 OR receiver_user_id = $1', [u.user_id]);
+        await txRunner.run('DELETE FROM passkey_challenges WHERE user_id = $1', [u.user_id]);
+        await txRunner.run('DELETE FROM users WHERE user_id = $1', [u.user_id]);
+      }
     },
     async transaction(fn) {
       db.exec('BEGIN IMMEDIATE');

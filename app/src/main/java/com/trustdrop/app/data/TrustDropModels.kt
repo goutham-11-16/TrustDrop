@@ -247,6 +247,8 @@ data class DeviceLinkPollResult(
     val refreshToken: String? = null,
     val user: UserProfile? = null,
     val device: UserDevice? = null,
+    val deletionCancelledOnLogin: Boolean = false,
+    val previousDeletionScheduledFor: String? = null,
 )
 
 data class PasskeyChallengeOptions(
@@ -258,6 +260,9 @@ data class DataDeletionResult(
     val requestId: String,
     val scope: String,
     val accountDeleted: Boolean,
+    val scheduledForPermanentDeletion: Boolean = false,
+    val gracePeriodDays: Int = 30,
+    val deletionScheduledFor: String? = null,
     val deletedHistoryCount: Int = 0,
     val deletedNotificationCount: Int = 0,
     val processedAt: String = "",

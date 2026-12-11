@@ -187,6 +187,31 @@ class BackendIntegrationTest {
             val hist = api.getHistory(baseUrl, refreshedA.token)
             assertTrue(hist.any { it.fileName == "hello_from_kotlin.txt" && it.sha256Verified })
 
+            // Verify 30-day scheduled deletion + returning within 30 days terminates deletion & preserves data
+            val delSched = api.requestDataDeletion(
+                serverUrl = baseUrl,
+                token = refreshedA.token,
+                scope = "FULL_ACCOUNT",
+                confirmUsername = regA.user.username,
+                reason = "Testing grace window",
+            )
+            assertTrue(delSched.scheduledForPermanentDeletion)
+            assertEquals(30, delSched.gracePeriodDays)
+            assertTrue(!delSched.deletionScheduledFor.isNullOrBlank())
+
+            val recoveredA = api.recoverWithKey(
+                serverUrl = baseUrl,
+                usernameOrHandle = regA.user.username,
+                recoveryKey = regA.recoveryKey!!,
+                deviceName = "Restored Pixel",
+                deviceType = DeviceType.PHONE,
+                publicKeyBase64 = DeviceKeyManager(null).getOrCreatePublicKeyBase64(),
+            )
+            assertTrue(recoveredA.deletionCancelledOnLogin)
+            assertTrue(!recoveredA.previousDeletionScheduledFor.isNullOrBlank())
+            val histAfterReturn = api.getHistory(baseUrl, recoveredA.token)
+            assertTrue(histAfterReturn.any { it.fileName == "hello_from_kotlin.txt" })
+
             wsA.close(1000, "done")
             wsB.close(1000, "done")
             Unit

@@ -695,4 +695,19 @@ fun TrustDropShell(store: TrustDropStore) {
             onReject = { store.rejectIncomingTransfer() },
         )
     }
+
+    store.deletionCancelledPopupInfo?.let { msg ->
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { store.dismissDeletionCancelledPopup() },
+            title = { Text("Account Deletion Terminated") },
+            text = { Text(msg) },
+            confirmButton = {
+                androidx.compose.material3.TextButton(
+                    onClick = { store.dismissDeletionCancelledPopup() },
+                ) {
+                    Text("Got It")
+                }
+            },
+        )
+    }
 }

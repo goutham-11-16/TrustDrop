@@ -89,8 +89,9 @@ export function createLegalRouter({ db, hub }) {
             <li><strong>Notifications &amp; Foreground Data Sync:</strong> Used for incoming transfer requests, live progress, and optional Always Ready background availability.</li>
             <li><strong>Wi-Fi / Multicast:</strong> Used solely to discover your local TrustDrop devices on the same Wi-Fi LAN.</li>
           </ul>
-          <h2>4. Data Deletion &amp; User Control</h2>
-          <p>You can delete your transfer history or permanently erase your entire TrustDrop account inside the app under <strong>Settings &rarr; Legal, Privacy &amp; Data &rarr; Request Data / Account Deletion</strong> or via the web form at <a href="/delete-account">/delete-account</a>.</p>
+          <h2>4. Data Deletion &amp; 30-Day Grace Period</h2>
+          <p>You can clear transfer history immediately or request permanent account deletion inside the app under <strong>Settings &rarr; Legal, Privacy &amp; Data &rarr; Request Data / Account Deletion</strong> or via the web form at <a href="/delete-account">/delete-account</a>.</p>
+          <p>Full account deletion enters a <strong>30-day grace period</strong> before permanent erasure. If you sign back in within those 30 days, the deletion request is automatically terminated and all your data remains intact.</p>
         `,
       }),
     );
@@ -197,12 +198,14 @@ export function createLegalRouter({ db, hub }) {
       }
       return res.type('html').send(
         renderLegalPage({
-          title: 'Deletion Completed',
-          heading: 'Deletion Request Processed',
+          title: result.scheduledForPermanentDeletion ? 'Deletion Scheduled (30 Days)' : 'Deletion Completed',
+          heading: result.scheduledForPermanentDeletion
+            ? 'Account Scheduled for Deletion in 30 Days'
+            : 'Deletion Request Processed',
           subtitle: `Reference ID: ${result.requestId}`,
           bodyHtml: `<div class="alert ok">${
-            result.accountDeleted
-              ? `Account ${escapeHtml(user.username)} and all associated server data (devices, keys, contacts, groups, history, notifications) have been permanently deleted.`
+            result.scheduledForPermanentDeletion
+              ? `Account ${escapeHtml(user.username)} has been signed out and scheduled for permanent deletion on <strong>${escapeHtml((result.deletionScheduledFor || '').slice(0, 10))}</strong> (30-day grace period). If you log back in before that date, the deletion request is automatically terminated and all your data stays intact.`
               : `Cleared ${result.deletedHistoryCount} transfer history record(s) and ${result.deletedNotificationCount} notification(s) for ${escapeHtml(user.username)}.`
           }</div><p>Processed at: ${escapeHtml(result.processedAt)}</p>`,
         }),

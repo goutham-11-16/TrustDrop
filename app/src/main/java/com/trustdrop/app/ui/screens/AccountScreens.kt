@@ -1186,7 +1186,7 @@ private fun DataDeletionFormDialog(
     var selectedReason by remember { mutableStateOf("No longer using TrustDrop") }
     var feedback by remember { mutableStateOf("") }
     var confirmUsername by remember { mutableStateOf("") }
-    var receiptRef by remember { mutableStateOf<String?>(null) }
+    var submittedResult by remember { mutableStateOf<com.trustdrop.app.data.DataDeletionResult?>(null) }
 
     val reasons = listOf(
         "No longer using TrustDrop",
@@ -1195,21 +1195,48 @@ private fun DataDeletionFormDialog(
         "Other",
     )
 
+    val handleClose: () -> Unit = {
+        val res = submittedResult
+        if (res != null && (res.scheduledForPermanentDeletion || res.accountDeleted)) {
+            store.finalizeScheduledAccountDeletion()
+        }
+        onDismiss()
+    }
+
     AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("Request Data / Account Deletion") },
+        onDismissRequest = handleClose,
+        title = {
+            Text(
+                when {
+                    submittedResult?.scheduledForPermanentDeletion == true -> "Account Deletion Scheduled (30 Days)"
+                    submittedResult != null -> "Deletion Completed"
+                    else -> "Request Data / Account Deletion"
+                },
+            )
+        },
         text = {
             Column(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                if (receiptRef != null) {
-                    Text(
-                        text = "Deletion request completed.\nReference ID: $receiptRef",
-                        style = MaterialTheme.typography.bodyMedium,
-                        fontWeight = FontWeight.W700,
-                        color = TrustDropColors.Online,
-                    )
+                val done = submittedResult
+                if (done != null) {
+                    if (done.scheduledForPermanentDeletion || done.accountDeleted) {
+                        val dateText = done.deletionScheduledFor?.take(10)?.ifBlank { null } ?: "30 days from today"
+                        Text(
+                            text = "Your account will be permanently deleted on $dateText (${done.gracePeriodDays}-day grace period).\n\nIf you log back in within 30 days using your Passkey, Recovery Key, or another signed-in device, your deletion request will be automatically terminated and all your data will remain intact.\n\nReference ID: ${done.requestId}",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.W600,
+                            color = TrustDropColors.AccentSoft,
+                        )
+                    } else {
+                        Text(
+                            text = "Cleared ${done.deletedHistoryCount} history item(s) and ${done.deletedNotificationCount} alert(s).\nReference ID: ${done.requestId}",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.W700,
+                            color = TrustDropColors.Online,
+                        )
+                    }
                 } else {
                     Text(
                         text = "Choose what data should be erased from TrustDrop servers (${store.userProfile.username}):",
@@ -1245,7 +1272,7 @@ private fun DataDeletionFormDialog(
                         )
                         Column {
                             Text("Delete Entire Account & All Data", fontWeight = FontWeight.W700, fontSize = 14.sp, color = TrustDropColors.Error)
-                            Text("Permanently erases profile, devices, contacts, groups, passkeys, and history.", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text("Deletes permanently after a 30-day grace period. Log back in anytime within 30 days to cancel and keep all data.", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     }
 
@@ -1288,8 +1315,10 @@ private fun DataDeletionFormDialog(
             }
         },
         confirmButton = {
-            if (receiptRef != null) {
-                TextButton(onClick = onDismiss) { Text("Done") }
+            if (submittedResult != null) {
+                TextButton(onClick = handleClose) {
+                    Text(if (submittedResult?.scheduledForPermanentDeletion == true) "OK, Sign Out" else "Done")
+                }
             } else {
                 val canSubmit = !store.restoreBusy && (
                     scopeChoice == "HISTORY_ONLY" ||
@@ -1304,22 +1333,19 @@ private fun DataDeletionFormDialog(
                             reason = selectedReason,
                             feedback = feedback,
                         ) { res ->
-                            receiptRef = res.requestId
-                            if (res.accountDeleted) {
-                                onDismiss()
-                            }
+                            submittedResult = res
                         }
                     },
                 ) {
                     Text(
-                        text = if (store.restoreBusy) "Deleting…" else if (scopeChoice == "FULL_ACCOUNT") "Delete Account" else "Delete Data",
+                        text = if (store.restoreBusy) "Scheduling…" else if (scopeChoice == "FULL_ACCOUNT") "Schedule 30-Day Deletion" else "Delete Data",
                         color = if (scopeChoice == "FULL_ACCOUNT") TrustDropColors.Error else MaterialTheme.colorScheme.primary,
                     )
                 }
             }
         },
         dismissButton = {
-            if (receiptRef == null) {
+            if (submittedResult == null) {
                 TextButton(onClick = onDismiss) { Text("Cancel") }
             }
         },

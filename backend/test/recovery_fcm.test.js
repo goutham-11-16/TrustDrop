@@ -525,11 +525,58 @@ test('Play Store Compliance: Legal HTML routes and Authenticated + Public Data D
       },
     });
     assert.equal(goodPubDel.status, 200);
-    assert.equal(goodPubDel.data.accountDeleted, true);
+    assert.equal(goodPubDel.data.accountDeleted, false);
+    assert.equal(goodPubDel.data.scheduledForPermanentDeletion, true);
+    assert.equal(goodPubDel.data.gracePeriodDays, 30);
+    assert.ok(goodPubDel.data.deletionScheduledFor);
 
-    // Session token is now invalid / account gone
-    const meAfter = await api(baseUrl, '/auth/me', { token: reg.data.token });
-    assert.equal(meAfter.status, 401);
+    // Refresh token issued prior to deletion request is revoked so silent refresh cannot bypass login check
+    const staleRefresh = await api(baseUrl, '/auth/refresh', {
+      method: 'POST',
+      body: { refreshToken: reg.data.refreshToken },
+    });
+    assert.equal(staleRefresh.status, 401);
+
+    // Returning within 30 days and logging in cancels scheduled deletion and preserves data
+    const returnLogin = await api(baseUrl, '/auth/recover', {
+      method: 'POST',
+      body: {
+        usernameOrHandle: '@delete_me_user',
+        recoveryKey: reg.data.recoveryKey,
+        deviceName: 'Returning Phone',
+        deviceType: 'PHONE',
+        publicKey: genEdKey(),
+      },
+    });
+    assert.equal(returnLogin.status, 200);
+    assert.equal(returnLogin.data.deletionCancelledOnLogin, true);
+    assert.ok(returnLogin.data.previousDeletionScheduledFor);
+
+    const meRestored = await api(baseUrl, '/auth/me', { token: returnLogin.data.token });
+    assert.equal(meRestored.status, 200);
+    assert.equal(meRestored.data.user.username, '@delete_me_user');
+
+    // Now schedule full deletion again via authenticated endpoint and simulate >30 days elapsed
+    const schedAgain = await api(baseUrl, '/auth/delete-request', {
+      method: 'POST',
+      token: returnLogin.data.token,
+      body: { scope: 'FULL_ACCOUNT', confirmUsername: '@delete_me_user' },
+    });
+    assert.equal(schedAgain.status, 200);
+    assert.equal(schedAgain.data.scheduledForPermanentDeletion, true);
+
+    const pastIso = new Date(Date.now() - 60_000).toISOString();
+    await backend.db.run(
+      'UPDATE users SET deletion_scheduled_for = $1 WHERE user_id = $2',
+      [pastIso, reg.data.user.userId],
+    );
+    await backend.db.cleanupExpired();
+
+    const userRowAfterExpiry = await backend.db.get(
+      'SELECT user_id FROM users WHERE user_id = $1',
+      [reg.data.user.userId],
+    );
+    assert.equal(userRowAfterExpiry, null);
   } finally {
     await backend.close();
   }

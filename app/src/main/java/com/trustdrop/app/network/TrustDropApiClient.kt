@@ -47,6 +47,8 @@ data class AuthResult(
     val user: UserProfile,
     val device: UserDevice,
     val recoveryKey: String? = null,
+    val deletionCancelledOnLogin: Boolean = false,
+    val previousDeletionScheduledFor: String? = null,
 )
 
 data class RefreshedTokenPair(
@@ -218,6 +220,8 @@ class TrustDropApiClient {
             expiresInSeconds = ver.optInt("expiresInSeconds", 900),
             user = parseUser(ver.getJSONObject("user")),
             device = parseDevice(ver.getJSONObject("device"), isCurrentOverride = true),
+            deletionCancelledOnLogin = ver.optBoolean("deletionCancelledOnLogin", false),
+            previousDeletionScheduledFor = ver.optString("previousDeletionScheduledFor").takeIf { it.isNotBlank() && it != "null" },
         )
     }
 
@@ -314,6 +318,8 @@ class TrustDropApiClient {
             expiresInSeconds = res.optInt("expiresInSeconds", 900),
             user = parseUser(res.getJSONObject("user")),
             device = parseDevice(res.getJSONObject("device"), isCurrentOverride = true),
+            deletionCancelledOnLogin = res.optBoolean("deletionCancelledOnLogin", false),
+            previousDeletionScheduledFor = res.optString("previousDeletionScheduledFor").takeIf { it.isNotBlank() && it != "null" },
         )
     }
 
@@ -350,6 +356,8 @@ class TrustDropApiClient {
                 refreshToken = res.optString("refreshToken").takeIf { it.isNotBlank() && it != "null" },
                 user = res.optJSONObject("user")?.let(::parseUser),
                 device = res.optJSONObject("device")?.let { parseDevice(it, isCurrentOverride = true) },
+                deletionCancelledOnLogin = res.optBoolean("deletionCancelledOnLogin", false),
+                previousDeletionScheduledFor = res.optString("previousDeletionScheduledFor").takeIf { it.isNotBlank() && it != "null" },
             )
         } else {
             DeviceLinkPollResult(status = status)
@@ -419,6 +427,8 @@ class TrustDropApiClient {
             expiresInSeconds = res.optInt("expiresInSeconds", 900),
             user = parseUser(res.getJSONObject("user")),
             device = parseDevice(res.getJSONObject("device"), isCurrentOverride = true),
+            deletionCancelledOnLogin = res.optBoolean("deletionCancelledOnLogin", false),
+            previousDeletionScheduledFor = res.optString("previousDeletionScheduledFor").takeIf { it.isNotBlank() && it != "null" },
         )
     }
 
@@ -439,6 +449,9 @@ class TrustDropApiClient {
             requestId = res.optString("requestId"),
             scope = res.optString("scope", scope),
             accountDeleted = res.optBoolean("accountDeleted", false),
+            scheduledForPermanentDeletion = res.optBoolean("scheduledForPermanentDeletion", false),
+            gracePeriodDays = res.optInt("gracePeriodDays", 30),
+            deletionScheduledFor = res.optString("deletionScheduledFor").takeIf { it.isNotBlank() && it != "null" },
             deletedHistoryCount = res.optInt("deletedHistoryCount", 0),
             deletedNotificationCount = res.optInt("deletedNotificationCount", 0),
             processedAt = res.optString("processedAt"),

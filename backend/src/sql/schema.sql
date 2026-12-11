@@ -7,6 +7,8 @@ CREATE TABLE IF NOT EXISTS users (
   display_name TEXT NOT NULL,
   invite_code TEXT NOT NULL UNIQUE,
   profile_image TEXT,
+  deletion_requested_at TEXT,
+  deletion_scheduled_for TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );

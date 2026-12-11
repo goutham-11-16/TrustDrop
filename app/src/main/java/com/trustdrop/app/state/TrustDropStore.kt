@@ -178,6 +178,13 @@ class TrustDropStore(
     var lastDeletionReceipt by mutableStateOf<DataDeletionResult?>(null)
         private set
 
+    var deletionCancelledPopupInfo by mutableStateOf<String?>(null)
+        private set
+
+    fun dismissDeletionCancelledPopup() {
+        deletionCancelledPopupInfo = null
+    }
+
     private var deviceLinkPollJob: Job? = null
 
     var myDevices by mutableStateOf(
@@ -774,6 +781,14 @@ class TrustDropStore(
                 "trustdrop://recover?username=${URLEncoder.encode(auth.user.username, "UTF-8")}&key=${URLEncoder.encode(auth.recoveryKey, "UTF-8")}"
             hasRecoveryKeyOnServer = true
             sessionPrefs.saveRecoveryKeyPreview(auth.recoveryKey)
+        }
+        if (auth.deletionCancelledOnLogin) {
+            val scheduledDate = auth.previousDeletionScheduledFor?.take(10)?.ifBlank { null }
+            deletionCancelledPopupInfo = if (scheduledDate != null) {
+                "Welcome back! Your account was scheduled for permanent deletion on $scheduledDate. Because you logged in within the 30-day grace period, your deletion request has been terminated and all your data remains intact."
+            } else {
+                "Welcome back! Because you logged in within the 30-day grace period, your account deletion request has been terminated and all your data remains intact."
+            }
         }
         activeTransfers = emptyList()
         transferHistory = emptyList()
@@ -4234,6 +4249,8 @@ class TrustDropStore(
                                     refreshToken = poll.refreshToken,
                                     user = poll.user,
                                     device = poll.device,
+                                    deletionCancelledOnLogin = poll.deletionCancelledOnLogin,
+                                    previousDeletionScheduledFor = poll.previousDeletionScheduledFor,
                                 ),
                                 url = settings.backendUrl,
                             )
@@ -4336,34 +4353,7 @@ class TrustDropStore(
                 }
             }.onSuccess { receipt ->
                 lastDeletionReceipt = receipt
-                if (receipt.accountDeleted) {
-                    appContext?.let { TrustDropAppHolder.syncAlwaysReadyService(it, enabled = false, hasSession = false) }
-                    periodicSyncJob?.cancel()
-                    periodicSyncJob = null
-                    stopLanTransport()
-                    closeWebSocket()
-                    sessionPrefs.clearAuth()
-                    authToken = null
-                    refreshToken = null
-                    tokenIssuedAtMs = 0L
-                    currentDeviceId = ""
-                    currentRecoveryKey = null
-                    recoveryKeyQrPayload = null
-                    fcmPushActiveOnServer = false
-                    passkeyCount = 0
-                    isBackendConnected = false
-                    wsConnected = false
-                    contacts = emptyList()
-                    groups = emptyList()
-                    activeTransfers = emptyList()
-                    transferHistory = emptyList()
-                    notifications = emptyList()
-                    myDevices = myDevices.filter { it.isCurrentDevice }
-                    userProfile = userProfile.copy(userId = "", inviteCode = "")
-                    backendStatusText = "Account Deleted"
-                    showOnboarding = true
-                    showMessage("Account permanently deleted (Ref: ${receipt.requestId})")
-                } else {
+                if (!receipt.scheduledForPermanentDeletion && !receipt.accountDeleted) {
                     transferHistory = emptyList()
                     notifications = emptyList()
                     showMessage("Deleted ${receipt.deletedHistoryCount} history items & alerts (Ref: ${receipt.requestId})")
@@ -4376,6 +4366,42 @@ class TrustDropStore(
             }
             restoreBusy = false
         }
+    }
+
+    fun finalizeScheduledAccountDeletion() {
+        val scheduledDate = lastDeletionReceipt?.deletionScheduledFor?.take(10)?.ifBlank { null }
+        appContext?.let { TrustDropAppHolder.syncAlwaysReadyService(it, enabled = false, hasSession = false) }
+        periodicSyncJob?.cancel()
+        periodicSyncJob = null
+        stopLanTransport()
+        closeWebSocket()
+        sessionPrefs.clearAuth()
+        authToken = null
+        refreshToken = null
+        tokenIssuedAtMs = 0L
+        currentDeviceId = ""
+        currentRecoveryKey = null
+        recoveryKeyQrPayload = null
+        fcmPushActiveOnServer = false
+        passkeyCount = 0
+        isBackendConnected = false
+        wsConnected = false
+        contacts = emptyList()
+        groups = emptyList()
+        activeTransfers = emptyList()
+        transferHistory = emptyList()
+        notifications = emptyList()
+        myDevices = myDevices.filter { it.isCurrentDevice }
+        userProfile = userProfile.copy(userId = "", inviteCode = "")
+        backendStatusText = "Deletion Scheduled (30 Days)"
+        showOnboarding = true
+        showMessage(
+            if (scheduledDate != null) {
+                "Account scheduled for deletion on $scheduledDate. Log back in within 30 days to cancel."
+            } else {
+                "Account scheduled for deletion in 30 days. Log back in anytime to cancel."
+            },
+        )
     }
 
     fun signInWithPasskey(
