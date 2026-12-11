@@ -125,7 +125,6 @@ import com.trustdrop.app.ui.components.QrCode
 import com.trustdrop.app.ui.components.StatusBadgePill
 import com.trustdrop.app.ui.components.TrustDropGlyph
 import com.trustdrop.app.ui.components.TrustDropOnboardingPalettes
-import com.trustdrop.app.ui.components.cyclingMeshPalette
 import com.trustdrop.app.ui.components.frostedGlassCard
 import com.trustdrop.app.ui.components.liquidGlass
 import com.trustdrop.app.ui.theme.TrustDropColors
@@ -160,7 +159,7 @@ fun TrustDropTvRoot(
         }
     }
 
-    val meshPalette = cyclingMeshPalette(TrustDropOnboardingPalettes, holdMillis = 7_500L)
+    val meshPalette = remember { TrustDropOnboardingPalettes.first() }
 
     CompositionLocalProvider(
         LocalLiquidGlassEnabled provides store.settings.liquidGlassEnabled,
@@ -172,10 +171,11 @@ fun TrustDropTvRoot(
             contentColor = Color.White,
         ) {
             Box(modifier = Modifier.fillMaxSize()) {
+                // Static unblurred radial gradient avoids costly 60fps full-screen blur passes on TV GPUs
                 MeshGradientBackground(
                     palette = meshPalette,
-                    blurRadius = 72.dp,
-                    driftMillis = 12_000,
+                    blurRadius = 0.dp,
+                    animate = false,
                 )
                 Box(
                     modifier = Modifier
@@ -445,8 +445,8 @@ private fun TvDashboardScreen(store: TrustDropStore) {
     var selectedSection by remember { mutableIntStateOf(0) } // 0=Receive, 1=Send, 2=History, 3=Settings
     var selectedHistoryId by remember { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(Unit) {
-        if (store.quickDropSession == null) {
+    LaunchedEffect(store.isBackendConnected) {
+        if (store.isBackendConnected && store.quickDropSession == null && !store.quickDropBusy) {
             store.generateQuickDropSession()
         }
     }
@@ -640,6 +640,17 @@ private fun TvReceivePane(store: TrustDropStore) {
                         .padding(12.dp),
                 ) {
                     QrCode(content = quick.qrPayload, size = 190.dp)
+                }
+            } else if (!store.quickDropError.isNullOrBlank()) {
+                Box(
+                    modifier = Modifier.size(190.dp).padding(12.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = store.quickDropError.orEmpty(),
+                        color = TrustDropColors.Error,
+                        fontSize = 12.sp,
+                    )
                 }
             } else {
                 Box(modifier = Modifier.size(190.dp), contentAlignment = Alignment.Center) {
@@ -1415,9 +1426,36 @@ private fun TvSettingsPane(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Column(Modifier.weight(1f)) {
+                    Text("FCM High-Priority Push", fontWeight = FontWeight.W700, fontSize = 15.sp, color = Color.White)
+                    Text(
+                        text = if (store.fcmPushActiveOnServer) {
+                            "Active — wakes TV instantly on incoming drops"
+                        } else if (store.settings.fcmPushEnabled) {
+                            "Default ON — wakes TV on incoming drops once Firebase is linked"
+                        } else {
+                            "Paused — enable to wake TV via push"
+                        },
+                        color = Color(0xFFA2B4D4),
+                        fontSize = 12.sp,
+                    )
+                }
+                Switch(
+                    checked = store.settings.fcmPushEnabled,
+                    onCheckedChange = { store.setFcmPushEnabled(it) },
+                )
+            }
+
+            Spacer(Modifier.height(4.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
                     Text("Always Ready in Background", fontWeight = FontWeight.W700, fontSize = 15.sp, color = Color.White)
                     Text(
-                        text = if (store.settings.alwaysReadyEnabled) "Active — TV stays reachable when app closes" else "Off — runs while TV app is open",
+                        text = if (store.settings.alwaysReadyEnabled) "Active — optional fallback listener for non-GMS TVs" else "Optional fallback for TVs without Play Services",
                         color = Color(0xFFA2B4D4),
                         fontSize = 12.sp,
                     )

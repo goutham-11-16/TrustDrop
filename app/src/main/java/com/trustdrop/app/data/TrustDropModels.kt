@@ -221,6 +221,7 @@ data class AppSettingsState(
     val saveRelativePath: String = "Download/TrustDrop",
     val saveTreeUri: String? = null,
     val saveTreeLabel: String = "",
+    val fcmPushEnabled: Boolean = true,
     val alwaysReadyEnabled: Boolean = false,
     val backendUrl: String = "https://3000-agrfsfzpytccx5pfvelbqk77cu.instabox.tech",
     val backupBackendUrl: String = "https://trustdrop-backend-three.vercel.app",

@@ -17,6 +17,7 @@ data class PersistedSession(
     val saveRelativePath: String = DEFAULT_SAVE_RELATIVE_PATH,
     val saveTreeUri: String? = null,
     val saveTreeLabel: String = "",
+    val fcmPushEnabled: Boolean = true,
     val alwaysReadyEnabled: Boolean = false,
     val fcmToken: String? = null,
     val savedRecoveryKeyPreview: String? = null,
@@ -62,6 +63,7 @@ class TrustDropSessionPrefs(context: Context?) {
                 ?: PersistedSession.DEFAULT_SAVE_RELATIVE_PATH,
             saveTreeUri = prefs.getString("save_tree_uri", null)?.takeIf { it.isNotBlank() },
             saveTreeLabel = prefs.getString("save_tree_label", "") ?: "",
+            fcmPushEnabled = prefs.getBoolean("fcm_push_enabled", true),
             alwaysReadyEnabled = prefs.getBoolean("always_ready_enabled", false),
             fcmToken = prefs.getString("fcm_token", null)?.takeIf { it.isNotBlank() },
             savedRecoveryKeyPreview = prefs.getString("recovery_key_preview", null)?.takeIf { it.isNotBlank() },
@@ -109,6 +111,10 @@ class TrustDropSessionPrefs(context: Context?) {
             ?.putString("save_tree_uri", treeUri)
             ?.putString("save_tree_label", treeLabel)
             ?.apply()
+    }
+
+    fun saveFcmPushEnabled(enabled: Boolean) {
+        prefs?.edit()?.putBoolean("fcm_push_enabled", enabled)?.apply()
     }
 
     fun saveAlwaysReadyEnabled(enabled: Boolean) {

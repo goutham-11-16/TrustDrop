@@ -48,6 +48,8 @@ class RecoveryAndBackgroundTest {
 
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
         val store = TrustDropStore(scope, context)
+        assertTrue(store.settings.fcmPushEnabled)
+        assertTrue(prefs.load().fcmPushEnabled)
         assertFalse(store.settings.alwaysReadyEnabled)
 
         store.setAlwaysReadyBackground(true)

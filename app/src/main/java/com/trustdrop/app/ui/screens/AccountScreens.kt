@@ -915,9 +915,21 @@ fun SettingsScreen(
                 )
                 GroupedDivider()
                 GroupedToggleRow(
+                    icon = Icons.Rounded.Notifications,
+                    title = "FCM High-Priority Push",
+                    subtitle = if (store.fcmPushActiveOnServer) {
+                        "Default ON · Instant wake active for closed devices"
+                    } else {
+                        "Default ON · Auto-activates instant wake once Firebase is linked"
+                    },
+                    checked = store.settings.fcmPushEnabled,
+                    onCheckedChange = { checked -> store.setFcmPushEnabled(checked) },
+                )
+                GroupedDivider()
+                GroupedToggleRow(
                     icon = Icons.Rounded.Shield,
                     title = "Always Ready in Background",
-                    subtitle = "Keep background listener alive when app is closed (great without FCM)",
+                    subtitle = "Optional fallback listener for devices without Play Services",
                     checked = store.settings.alwaysReadyEnabled,
                     onCheckedChange = { checked -> store.setAlwaysReadyBackground(checked) },
                 )
@@ -925,19 +937,19 @@ fun SettingsScreen(
                 GroupedRow(
                     icon = Icons.Rounded.Notifications,
                     title = "Background Reachability",
-                    subtitle = if (store.fcmPushActiveOnServer) {
-                        "High-priority Push wakes this device when app is closed"
-                    } else if (store.settings.alwaysReadyEnabled) {
-                        "Persistent Always Ready listener active"
-                    } else {
-                        "Active while app is open or Always Ready is toggled ON"
+                    subtitle = when {
+                        store.fcmPushActiveOnServer -> "High-priority Push wakes this device when app is closed"
+                        store.settings.fcmPushEnabled -> "FCM Push enabled by default (~0% idle battery)"
+                        store.settings.alwaysReadyEnabled -> "Persistent Always Ready listener active"
+                        else -> "Live WebSocket active while app is open"
                     },
                     value = when {
-                        store.fcmPushActiveOnServer -> "FCM Push"
+                        store.fcmPushActiveOnServer -> "FCM Active"
+                        store.settings.fcmPushEnabled -> "FCM On"
                         store.settings.alwaysReadyEnabled -> "Always On"
                         else -> "Live WS"
                     },
-                    iconTint = if (store.fcmPushActiveOnServer || store.settings.alwaysReadyEnabled) TrustDropColors.Online else TrustDropColors.AccentSoft,
+                    iconTint = if (store.fcmPushActiveOnServer || store.settings.fcmPushEnabled || store.settings.alwaysReadyEnabled) TrustDropColors.Online else TrustDropColors.AccentSoft,
                     showChevron = false,
                 )
             }

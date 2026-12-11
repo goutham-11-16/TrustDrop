@@ -19,6 +19,7 @@ class TrustDropFcmService : FirebaseMessagingService() {
 
     override fun onMessageReceived(message: RemoteMessage) {
         super.onMessageReceived(message)
+        if (!TrustDropSessionPrefs(applicationContext).load().fcmPushEnabled) return
         val data = message.data
         if (data.isEmpty()) return
         if (data["type"] == "transfer:offer") {

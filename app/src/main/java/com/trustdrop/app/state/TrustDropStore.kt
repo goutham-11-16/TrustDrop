@@ -137,6 +137,7 @@ class TrustDropStore(
             saveRelativePath = initialPersisted.saveRelativePath,
             saveTreeUri = initialPersisted.saveTreeUri,
             saveTreeLabel = initialPersisted.saveTreeLabel,
+            fcmPushEnabled = initialPersisted.fcmPushEnabled,
             alwaysReadyEnabled = initialPersisted.alwaysReadyEnabled,
             backendUrl = initialPersisted.serverUrl,
             backupBackendUrl = initialPersisted.backupServerUrl,
@@ -4016,6 +4017,18 @@ class TrustDropStore(
         }
     }
 
+    fun setFcmPushEnabled(enabled: Boolean) {
+        settings = settings.copy(fcmPushEnabled = enabled)
+        sessionPrefs.saveFcmPushEnabled(enabled)
+        if (enabled) {
+            syncFcmTokenAsync()
+            showMessage("FCM High-Priority Push enabled")
+        } else {
+            fcmPushActiveOnServer = false
+            showMessage("FCM Push paused")
+        }
+    }
+
     fun setAlwaysReadyBackground(enabled: Boolean) {
         settings = settings.copy(alwaysReadyEnabled = enabled)
         sessionPrefs.saveAlwaysReadyEnabled(enabled)
@@ -4029,6 +4042,7 @@ class TrustDropStore(
 
     fun syncFcmTokenAsync(overrideToken: String? = null) {
         val ctx = appContext ?: return
+        if (!settings.fcmPushEnabled && overrideToken.isNullOrBlank()) return
         if (showOnboarding || (authToken.isNullOrBlank() && refreshToken.isNullOrBlank())) return
         val cached = overrideToken?.takeIf { it.isNotBlank() } ?: sessionPrefs.load().fcmToken
         if (!cached.isNullOrBlank()) {

@@ -62,23 +62,30 @@ fun MeshGradientBackground(
     blurRadius: Dp = 64.dp,
     driftMillis: Int = 7_000,
     colorFadeMillis: Int = 4_500,
+    animate: Boolean = true,
 ) {
     val colors = (palette.colors + TrustDropOnboardingPalettes.first().colors).take(4)
-    val animatedColors = colors.mapIndexed { index, color ->
-        animateColorAsState(color, tween(colorFadeMillis), label = "mesh$index").value
+    val animatedColors = if (animate) {
+        colors.mapIndexed { index, color ->
+            animateColorAsState(color, tween(colorFadeMillis), label = "mesh$index").value
+        }
+    } else {
+        colors
     }
-    val baseColor by animateColorAsState(
-        colors.first().copy(
-            red = colors.first().red * 0.25f,
-            green = colors.first().green * 0.25f,
-            blue = colors.first().blue * 0.25f,
-        ),
-        tween(colorFadeMillis),
-        label = "meshBase",
+    val targetBase = colors.first().copy(
+        red = colors.first().red * 0.25f,
+        green = colors.first().green * 0.25f,
+        blue = colors.first().blue * 0.25f,
     )
+    val baseColor = if (animate) {
+        animateColorAsState(targetBase, tween(colorFadeMillis), label = "meshBase").value
+    } else {
+        targetBase
+    }
 
     val phase = remember { Animatable(0f) }
-    LaunchedEffect(Unit) {
+    LaunchedEffect(animate) {
+        if (!animate) return@LaunchedEffect
         while (isActive) {
             phase.animateTo(
                 targetValue = phase.value + (2 * PI).toFloat(),
@@ -87,12 +94,14 @@ fun MeshGradientBackground(
         }
     }
 
+    val canvasModifier = modifier
+        .fillMaxSize()
+        .clipToBounds()
+        .background(baseColor)
+        .let { if (blurRadius > 0.dp) it.blur(blurRadius) else it }
+
     Canvas(
-        modifier = modifier
-            .fillMaxSize()
-            .clipToBounds()
-            .background(baseColor)
-            .blur(blurRadius),
+        modifier = canvasModifier,
     ) {
         val w = size.width
         val h = size.height

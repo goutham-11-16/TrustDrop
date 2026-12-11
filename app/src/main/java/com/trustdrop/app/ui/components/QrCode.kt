@@ -75,7 +75,12 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -117,7 +122,9 @@ fun QrCode(
     background: Color = Color.White,
     quietZone: Dp = 14.dp,
 ) {
-    val matrix = remember(content) { encodeQrMatrix(content) }
+    val qrBitmap = remember(content, foreground, background) {
+        encodeQrBitmap(content, foreground.toArgb(), background.toArgb())
+    }
 
     Box(
         modifier = modifier
@@ -127,26 +134,37 @@ fun QrCode(
             .padding(quietZone)
             .semantics { contentDescription = "QR Code" },
     ) {
-        if (matrix != null && matrix.width > 0) {
+        if (qrBitmap != null) {
             Canvas(modifier = Modifier.fillMaxSize()) {
-                val modules = matrix.width
-                val side = this.size.minDimension
-                val cell = side / modules
-                // Draw solid contiguous modules so camera scanners reliably lock onto TV & phone screens
-                val overlap = 0.6f
-                for (y in 0 until modules) {
-                    for (x in 0 until modules) {
-                        if (!matrix.get(x, y)) continue
-                        drawRect(
-                            color = foreground,
-                            topLeft = Offset(x * cell, y * cell),
-                            size = Size(cell + overlap, cell + overlap),
-                        )
-                    }
-                }
+                val side = this.size.minDimension.toInt().coerceAtLeast(1)
+                drawImage(
+                    image = qrBitmap,
+                    dstSize = IntSize(side, side),
+                    filterQuality = FilterQuality.None,
+                )
             }
         }
     }
+}
+
+private fun encodeQrBitmap(
+    content: String,
+    fgArgb: Int,
+    bgArgb: Int,
+): ImageBitmap? {
+    val matrix = encodeQrMatrix(content) ?: return null
+    val w = matrix.width
+    val h = matrix.height
+    if (w <= 0 || h <= 0) return null
+    val pixels = IntArray(w * h)
+    for (y in 0 until h) {
+        val rowOffset = y * w
+        for (x in 0 until w) {
+            pixels[rowOffset + x] = if (matrix.get(x, y)) fgArgb else bgArgb
+        }
+    }
+    return android.graphics.Bitmap.createBitmap(pixels, w, h, android.graphics.Bitmap.Config.ARGB_8888)
+        .asImageBitmap()
 }
 
 private fun encodeQrMatrix(content: String): BitMatrix? {
