@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import WebSocket from 'ws';
 import { createTrustDropBackend } from '../src/app.js';
+import { purgeExpiredScheduledDeletions } from '../src/routes/deletionHelper.js';
 
 function genEdKey() {
   return crypto.generateKeyPairSync('ed25519', {
@@ -577,6 +578,145 @@ test('Play Store Compliance: Legal HTML routes and Authenticated + Public Data D
       [reg.data.user.userId],
     );
     assert.equal(userRowAfterExpiry, null);
+  } finally {
+    await backend.close();
+  }
+});
+
+test('Sign in with Google creates unified account, recovers on 2nd phone, links, cancels 30-day deletion, and purges Firebase UID', async () => {
+  const deletedFirebaseUids = [];
+  const backend = await createTrustDropBackend({
+    sqlitePath: ':memory:',
+    disableRateLimit: true,
+    googleTokenVerifier: async (idToken) => {
+      if (idToken === 'tok_google_user_one') {
+        return {
+          googleSub: 'gsub_111',
+          firebaseUid: 'fb_uid_111',
+          email: 'Goutham@Gmail.com',
+          name: 'Goutham Google',
+        };
+      }
+      if (idToken === 'tok_google_user_two') {
+        return {
+          googleSub: 'gsub_222',
+          firebaseUid: 'fb_uid_222',
+          email: 'friend@gmail.com',
+          name: 'Friend User',
+        };
+      }
+      throw new Error('Invalid Google ID token');
+    },
+    firebaseAuthDeleter: async (uid) => {
+      deletedFirebaseUids.push(uid);
+      return { deleted: true };
+    },
+  });
+  const port = await backend.listen(0);
+  const baseUrl = `http://127.0.0.1:${port}/api/v1`;
+
+  try {
+    // 1. First Phone signs in with Google -> creates unified account
+    const g1 = await api(baseUrl, '/auth/google', {
+      method: 'POST',
+      body: {
+        idToken: 'tok_google_user_one',
+        deviceName: 'OnePlus Phone 1',
+        deviceType: 'PHONE',
+        publicKey: genEdKey(),
+      },
+    });
+    assert.equal(g1.status, 201);
+    assert.equal(g1.data.isNewAccount, true);
+    assert.equal(g1.data.googleEmail, 'goutham@gmail.com');
+    assert.ok(g1.data.recoveryKey.startsWith('TD-REC-'));
+
+    const status1 = await api(baseUrl, '/auth/recovery-status', { token: g1.data.token });
+    assert.equal(status1.status, 200);
+    assert.equal(status1.data.googleEmail, 'goutham@gmail.com');
+
+    // 2. Second Phone / Reinstall signs in with same Gmail -> recovers exact same account
+    const g2 = await api(baseUrl, '/auth/google', {
+      method: 'POST',
+      body: {
+        idToken: 'tok_google_user_one',
+        deviceName: 'Pixel Phone 2',
+        deviceType: 'PHONE',
+        publicKey: genEdKey(),
+      },
+    });
+    assert.equal(g2.status, 200);
+    assert.equal(g2.data.isNewAccount, false);
+    assert.equal(g2.data.user.userId, g1.data.user.userId);
+    assert.equal(g2.data.user.username, g1.data.user.username);
+
+    const devs = await api(baseUrl, '/devices', { token: g2.data.token });
+    assert.equal(devs.status, 200);
+    assert.equal(devs.data.devices.length, 2);
+
+    // 3. Existing normal user links a second Google email; linking goutham@gmail.com clashes 409
+    const manualUser = await api(baseUrl, '/auth/register', {
+      method: 'POST',
+      body: {
+        username: '@manual_linker',
+        displayName: 'Manual Linker',
+        deviceName: 'Manual Phone',
+        deviceType: 'PHONE',
+        publicKey: genEdKey(),
+      },
+    });
+    assert.equal(manualUser.status, 201);
+    const clash = await api(baseUrl, '/auth/google/link', {
+      method: 'POST',
+      token: manualUser.data.token,
+      body: { idToken: 'tok_google_user_one' },
+    });
+    assert.equal(clash.status, 409);
+    const linked = await api(baseUrl, '/auth/google/link', {
+      method: 'POST',
+      token: manualUser.data.token,
+      body: { idToken: 'tok_google_user_two' },
+    });
+    assert.equal(linked.status, 200);
+    assert.equal(linked.data.googleEmail, 'friend@gmail.com');
+
+    // 4. Schedule 30-day deletion on g1 -> return login with Google cancels deletion -> expired purge deletes Firebase UID
+    const delReq = await api(baseUrl, '/auth/delete-request', {
+      method: 'POST',
+      token: g2.data.token,
+      body: { scope: 'FULL_ACCOUNT', confirmUsername: g1.data.user.username },
+    });
+    assert.equal(delReq.status, 200);
+    assert.equal(delReq.data.scheduledForPermanentDeletion, true);
+
+    const returnGoogle = await api(baseUrl, '/auth/google', {
+      method: 'POST',
+      body: {
+        idToken: 'tok_google_user_one',
+        deviceName: 'Returned Phone 3',
+        deviceType: 'PHONE',
+        publicKey: genEdKey(),
+      },
+    });
+    assert.equal(returnGoogle.status, 200);
+    assert.equal(returnGoogle.data.deletionCancelledOnLogin, true);
+    assert.equal(deletedFirebaseUids.length, 0);
+
+    // Schedule again & expire > 30 days -> permanent purge removes both TrustDrop user & Firebase UID
+    const delReq2 = await api(baseUrl, '/auth/delete-request', {
+      method: 'POST',
+      token: returnGoogle.data.token,
+      body: { scope: 'FULL_ACCOUNT', confirmUsername: g1.data.user.username },
+    });
+    assert.equal(delReq2.status, 200);
+    const pastIso = new Date(Date.now() - 60_000).toISOString();
+    await backend.db.run(
+      'UPDATE users SET deletion_scheduled_for = $1 WHERE user_id = $2',
+      [pastIso, g1.data.user.userId],
+    );
+    const purgedCount = await purgeExpiredScheduledDeletions(backend.db, backend.hub, backend.fcm);
+    assert.equal(purgedCount, 1);
+    assert.deepEqual(deletedFirebaseUids, ['fb_uid_111']);
   } finally {
     await backend.close();
   }

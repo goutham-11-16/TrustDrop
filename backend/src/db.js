@@ -61,9 +61,14 @@ async function applySafeColumnMigrations(runner, dialect) {
           'ALTER TABLE contacts ADD COLUMN IF NOT EXISTS expires_at TEXT',
           'ALTER TABLE users ADD COLUMN IF NOT EXISTS recovery_key_hash TEXT',
           'ALTER TABLE users ADD COLUMN IF NOT EXISTS recovery_key_updated_at TEXT',
+          'ALTER TABLE users ADD COLUMN IF NOT EXISTS google_sub TEXT',
+          'ALTER TABLE users ADD COLUMN IF NOT EXISTS google_email TEXT',
+          'ALTER TABLE users ADD COLUMN IF NOT EXISTS firebase_uid TEXT',
           'ALTER TABLE users ADD COLUMN IF NOT EXISTS deletion_requested_at TEXT',
           'ALTER TABLE users ADD COLUMN IF NOT EXISTS deletion_scheduled_for TEXT',
           'CREATE INDEX IF NOT EXISTS idx_users_deletion_scheduled ON users(deletion_scheduled_for)',
+          'CREATE UNIQUE INDEX IF NOT EXISTS idx_users_google_sub ON users(google_sub)',
+          'CREATE UNIQUE INDEX IF NOT EXISTS idx_users_firebase_uid ON users(firebase_uid)',
           'ALTER TABLE devices ADD COLUMN IF NOT EXISTS fcm_token TEXT',
           'ALTER TABLE devices ADD COLUMN IF NOT EXISTS fcm_updated_at TEXT',
         ]
@@ -75,9 +80,14 @@ async function applySafeColumnMigrations(runner, dialect) {
           'ALTER TABLE contacts ADD COLUMN expires_at TEXT',
           'ALTER TABLE users ADD COLUMN recovery_key_hash TEXT',
           'ALTER TABLE users ADD COLUMN recovery_key_updated_at TEXT',
+          'ALTER TABLE users ADD COLUMN google_sub TEXT',
+          'ALTER TABLE users ADD COLUMN google_email TEXT',
+          'ALTER TABLE users ADD COLUMN firebase_uid TEXT',
           'ALTER TABLE users ADD COLUMN deletion_requested_at TEXT',
           'ALTER TABLE users ADD COLUMN deletion_scheduled_for TEXT',
           'CREATE INDEX IF NOT EXISTS idx_users_deletion_scheduled ON users(deletion_scheduled_for)',
+          'CREATE UNIQUE INDEX IF NOT EXISTS idx_users_google_sub ON users(google_sub)',
+          'CREATE UNIQUE INDEX IF NOT EXISTS idx_users_firebase_uid ON users(firebase_uid)',
           'ALTER TABLE devices ADD COLUMN fcm_token TEXT',
           'ALTER TABLE devices ADD COLUMN fcm_updated_at TEXT',
         ];
@@ -118,6 +128,7 @@ export async function createDatabase(config) {
       if (err?.code !== '23505') throw err;
     });
 
+    let poolClosed = false;
     const runner = {
       dialect: 'postgres',
       async all(sql, params = []) {
@@ -236,6 +247,8 @@ export async function createDatabase(config) {
         }
       },
       async close() {
+        if (poolClosed) return;
+        poolClosed = true;
         await pool.end();
       },
     };

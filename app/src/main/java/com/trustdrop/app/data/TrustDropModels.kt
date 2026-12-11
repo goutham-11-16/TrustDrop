@@ -231,6 +231,7 @@ data class RecoveryStatusInfo(
     val hasRecoveryKey: Boolean = false,
     val recoveryKeyUpdatedAt: String? = null,
     val passkeyCount: Int = 0,
+    val googleEmail: String? = null,
 )
 
 data class DeviceLinkStartInfo(

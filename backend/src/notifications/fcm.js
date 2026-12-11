@@ -34,13 +34,15 @@ function loadServiceAccount(configOverrides = {}) {
  */
 export function createFcmSender(configOverrides = {}) {
   const customSender = typeof configOverrides.fcmSender === 'function' ? configOverrides.fcmSender : null;
+  const customAuthDeleter =
+    typeof configOverrides.firebaseAuthDeleter === 'function' ? configOverrides.firebaseAuthDeleter : null;
   const serviceAccount = loadServiceAccount(configOverrides);
   let cachedAccessToken = null;
   let cachedExpiresAtMs = 0;
 
-  async function getAccessToken() {
+  async function getAccessToken(scope = 'https://www.googleapis.com/auth/firebase.messaging') {
     if (!serviceAccount) return null;
-    if (cachedAccessToken && Date.now() < cachedExpiresAtMs - 60_000) {
+    if (scope === 'https://www.googleapis.com/auth/firebase.messaging' && cachedAccessToken && Date.now() < cachedExpiresAtMs - 60_000) {
       return cachedAccessToken;
     }
     const nowSec = Math.floor(Date.now() / 1000);
@@ -48,7 +50,7 @@ export function createFcmSender(configOverrides = {}) {
     const claims = b64url(
       JSON.stringify({
         iss: serviceAccount.client_email,
-        scope: 'https://www.googleapis.com/auth/firebase.messaging',
+        scope,
         aud: 'https://oauth2.googleapis.com/token',
         iat: nowSec,
         exp: nowSec + 3600,
@@ -73,15 +75,49 @@ export function createFcmSender(configOverrides = {}) {
       throw new Error(`FCM OAuth2 token exchange failed (${resp.status}): ${errText}`);
     }
     const json = await resp.json();
-    cachedAccessToken = json.access_token;
-    cachedExpiresAtMs = Date.now() + Number(json.expires_in || 3600) * 1000;
-    return cachedAccessToken;
+    if (scope === 'https://www.googleapis.com/auth/firebase.messaging') {
+      cachedAccessToken = json.access_token;
+      cachedExpiresAtMs = Date.now() + Number(json.expires_in || 3600) * 1000;
+    }
+    return json.access_token;
+  }
+
+  async function deleteFirebaseAuthUser(firebaseUid) {
+    if (customAuthDeleter) {
+      return customAuthDeleter(firebaseUid);
+    }
+    if (!firebaseUid || !serviceAccount) {
+      return { deleted: false, reason: !firebaseUid ? 'NO_FIREBASE_UID' : 'FIREBASE_ADMIN_NOT_CONFIGURED' };
+    }
+    try {
+      const accessToken = await getAccessToken('https://www.googleapis.com/auth/identitytoolkit');
+      if (!accessToken) return { deleted: false, reason: 'NO_ACCESS_TOKEN' };
+      const resp = await fetch(
+        `https://identitytoolkit.googleapis.com/v1/projects/${serviceAccount.project_id}/accounts:delete`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ localId: firebaseUid }),
+        },
+      );
+      if (!resp.ok) {
+        const txt = await resp.text().catch(() => '');
+        return { deleted: false, status: resp.status, detail: txt };
+      }
+      return { deleted: true };
+    } catch (err) {
+      return { deleted: false, reason: err?.message || 'FIREBASE_DELETE_FAILED' };
+    }
   }
 
   return {
     get isConfigured() {
       return Boolean(customSender || serviceAccount);
     },
+    deleteFirebaseAuthUser,
 
     async sendHighPriorityData({ token, data }) {
       if (!token) return { sent: false, reason: 'NO_TOKEN' };

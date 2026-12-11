@@ -47,6 +47,8 @@ data class AuthResult(
     val user: UserProfile,
     val device: UserDevice,
     val recoveryKey: String? = null,
+    val googleEmail: String? = null,
+    val isNewAccount: Boolean = false,
     val deletionCancelledOnLogin: Boolean = false,
     val previousDeletionScheduledFor: String? = null,
 )
@@ -289,7 +291,50 @@ class TrustDropApiClient {
             hasRecoveryKey = res.optBoolean("hasRecoveryKey", false),
             recoveryKeyUpdatedAt = res.optString("recoveryKeyUpdatedAt").takeIf { it.isNotBlank() && it != "null" },
             passkeyCount = res.optInt("passkeyCount", 0),
+            googleEmail = res.optString("googleEmail").takeIf { it.isNotBlank() && it != "null" },
         )
+    }
+
+    suspend fun signInWithGoogle(
+        serverUrl: String,
+        idToken: String,
+        deviceName: String,
+        deviceType: DeviceType = DeviceType.PHONE,
+        publicKeyBase64: String,
+        preferredUsername: String? = null,
+        displayName: String? = null,
+    ): AuthResult {
+        val body = JSONObject()
+            .put("idToken", idToken)
+            .put("deviceName", deviceName)
+            .put("deviceType", deviceType.name)
+            .put("publicKey", publicKeyBase64)
+        if (!preferredUsername.isNullOrBlank()) body.put("preferredUsername", preferredUsername.trim())
+        if (!displayName.isNullOrBlank()) body.put("displayName", displayName.trim())
+        val res = executeJson(serverUrl, "/auth/google", method = "POST", body = body)
+        return AuthResult(
+            token = res.getString("token"),
+            refreshToken = res.optString("refreshToken").takeIf { it.isNotBlank() && it != "null" },
+            expiresInSeconds = res.optInt("expiresInSeconds", 900),
+            user = parseUser(res.getJSONObject("user")),
+            device = parseDevice(res.getJSONObject("device"), isCurrentOverride = true),
+            recoveryKey = res.optString("recoveryKey").takeIf { it.isNotBlank() && it != "null" },
+            googleEmail = res.optString("googleEmail").takeIf { it.isNotBlank() && it != "null" },
+            isNewAccount = res.optBoolean("isNewAccount", false),
+            deletionCancelledOnLogin = res.optBoolean("deletionCancelledOnLogin", false),
+            previousDeletionScheduledFor = res.optString("previousDeletionScheduledFor").takeIf { it.isNotBlank() && it != "null" },
+        )
+    }
+
+    suspend fun linkGoogleAccount(
+        serverUrl: String,
+        token: String,
+        idToken: String,
+    ): String {
+        val body = JSONObject().put("idToken", idToken)
+        val res = executeJson(serverUrl, "/auth/google/link", method = "POST", token = token, body = body)
+        return res.optString("googleEmail").takeIf { it.isNotBlank() && it != "null" }
+            ?: error("Google email missing from server response")
     }
 
     suspend fun rotateRecoveryKey(serverUrl: String, token: String): Pair<String, String> {

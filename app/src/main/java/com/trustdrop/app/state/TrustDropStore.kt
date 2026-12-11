@@ -157,6 +157,9 @@ class TrustDropStore(
     var passkeyCount by mutableIntStateOf(initialPersisted.passkeyRegisteredCount)
         private set
 
+    var linkedGoogleEmail by mutableStateOf(initialPersisted.linkedGoogleEmail)
+        private set
+
     var fcmPushActiveOnServer by mutableStateOf(false)
         private set
 
@@ -670,6 +673,8 @@ class TrustDropStore(
         recoveryKeyQrPayload = null
         fcmPushActiveOnServer = false
         passkeyCount = 0
+        linkedGoogleEmail = null
+        scope.launch { PasskeyManager.signOutGoogle(appContext) }
         isBackendConnected = false
         wsConnected = false
         contacts = emptyList()
@@ -781,6 +786,10 @@ class TrustDropStore(
                 "trustdrop://recover?username=${URLEncoder.encode(auth.user.username, "UTF-8")}&key=${URLEncoder.encode(auth.recoveryKey, "UTF-8")}"
             hasRecoveryKeyOnServer = true
             sessionPrefs.saveRecoveryKeyPreview(auth.recoveryKey)
+        }
+        if (!auth.googleEmail.isNullOrBlank()) {
+            linkedGoogleEmail = auth.googleEmail
+            sessionPrefs.saveLinkedGoogleEmail(auth.googleEmail)
         }
         if (auth.deletionCancelledOnLogin) {
             val scheduledDate = auth.previousDeletionScheduledFor?.take(10)?.ifBlank { null }
@@ -4145,6 +4154,10 @@ class TrustDropStore(
                     hasRecoveryKeyOnServer = status.hasRecoveryKey
                     passkeyCount = status.passkeyCount
                     sessionPrefs.savePasskeyCount(status.passkeyCount)
+                    if (!status.googleEmail.isNullOrBlank() || linkedGoogleEmail != null) {
+                        linkedGoogleEmail = status.googleEmail
+                        sessionPrefs.saveLinkedGoogleEmail(status.googleEmail)
+                    }
                 }
         }
     }
@@ -4384,6 +4397,8 @@ class TrustDropStore(
         recoveryKeyQrPayload = null
         fcmPushActiveOnServer = false
         passkeyCount = 0
+        linkedGoogleEmail = null
+        scope.launch { PasskeyManager.signOutGoogle(appContext) }
         isBackendConnected = false
         wsConnected = false
         contacts = emptyList()
@@ -4433,6 +4448,100 @@ class TrustDropStore(
                 onSuccess()
             }.onFailure { err ->
                 restoreError = friendlyThrowable(err, "Passkey sign-in unavailable")
+            }
+            restoreBusy = false
+        }
+    }
+
+    fun signInWithGoogle(
+        activityContext: Context,
+        deviceName: String = "My Android Phone",
+        onSuccess: () -> Unit = {},
+    ) {
+        val cleanDev = deviceName.trim().ifBlank { "My Android Phone" }
+        scope.launch {
+            restoreBusy = true
+            onboardingRegistering = true
+            restoreError = null
+            restoreRealtimePrimaryIfStuckOnVercel()
+            val googleRes = PasskeyManager.signInWithGoogle(activityContext)
+            val gs = googleRes.getOrElse { err ->
+                restoreBusy = false
+                onboardingRegistering = false
+                val msg = friendlyThrowable(err, "Google Sign-In cancelled")
+                restoreError = msg
+                showError(msg)
+                return@launch
+            }
+            val pubKey = keyManager.getOrCreatePublicKeyBase64()
+            var targetUrl = settings.backendUrl
+            var authAttempt = runCatching {
+                api.signInWithGoogle(
+                    serverUrl = targetUrl,
+                    idToken = gs.idToken,
+                    deviceName = cleanDev,
+                    deviceType = DeviceType.PHONE,
+                    publicKeyBase64 = pubKey,
+                    displayName = gs.displayName,
+                )
+            }
+            if (authAttempt.isFailure && tryPromoteBackupServer(allowHttpOnlyServer = true)) {
+                targetUrl = settings.backendUrl
+                authAttempt = runCatching {
+                    api.signInWithGoogle(
+                        serverUrl = targetUrl,
+                        idToken = gs.idToken,
+                        deviceName = cleanDev,
+                        deviceType = DeviceType.PHONE,
+                        publicKeyBase64 = pubKey,
+                        displayName = gs.displayName,
+                    )
+                }
+            }
+            authAttempt.onSuccess { auth ->
+                applyAuthenticatedSession(auth, url = targetUrl)
+                val emailLabel = auth.googleEmail ?: gs.email ?: "Google"
+                showMessage(
+                    if (auth.isNewAccount) {
+                        "Created TrustDrop account (${auth.user.username}) with $emailLabel"
+                    } else {
+                        "Signed in to ${auth.user.username} via $emailLabel"
+                    },
+                )
+                onSuccess()
+            }.onFailure { err ->
+                val msg = friendlyThrowable(err, "Google Sign-In failed")
+                restoreError = msg
+                showError(msg)
+            }
+            restoreBusy = false
+            onboardingRegistering = false
+        }
+    }
+
+    fun linkGoogleAccount(
+        activityContext: Context,
+        onSuccess: () -> Unit = {},
+    ) {
+        if (!isBackendConnected) {
+            showError("Connect to backend first to link a Google account")
+            return
+        }
+        scope.launch {
+            restoreBusy = true
+            restoreError = null
+            runCatching {
+                val gs = PasskeyManager.signInWithGoogle(activityContext).getOrThrow()
+                executeAuthed { tok -> api.linkGoogleAccount(settings.backendUrl, tok, gs.idToken) }
+            }.onSuccess { email ->
+                linkedGoogleEmail = email
+                sessionPrefs.saveLinkedGoogleEmail(email)
+                showMessage("Linked $email — any phone using this Gmail can restore your account")
+                onSuccess()
+            }.onFailure { err ->
+                val msg = friendlyThrowable(err, "Failed linking Google account")
+                restoreError = msg
+                showError(msg)
             }
             restoreBusy = false
         }

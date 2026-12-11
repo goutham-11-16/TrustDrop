@@ -88,8 +88,10 @@ dependencies {
     implementation(libs.camera.view)
     implementation(libs.stream.webrtc)
     implementation(libs.firebase.messaging)
+    implementation(libs.firebase.auth)
     implementation(libs.credentials)
     implementation(libs.credentials.play.services)
+    implementation(libs.googleid)
 
     testImplementation(libs.junit)
     testImplementation("org.robolectric:robolectric:4.13")

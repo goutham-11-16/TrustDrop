@@ -1,0 +1,12 @@
+{
+  "auth": {
+    "providers": {
+      "anonymous": false,
+      "emailPassword": false,
+      "googleSignIn": {
+        "oAuthBrandDisplayName": "TrustDrop",
+        "supportEmail": "esambadigouthamreddy@gmail.com"
+      }
+    }
+  }
+}

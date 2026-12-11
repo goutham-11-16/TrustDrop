@@ -22,6 +22,7 @@ data class PersistedSession(
     val fcmToken: String? = null,
     val savedRecoveryKeyPreview: String? = null,
     val passkeyRegisteredCount: Int = 0,
+    val linkedGoogleEmail: String? = null,
 ) {
     val hasSession: Boolean
         get() = (!authToken.isNullOrBlank() || !refreshToken.isNullOrBlank()) && !deviceId.isNullOrBlank()
@@ -68,6 +69,7 @@ class TrustDropSessionPrefs(context: Context?) {
             fcmToken = prefs.getString("fcm_token", null)?.takeIf { it.isNotBlank() },
             savedRecoveryKeyPreview = prefs.getString("recovery_key_preview", null)?.takeIf { it.isNotBlank() },
             passkeyRegisteredCount = prefs.getInt("passkey_count", 0),
+            linkedGoogleEmail = prefs.getString("linked_google_email", null)?.takeIf { it.isNotBlank() },
         )
     }
 
@@ -133,6 +135,10 @@ class TrustDropSessionPrefs(context: Context?) {
         prefs?.edit()?.putInt("passkey_count", count.coerceAtLeast(0))?.apply()
     }
 
+    fun saveLinkedGoogleEmail(email: String?) {
+        prefs?.edit()?.putString("linked_google_email", email?.trim()?.takeIf { it.isNotBlank() })?.apply()
+    }
+
     fun clearAuth() {
         prefs?.edit()
             ?.remove("auth_token")
@@ -141,6 +147,7 @@ class TrustDropSessionPrefs(context: Context?) {
             ?.remove("dashboard_snapshot_json")
             ?.remove("recovery_key_preview")
             ?.remove("passkey_count")
+            ?.remove("linked_google_email")
             ?.apply()
     }
 

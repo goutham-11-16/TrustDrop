@@ -105,7 +105,7 @@ export async function executeUserDataDeletion({
  * Called whenever a user authenticates or restores within the 30-day grace window.
  * Automatically terminates the pending deletion request and preserves all data.
  */
-export async function cancelScheduledDeletionOnLogin(db, userId, hub = null) {
+export async function cancelScheduledDeletionOnLogin(db, userId, hub = null, fcm = null) {
   const row = await db.get(
     'SELECT deletion_scheduled_for FROM users WHERE user_id = $1',
     [userId],
@@ -120,7 +120,7 @@ export async function cancelScheduledDeletionOnLogin(db, userId, hub = null) {
   const previousScheduledFor = row.deletion_scheduled_for;
   const scheduledMs = new Date(previousScheduledFor).getTime();
   if (Number.isFinite(scheduledMs) && scheduledMs <= Date.now()) {
-    await purgeUserPermanently(db, userId, hub);
+    await purgeUserPermanently(db, userId, hub, fcm);
     return {
       expiredAndDeleted: true,
       deletionCancelledOnLogin: false,
@@ -155,7 +155,8 @@ export async function cancelScheduledDeletionOnLogin(db, userId, hub = null) {
   };
 }
 
-export async function purgeUserPermanently(db, userId, hub = null) {
+export async function purgeUserPermanently(db, userId, hub = null, fcm = null) {
+  const userRow = await db.get('SELECT firebase_uid FROM users WHERE user_id = $1', [userId]);
   const devRows = await db.all('SELECT device_id FROM devices WHERE user_id = $1', [userId]);
   await db.transaction(async (tx) => {
     await tx.run(
@@ -165,6 +166,9 @@ export async function purgeUserPermanently(db, userId, hub = null) {
     await tx.run('DELETE FROM passkey_challenges WHERE user_id = $1', [userId]);
     await tx.run('DELETE FROM users WHERE user_id = $1', [userId]);
   });
+  if (userRow?.firebase_uid && fcm?.deleteFirebaseAuthUser) {
+    await fcm.deleteFirebaseAuthUser(userRow.firebase_uid).catch(() => {});
+  }
   if (hub) {
     for (const d of devRows) {
       hub.disconnectDevice(d.device_id, 'Account permanently deleted after 30-day grace period');
@@ -175,14 +179,14 @@ export async function purgeUserPermanently(db, userId, hub = null) {
 /**
  * Permanently erases accounts whose 30-day scheduled deletion window has elapsed.
  */
-export async function purgeExpiredScheduledDeletions(db, hub = null) {
+export async function purgeExpiredScheduledDeletions(db, hub = null, fcm = null) {
   const now = new Date().toISOString();
   const dueUsers = await db.all(
     'SELECT user_id FROM users WHERE deletion_scheduled_for IS NOT NULL AND deletion_scheduled_for <= $1',
     [now],
   );
   for (const u of dueUsers) {
-    await purgeUserPermanently(db, u.user_id, hub);
+    await purgeUserPermanently(db, u.user_id, hub, fcm);
   }
   return dueUsers.length;
 }

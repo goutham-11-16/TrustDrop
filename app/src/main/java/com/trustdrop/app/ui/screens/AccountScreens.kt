@@ -26,6 +26,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AccountCircle
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.BlurOn
 import androidx.compose.material.icons.rounded.Brightness4
@@ -980,6 +981,19 @@ fun SettingsScreen(
                     onClick = { store.reconnectOrSync() },
                 )
                 if (store.isBackendConnected) {
+                    GroupedDivider()
+                    GroupedRow(
+                        icon = Icons.Rounded.AccountCircle,
+                        title = if (store.linkedGoogleEmail != null) "Google Account Linked" else "Link Google Account",
+                        subtitle = if (store.linkedGoogleEmail != null) {
+                            "Phones using ${store.linkedGoogleEmail} share this account"
+                        } else {
+                            "Sign in with Gmail to sync phones & recover after uninstall"
+                        },
+                        value = store.linkedGoogleEmail ?: "Link Gmail",
+                        iconTint = if (store.linkedGoogleEmail != null) TrustDropColors.Online else TrustDropColors.AccentSoft,
+                        onClick = { store.linkGoogleAccount(context) },
+                    )
                     GroupedDivider()
                     GroupedRow(
                         icon = Icons.Rounded.Key,

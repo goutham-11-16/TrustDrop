@@ -8,6 +8,7 @@ import { createDatabase } from './db.js';
 import { createAuthMiddleware } from './middleware/auth.js';
 import { createRateLimitRegistry } from './middleware/rateLimit.js';
 import { createAuthRouter } from './routes/auth.js';
+import { purgeExpiredScheduledDeletions } from './routes/deletionHelper.js';
 import { createDevicesRouter } from './routes/devices.js';
 import { createContactsRouter } from './routes/contacts.js';
 import { createGroupsRouter } from './routes/groups.js';
@@ -126,8 +127,8 @@ export async function createTrustDropBackend(configOverrides = {}) {
     }
   });
 
-  app.use('/', createLegalRouter({ db, hub }));
-  app.use('/api/v1', createAuthRouter({ config, db, requireAuth, hub }));
+  app.use('/', createLegalRouter({ db, hub, fcm }));
+  app.use('/api/v1', createAuthRouter({ config, configOverrides, db, requireAuth, hub, fcm }));
   app.use('/api/v1', createDevicesRouter({ config, db, requireAuth, hub, fcm }));
   app.use('/api/v1', createContactsRouter({ config, db, requireAuth, hub }));
   app.use('/api/v1', createGroupsRouter({ db, requireAuth, hub }));
@@ -149,7 +150,9 @@ export async function createTrustDropBackend(configOverrides = {}) {
   });
 
   const cleanupTimer = setInterval(() => {
-    db.cleanupExpired().catch(() => {});
+    purgeExpiredScheduledDeletions(db, hub, fcm)
+      .then(() => db.cleanupExpired())
+      .catch(() => {});
   }, 5 * 60_000);
   cleanupTimer.unref?.();
 
@@ -164,6 +167,7 @@ export async function createTrustDropBackend(configOverrides = {}) {
     app,
     server,
     hub,
+    fcm,
     async listen(port = config.port) {
       await new Promise((resolve) => server.listen(port, resolve));
       const address = server.address();

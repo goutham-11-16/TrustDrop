@@ -12,7 +12,20 @@
           "package_name": "com.trustdrop.app"
         }
       },
-      "oauth_client": [],
+      "oauth_client": [
+        {
+          "client_id": "836533628567-3ij7l77s3r786ggtg7jq2qt8778ocjln.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.trustdrop.app",
+            "certificate_hash": "083d0fb99f56af4419b5e438cc87ae24624bd3e3"
+          }
+        },
+        {
+          "client_id": "836533628567-eisge12pbv1rvpr1nkk2okbg4a702g6r.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
       "api_key": [
         {
           "current_key": "AIzaSyDTKQf7TkMJ-xIFiXf-d4aK0H8tpDUPycc"
@@ -20,7 +33,12 @@
       ],
       "services": {
         "appinvite_service": {
-          "other_platform_oauth_client": []
+          "other_platform_oauth_client": [
+            {
+              "client_id": "836533628567-eisge12pbv1rvpr1nkk2okbg4a702g6r.apps.googleusercontent.com",
+              "client_type": 3
+            }
+          ]
         }
       }
     }

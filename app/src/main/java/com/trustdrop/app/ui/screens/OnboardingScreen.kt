@@ -48,6 +48,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.AccountCircle
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Devices
 import androidx.compose.material.icons.rounded.Key
@@ -181,12 +182,20 @@ fun OnboardingScreen(
                         .verticalScroll(scrollState)
                         .padding(horizontal = 26.dp, vertical = 16.dp),
                 ) {
+                    val welcomeContext = LocalContext.current
                     when (current) {
                         0 -> WelcomeStep(
                             onContinue = {
                                 runCatching { focusManager.clearFocus(force = true) }
                                 page = 1
                             },
+                            onGoogleSignIn = if (store != null) {
+                                {
+                                    runCatching { focusManager.clearFocus(force = true) }
+                                    store.signInWithGoogle(welcomeContext, deviceName = deviceName)
+                                }
+                            } else null,
+                            isGoogleBusy = store?.restoreBusy == true,
                             onRestore = if (store != null) {
                                 {
                                     runCatching { focusManager.clearFocus(force = true) }
@@ -263,6 +272,8 @@ fun OnboardingScreen(
 @Composable
 private fun ColumnScope.WelcomeStep(
     onContinue: () -> Unit,
+    onGoogleSignIn: (() -> Unit)? = null,
+    isGoogleBusy: Boolean = false,
     onRestore: (() -> Unit)? = null,
 ) {
     Spacer(Modifier.height(24.dp))
@@ -307,13 +318,34 @@ private fun ColumnScope.WelcomeStep(
 
     Spacer(Modifier.weight(1f))
     Spacer(Modifier.height(16.dp))
-    OnboardingPillButton(label = "Create Account", primary = true, onClick = onContinue)
+    if (onGoogleSignIn != null) {
+        OnboardingPillButton(
+            label = if (isGoogleBusy) "Signing in with Google…" else "Continue with Google",
+            primary = true,
+            enabled = !isGoogleBusy,
+            onClick = onGoogleSignIn,
+        )
+        Spacer(Modifier.height(10.dp))
+        OnboardingPillButton(
+            label = "Create Account",
+            primary = false,
+            enabled = !isGoogleBusy,
+            onClick = onContinue,
+        )
+    } else {
+        OnboardingPillButton(label = "Create Account", primary = true, onClick = onContinue)
+    }
     if (onRestore != null) {
         Spacer(Modifier.height(10.dp))
-        OnboardingPillButton(label = "Restore Existing Account", primary = false, onClick = onRestore)
+        OnboardingPillButton(
+            label = "Restore Existing Account",
+            primary = false,
+            enabled = !isGoogleBusy,
+            onClick = onRestore,
+        )
         Spacer(Modifier.height(6.dp))
         Text(
-            text = "1-Tap Passkey · Recovery Key / QR · Approve from Other Device",
+            text = "Google · 1-Tap Passkey · Recovery Key / QR · Other Device",
             style = MaterialTheme.typography.bodySmall,
             fontSize = 11.sp,
             color = Color.White.copy(alpha = 0.65f),
@@ -809,7 +841,7 @@ private fun ColumnScope.RestoreStep(
     Spacer(Modifier.height(16.dp))
 
     PillSegmentedControl(
-        options = listOf("Recovery Key", "Other Device", "Passkey"),
+        options = listOf("Recovery", "Device", "Passkey", "Google"),
         selectedIndex = modeTab,
         onSelect = { modeTab = it },
     )
@@ -972,7 +1004,7 @@ private fun ColumnScope.RestoreStep(
             Spacer(Modifier.weight(1f))
         }
 
-        else -> {
+        2 -> {
             Text(
                 text = "USERNAME (OPTIONAL FOR DISCOVERABLE PASSKEY)",
                 style = MaterialTheme.typography.labelMedium,
@@ -1026,6 +1058,50 @@ private fun ColumnScope.RestoreStep(
                 enabled = store?.restoreBusy != true,
                 onClick = {
                     store?.signInWithPasskey(context, handleInput, deviceNameInput)
+                },
+            )
+        }
+
+        else -> {
+            Text(
+                text = "THIS DEVICE NAME",
+                style = MaterialTheme.typography.labelMedium,
+                color = Color.White.copy(alpha = 0.72f),
+            )
+            Spacer(Modifier.height(8.dp))
+            OnboardingCapsuleField(
+                value = deviceNameInput,
+                onValueChange = { deviceNameInput = it.take(36) },
+                hint = "My Android Phone",
+                onDone = {
+                    store?.signInWithGoogle(context, deviceName = deviceNameInput)
+                },
+            )
+            Spacer(Modifier.height(16.dp))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(Color.White.copy(alpha = 0.12f))
+                    .padding(14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(Icons.Rounded.AccountCircle, contentDescription = null, tint = Color.White, modifier = Modifier.size(20.dp))
+                Spacer(Modifier.width(12.dp))
+                Text(
+                    text = "All Android phones signed into the same Google account belong to the same TrustDrop identity and restore after uninstall.",
+                    color = Color.White.copy(alpha = 0.82f),
+                    fontSize = 13.sp,
+                )
+            }
+            Spacer(Modifier.weight(1f))
+            Spacer(Modifier.height(16.dp))
+            OnboardingPillButton(
+                label = if (store?.restoreBusy == true) "Signing in with Google…" else "Continue with Google",
+                primary = true,
+                enabled = store?.restoreBusy != true,
+                onClick = {
+                    store?.signInWithGoogle(context, deviceName = deviceNameInput)
                 },
             )
         }

@@ -199,6 +199,7 @@ class MainActivityLaunchTest {
         assertTrue(composeTestRule.onAllNodesWithText("TV Glass Edition").fetchSemanticsNodes().isNotEmpty())
         assertTrue(composeTestRule.onAllNodesWithText("Scan from Phone").fetchSemanticsNodes().isNotEmpty())
         assertTrue(composeTestRule.onAllNodesWithText("Shared Household TV").fetchSemanticsNodes().isNotEmpty())
+        assertTrue(composeTestRule.onAllNodesWithText("Continue with Google").fetchSemanticsNodes().isEmpty())
     }
 
     @Test
@@ -210,6 +211,7 @@ class MainActivityLaunchTest {
             TrustDropRoot(store = store)
         }
         composeTestRule.mainClock.advanceTimeBy(100)
+        assertTrue(composeTestRule.onAllNodesWithText("Continue with Google").fetchSemanticsNodes().isNotEmpty())
         assertTrue(composeTestRule.onAllNodesWithText("Restore Existing Account").fetchSemanticsNodes().isNotEmpty())
 
         composeTestRule.onNodeWithText("Create Account").performClick()
@@ -219,13 +221,18 @@ class MainActivityLaunchTest {
         composeTestRule.onNodeWithText("Already have an account? Restore Account").performClick()
         repeat(10) { composeTestRule.mainClock.advanceTimeBy(50) }
         assertTrue(composeTestRule.onAllNodesWithText("Restore account.").fetchSemanticsNodes().isNotEmpty())
-        assertTrue(composeTestRule.onAllNodesWithText("Recovery Key").fetchSemanticsNodes().isNotEmpty())
-        assertTrue(composeTestRule.onAllNodesWithText("Other Device").fetchSemanticsNodes().isNotEmpty())
+        assertTrue(composeTestRule.onAllNodesWithText("Recovery").fetchSemanticsNodes().isNotEmpty())
+        assertTrue(composeTestRule.onAllNodesWithText("Device").fetchSemanticsNodes().isNotEmpty())
         assertTrue(composeTestRule.onAllNodesWithText("Passkey").fetchSemanticsNodes().isNotEmpty())
+        assertTrue(composeTestRule.onAllNodesWithText("Google").fetchSemanticsNodes().isNotEmpty())
 
         composeTestRule.onNodeWithText("Passkey").performSemanticsAction(SemanticsActions.OnClick)
         repeat(8) { composeTestRule.mainClock.advanceTimeBy(50) }
         assertTrue(composeTestRule.onAllNodesWithText("1-Tap Passkey Sign-In").fetchSemanticsNodes().isNotEmpty())
+
+        composeTestRule.onNodeWithText("Google").performSemanticsAction(SemanticsActions.OnClick)
+        repeat(8) { composeTestRule.mainClock.advanceTimeBy(50) }
+        assertTrue(composeTestRule.onAllNodesWithText("Continue with Google").fetchSemanticsNodes().isNotEmpty())
     }
 
     @Test

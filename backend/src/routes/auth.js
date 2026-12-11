@@ -21,6 +21,7 @@ import {
   verifyPasskeyAssertion,
   verifyPasskeyRegistration,
 } from '../security/webauthn.js';
+import { verifyGoogleOrFirebaseToken } from '../security/googleAuth.js';
 import {
   cancelScheduledDeletionOnLogin,
   executeUserDataDeletion,
@@ -95,7 +96,20 @@ const deleteRequestSchema = z.object({
   feedback: z.string().max(1000).optional(),
 });
 
-export function createAuthRouter({ config, db, requireAuth, hub }) {
+const googleAuthSchema = z.object({
+  idToken: z.string().min(8).max(8000),
+  deviceName: z.string().min(1).max(80).default('Android Phone'),
+  deviceType: z.enum(['PHONE', 'ANDROID_TV', 'DESKTOP']).default('PHONE'),
+  publicKey: z.string().min(16),
+  preferredUsername: z.string().max(30).optional(),
+  displayName: z.string().max(60).optional(),
+});
+
+const googleLinkSchema = z.object({
+  idToken: z.string().min(8).max(8000),
+});
+
+export function createAuthRouter({ config, configOverrides = {}, db, requireAuth, hub, fcm = null }) {
   const router = express.Router();
 
   router.get('/usernames/check', async (req, res, next) => {
@@ -289,7 +303,7 @@ export function createAuthRouter({ config, db, requireAuth, hub }) {
         return res.status(401).json({ error: 'Challenge already used' });
       }
       await db.run('UPDATE devices SET last_seen = $1 WHERE device_id = $2', [now, row.device_id]);
-      const deletionCheck = await cancelScheduledDeletionOnLogin(db, row.user_id, hub);
+      const deletionCheck = await cancelScheduledDeletionOnLogin(db, row.user_id, hub, fcm);
       if (deletionCheck.expiredAndDeleted) {
         return res.status(401).json({ error: 'Account permanently deleted after 30-day grace period' });
       }
@@ -534,7 +548,7 @@ export function createAuthRouter({ config, db, requireAuth, hub }) {
   }
 
   async function enrollRecoveredDevice({ userId, deviceName, deviceType, publicKey, methodLabel }) {
-    const deletionCheck = await cancelScheduledDeletionOnLogin(db, userId, hub);
+    const deletionCheck = await cancelScheduledDeletionOnLogin(db, userId, hub, fcm);
     if (deletionCheck.expiredAndDeleted) {
       const err = new Error('Account permanently deleted after 30-day grace period');
       err.statusCode = 401;
@@ -603,15 +617,17 @@ export function createAuthRouter({ config, db, requireAuth, hub }) {
   router.get('/auth/recovery-status', requireAuth, async (req, res, next) => {
     try {
       const [userRow, pkCountRow] = await Promise.all([
-        db.get('SELECT recovery_key_hash, recovery_key_updated_at FROM users WHERE user_id = $1', [
-          req.auth.userId,
-        ]),
+        db.get(
+          'SELECT recovery_key_hash, recovery_key_updated_at, google_email FROM users WHERE user_id = $1',
+          [req.auth.userId],
+        ),
         db.get('SELECT COUNT(*) AS cnt FROM passkey_credentials WHERE user_id = $1', [req.auth.userId]),
       ]);
       return res.json({
         hasRecoveryKey: Boolean(userRow?.recovery_key_hash),
         recoveryKeyUpdatedAt: userRow?.recovery_key_updated_at || null,
         passkeyCount: Number(pkCountRow?.cnt || 0),
+        googleEmail: userRow?.google_email || null,
       });
     } catch (err) {
       next(err);
@@ -782,7 +798,7 @@ export function createAuthRouter({ config, db, requireAuth, hub }) {
         return res.status(410).json({ error: 'Device link session expired or already consumed' });
       }
 
-      const deletionCheck = await cancelScheduledDeletionOnLogin(db, delivery.userRow.user_id, hub);
+      const deletionCheck = await cancelScheduledDeletionOnLogin(db, delivery.userRow.user_id, hub, fcm);
       if (deletionCheck.expiredAndDeleted) {
         return res.status(401).json({ error: 'Account permanently deleted after 30-day grace period' });
       }
@@ -1134,6 +1150,213 @@ export function createAuthRouter({ config, db, requireAuth, hub }) {
       if (err?.statusCode === 401 || (err?.message && /passkey|signature|clientData|authenticatorData|rp id/i.test(err.message))) {
         return res.status(401).json({ error: err.message });
       }
+      next(err);
+    }
+  });
+
+  // --- Sign in with Google / Firebase Auth (Phone multi-device & uninstall recovery) ---
+
+  router.post('/auth/google', async (req, res, next) => {
+    try {
+      const parsed = googleAuthSchema.safeParse(req.body);
+      if (!parsed.success) {
+        return res.status(400).json({ error: 'Invalid Google sign-in payload' });
+      }
+      let identity;
+      try {
+        identity = await verifyGoogleOrFirebaseToken(parsed.data.idToken, configOverrides);
+      } catch (err) {
+        return res.status(401).json({ error: err?.message || 'Google authentication failed' });
+      }
+      const cleanEmail = String(identity.email || '').trim().toLowerCase();
+      identity = { ...identity, email: cleanEmail };
+
+      const existing = await db.get(
+        `SELECT user_id, google_sub, firebase_uid, google_email
+         FROM users
+         WHERE google_sub = $1
+            OR ($2 IS NOT NULL AND firebase_uid = $2)
+            OR LOWER(google_email) = $3`,
+        [identity.googleSub, identity.firebaseUid, identity.email.toLowerCase()],
+      );
+
+      if (existing) {
+        const now = new Date().toISOString();
+        await db.run(
+          `UPDATE users
+           SET google_sub = COALESCE(google_sub, $1),
+               firebase_uid = COALESCE(firebase_uid, $2),
+               google_email = $3,
+               updated_at = $4
+           WHERE user_id = $5`,
+          [identity.googleSub, identity.firebaseUid, identity.email, now, existing.user_id],
+        );
+        try {
+          const payload = await enrollRecoveredDevice({
+            userId: existing.user_id,
+            deviceName: parsed.data.deviceName,
+            deviceType: parsed.data.deviceType,
+            publicKey: parsed.data.publicKey,
+            methodLabel: `Google (${identity.email})`,
+          });
+          return res.status(200).json({
+            ...payload,
+            googleEmail: identity.email,
+            isNewAccount: false,
+          });
+        } catch (err) {
+          if (err?.statusCode === 401) {
+            return res.status(401).json({ error: err.message });
+          }
+          throw err;
+        }
+      }
+
+      // First sign-in with this Gmail -> create a unified TrustDrop account
+      const emailStem = identity.email
+        .split('@')[0]
+        .toLowerCase()
+        .replace(/[^a-z0-9_.]/g, '')
+        .slice(0, 15);
+      let chosenUsername = parsed.data.preferredUsername
+        ? normalizeUsername(parsed.data.preferredUsername)
+        : '';
+      if (!isValidUsername(chosenUsername)) {
+        const base = emailStem.length >= 3 ? emailStem : 'trustdrop';
+        chosenUsername = `@${base}_${crypto.randomInt(1000, 9999)}`;
+      }
+      for (let i = 0; i < 6; i++) {
+        const taken = await db.get('SELECT user_id FROM users WHERE username_lower = $1', [chosenUsername]);
+        if (!taken && isValidUsername(chosenUsername)) break;
+        chosenUsername = generateRandomUsername();
+      }
+
+      const displayName = (parsed.data.displayName || identity.name || identity.email.split('@')[0] || 'TrustDrop User')
+        .trim()
+        .slice(0, 60);
+      const now = new Date().toISOString();
+      const userId = newId('td_usr');
+      const deviceId = newId('dev');
+      const fingerprint = formatPublicKeyFingerprint(parsed.data.publicKey);
+      let inviteCode = generateInviteCode();
+      for (let i = 0; i < 5; i++) {
+        const clash = await db.get('SELECT user_id FROM users WHERE invite_code = $1', [inviteCode]);
+        if (!clash) break;
+        inviteCode = generateInviteCode();
+      }
+      const recoveryKey = generateRecoveryKey();
+      const recoveryHash = hashToken(normalizeRecoveryKey(recoveryKey));
+
+      const session = await db.transaction(async (tx) => {
+        await tx.run(
+          `INSERT INTO users
+             (user_id, username, username_lower, display_name, invite_code, recovery_key_hash, recovery_key_updated_at, google_sub, google_email, firebase_uid, created_at, updated_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
+          [
+            userId,
+            chosenUsername,
+            chosenUsername,
+            displayName,
+            inviteCode,
+            recoveryHash,
+            now,
+            identity.googleSub,
+            identity.email,
+            identity.firebaseUid,
+            now,
+            now,
+          ],
+        );
+        await tx.run(
+          `INSERT INTO devices (device_id, user_id, device_name, device_type, public_key, public_key_fingerprint, last_seen, created_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+          [deviceId, userId, parsed.data.deviceName.trim(), parsed.data.deviceType, parsed.data.publicKey.trim(), fingerprint, now, now],
+        );
+        await tx.run(
+          `INSERT INTO notifications (notification_id, user_id, kind, title, body, unread, created_at)
+           VALUES ($1, $2, 'DEVICE_ALERT', $3, $4, 1, $5)`,
+          [
+            newId('notif'),
+            userId,
+            'Signed in with Google',
+            `Devices signing in with ${identity.email} automatically share this TrustDrop account.`,
+            now,
+          ],
+        );
+        return issueSessionTokens(tx, config, userId, deviceId);
+      });
+
+      return res.status(201).json({
+        token: session.token,
+        refreshToken: session.refreshToken,
+        expiresInSeconds: session.expiresInSeconds,
+        recoveryKey,
+        googleEmail: identity.email,
+        isNewAccount: true,
+        deletionCancelledOnLogin: false,
+        user: {
+          userId,
+          username: chosenUsername,
+          displayName,
+          inviteCode,
+          createdAt: now,
+        },
+        device: {
+          deviceId,
+          name: parsed.data.deviceName.trim(),
+          type: parsed.data.deviceType,
+          isOnline: false,
+          lastSeen: now,
+          registeredAt: now,
+          publicKeyFingerprint: fingerprint,
+          isCurrentDevice: true,
+          isRevoked: false,
+        },
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/auth/google/link', requireAuth, async (req, res, next) => {
+    try {
+      const parsed = googleLinkSchema.safeParse(req.body);
+      if (!parsed.success) {
+        return res.status(400).json({ error: 'Invalid Google link payload' });
+      }
+      let identity;
+      try {
+        identity = await verifyGoogleOrFirebaseToken(parsed.data.idToken, configOverrides);
+      } catch (err) {
+        return res.status(401).json({ error: err?.message || 'Google verification failed' });
+      }
+      identity = { ...identity, email: String(identity.email || '').trim().toLowerCase() };
+
+      const ownerClash = await db.get(
+        `SELECT user_id FROM users
+         WHERE (google_sub = $1 OR ($2 IS NOT NULL AND firebase_uid = $2) OR LOWER(google_email) = $3)
+           AND user_id != $4`,
+        [identity.googleSub, identity.firebaseUid, identity.email.toLowerCase(), req.auth.userId],
+      );
+      if (ownerClash) {
+        return res.status(409).json({
+          error: `${identity.email} is already linked to another TrustDrop account`,
+        });
+      }
+
+      const now = new Date().toISOString();
+      await db.run(
+        `UPDATE users
+         SET google_sub = $1, firebase_uid = COALESCE($2, firebase_uid), google_email = $3, updated_at = $4
+         WHERE user_id = $5`,
+        [identity.googleSub, identity.firebaseUid, identity.email, now, req.auth.userId],
+      );
+
+      return res.json({
+        linked: true,
+        googleEmail: identity.email,
+      });
+    } catch (err) {
       next(err);
     }
   });
