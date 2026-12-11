@@ -721,3 +721,160 @@ test('Sign in with Google creates unified account, recovers on 2nd phone, links,
     await backend.close();
   }
 });
+
+test('Skipped Google Sign-In maps/merges temporary account data into existing Google account from Profile', async () => {
+  const tokenMap = new Map([
+    ['tok_prev_google', { googleSub: 'sub_prev_999', firebaseUid: 'fb_prev_999', email: 'prev@gmail.com', name: 'Prev User' }],
+  ]);
+
+  const backend = await createTrustDropBackend({
+    nodeEnv: 'test',
+    databaseUrl: '',
+    sqlitePath: ':memory:',
+    disableRateLimit: true,
+    googleTokenVerifier: async (tok) => {
+      const hit = tokenMap.get(tok);
+      if (!hit) throw new Error('bad test google token');
+      return hit;
+    },
+  });
+
+  const port = await backend.listen(0);
+  const baseUrl = `http://127.0.0.1:${port}/api/v1`;
+
+  try {
+    // 1. Existing Google account from before uninstall, plus a friend contact + transfer history
+    const gPrev = await api(baseUrl, '/auth/google', {
+      method: 'POST',
+      body: {
+        idToken: 'tok_prev_google',
+        deviceName: 'Old Phone',
+        deviceType: 'PHONE',
+        publicKey: genEdKey(),
+      },
+    });
+    assert.equal(gPrev.status, 201);
+
+    const peer1 = await api(baseUrl, '/auth/register', {
+      method: 'POST',
+      body: {
+        username: '@old_friend',
+        displayName: 'Old Friend',
+        deviceName: 'Peer1 Phone',
+        deviceType: 'PHONE',
+        publicKey: genEdKey(),
+      },
+    });
+    const peer2 = await api(baseUrl, '/auth/register', {
+      method: 'POST',
+      body: {
+        username: '@new_friend',
+        displayName: 'New Friend',
+        deviceName: 'Peer2 Phone',
+        deviceType: 'PHONE',
+        publicKey: genEdKey(),
+      },
+    });
+
+    // Previous Google account adds @old_friend
+    const reqOld = await api(baseUrl, '/contacts/request', {
+      method: 'POST',
+      token: gPrev.data.token,
+      body: { query: '@old_friend' },
+    });
+    assert.equal(reqOld.status, 201);
+    const p1Incoming = await api(baseUrl, '/contacts', { token: peer1.data.token });
+    const p1ReqId = p1Incoming.data.contacts.find((c) => c.status === 'PENDING_INCOMING').contactId;
+    await api(baseUrl, `/contacts/${p1ReqId}/accept`, {
+      method: 'POST',
+      token: peer1.data.token,
+    });
+
+    // 2. User skips Google during onboarding on reinstalled phone, registers manually & adds @new_friend + group + history
+    const skippedUser = await api(baseUrl, '/auth/register', {
+      method: 'POST',
+      body: {
+        username: '@skipped_temp',
+        displayName: 'Temp Name',
+        deviceName: 'New Reinstalled Phone',
+        deviceType: 'PHONE',
+        publicKey: genEdKey(),
+      },
+    });
+    assert.equal(skippedUser.status, 201);
+
+    const reqNew = await api(baseUrl, '/contacts/request', {
+      method: 'POST',
+      token: skippedUser.data.token,
+      body: { query: '@new_friend' },
+    });
+    assert.equal(reqNew.status, 201);
+    const p2Incoming = await api(baseUrl, '/contacts', { token: peer2.data.token });
+    const p2ReqId = p2Incoming.data.contacts.find((c) => c.status === 'PENDING_INCOMING').contactId;
+    await api(baseUrl, `/contacts/${p2ReqId}/accept`, {
+      method: 'POST',
+      token: peer2.data.token,
+    });
+
+    const grp = await api(baseUrl, '/groups', {
+      method: 'POST',
+      token: skippedUser.data.token,
+      body: { name: 'Merged Group', memberUserIds: [peer2.data.user.userId] },
+    });
+    assert.equal(grp.status, 201);
+
+    const hist = await api(baseUrl, '/transfers/history', {
+      method: 'POST',
+      token: skippedUser.data.token,
+      body: {
+        transferId: 'tx_merge_test_1',
+        senderDeviceId: skippedUser.data.device.deviceId,
+        receiverDeviceId: peer2.data.device.deviceId,
+        fileName: 'receipt.pdf',
+        fileSizeBytes: 4096,
+        sha256Hash: 'sha256:' + 'b'.repeat(64),
+        transferPath: 'LAN_DIRECT',
+        status: 'COMPLETED',
+        sha256Verified: true,
+      },
+    });
+    assert.equal(hist.status, 201);
+
+    // 3. In Profile, user taps Sign in with Google (mergeExisting: true) -> maps both datasets together cleanly
+    const mergeRes = await api(baseUrl, '/auth/google/link', {
+      method: 'POST',
+      token: skippedUser.data.token,
+      body: { idToken: 'tok_prev_google', mergeExisting: true },
+    });
+    assert.equal(mergeRes.status, 200);
+    assert.equal(mergeRes.data.linked, true);
+    assert.equal(mergeRes.data.merged, true);
+    assert.equal(mergeRes.data.googleEmail, 'prev@gmail.com');
+    assert.equal(mergeRes.data.user.userId, gPrev.data.user.userId);
+    assert.ok(mergeRes.data.token);
+
+    // Verify merged account now has BOTH phones, BOTH friends, the group, and transfer history!
+    const mergedContacts = await api(baseUrl, '/contacts', { token: mergeRes.data.token });
+    assert.equal(mergedContacts.status, 200);
+    const handles = mergedContacts.data.contacts.map((c) => c.username).sort();
+    assert.deepEqual(handles, ['@new_friend', '@old_friend']);
+
+    const mergedDevices = await api(baseUrl, '/devices', { token: mergeRes.data.token });
+    assert.equal(mergedDevices.status, 200);
+    assert.equal(mergedDevices.data.devices.length, 2);
+
+    const mergedGroups = await api(baseUrl, '/groups', { token: mergeRes.data.token });
+    assert.equal(mergedGroups.status, 200);
+    assert.ok(mergedGroups.data.groups.some((g) => g.name === 'Merged Group'));
+
+    const mergedHist = await api(baseUrl, '/transfers/history', { token: mergeRes.data.token });
+    assert.equal(mergedHist.status, 200);
+    assert.ok(mergedHist.data.history.some((t) => t.transferId === 'tx_merge_test_1'));
+
+    // Temporary account token is now invalid (temp user merged & deleted)
+    const staleMe = await api(baseUrl, '/auth/me', { token: skippedUser.data.token });
+    assert.equal(staleMe.status, 401);
+  } finally {
+    await backend.close();
+  }
+});

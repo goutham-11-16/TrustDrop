@@ -40,6 +40,13 @@ import org.json.JSONObject
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 
+data class GoogleLinkResult(
+    val googleEmail: String,
+    val merged: Boolean = false,
+    val mergedFromUsername: String? = null,
+    val authResult: AuthResult? = null,
+)
+
 data class AuthResult(
     val token: String,
     val refreshToken: String? = null,
@@ -330,11 +337,33 @@ class TrustDropApiClient {
         serverUrl: String,
         token: String,
         idToken: String,
-    ): String {
-        val body = JSONObject().put("idToken", idToken)
+        mergeExisting: Boolean = true,
+    ): GoogleLinkResult {
+        val body = JSONObject()
+            .put("idToken", idToken)
+            .put("mergeExisting", mergeExisting)
         val res = executeJson(serverUrl, "/auth/google/link", method = "POST", token = token, body = body)
-        return res.optString("googleEmail").takeIf { it.isNotBlank() && it != "null" }
+        val email = res.optString("googleEmail").takeIf { it.isNotBlank() && it != "null" }
             ?: error("Google email missing from server response")
+        val merged = res.optBoolean("merged", false)
+        val authResult = if (merged && res.has("token") && res.has("user") && res.has("device")) {
+            AuthResult(
+                token = res.getString("token"),
+                refreshToken = res.optString("refreshToken").takeIf { it.isNotBlank() && it != "null" },
+                expiresInSeconds = res.optInt("expiresInSeconds", 900),
+                user = parseUser(res.getJSONObject("user")),
+                device = parseDevice(res.getJSONObject("device"), isCurrentOverride = true),
+                googleEmail = email,
+                deletionCancelledOnLogin = res.optBoolean("deletionCancelledOnLogin", false),
+                previousDeletionScheduledFor = res.optString("previousDeletionScheduledFor").takeIf { it.isNotBlank() && it != "null" },
+            )
+        } else null
+        return GoogleLinkResult(
+            googleEmail = email,
+            merged = merged,
+            mergedFromUsername = res.optString("mergedFromUsername").takeIf { it.isNotBlank() && it != "null" },
+            authResult = authResult,
+        )
     }
 
     suspend fun rotateRecoveryKey(serverUrl: String, token: String): Pair<String, String> {

@@ -31,11 +31,13 @@ const refreshSchema = z.object({
   refreshToken: z.string().min(12).max(256),
 });
 
+const DEVICE_TYPES = ['PHONE', 'ANDROID_TV', 'DESKTOP', 'WEB'];
+
 const registerSchema = z.object({
   username: z.string().min(3).max(30),
   displayName: z.string().min(1).max(60),
   deviceName: z.string().min(1).max(80).default('Android Phone'),
-  deviceType: z.enum(['PHONE', 'ANDROID_TV', 'DESKTOP']).default('PHONE'),
+  deviceType: z.enum(DEVICE_TYPES).default('PHONE'),
   publicKey: z.string().min(16),
 });
 
@@ -57,13 +59,13 @@ const recoverSchema = z.object({
   usernameOrHandle: z.string().min(3).max(80),
   recoveryKey: z.string().min(16).max(200),
   deviceName: z.string().min(1).max(80).default('Android Phone'),
-  deviceType: z.enum(['PHONE', 'ANDROID_TV', 'DESKTOP']).default('PHONE'),
+  deviceType: z.enum(DEVICE_TYPES).default('PHONE'),
   publicKey: z.string().min(16),
 });
 
 const linkStartSchema = z.object({
   deviceName: z.string().min(1).max(80).default('Android Phone'),
-  deviceType: z.enum(['PHONE', 'ANDROID_TV', 'DESKTOP']).default('PHONE'),
+  deviceType: z.enum(DEVICE_TYPES).default('PHONE'),
   publicKey: z.string().min(16),
 });
 
@@ -85,7 +87,7 @@ const passkeyLoginVerifySchema = z.object({
   challengeId: z.string().min(4),
   assertionJson: z.union([z.string().min(10), z.record(z.string(), z.any())]),
   deviceName: z.string().min(1).max(80).default('Android Phone'),
-  deviceType: z.enum(['PHONE', 'ANDROID_TV', 'DESKTOP']).default('PHONE'),
+  deviceType: z.enum(DEVICE_TYPES).default('PHONE'),
   publicKey: z.string().min(16),
 });
 
@@ -99,7 +101,7 @@ const deleteRequestSchema = z.object({
 const googleAuthSchema = z.object({
   idToken: z.string().min(8).max(8000),
   deviceName: z.string().min(1).max(80).default('Android Phone'),
-  deviceType: z.enum(['PHONE', 'ANDROID_TV', 'DESKTOP']).default('PHONE'),
+  deviceType: z.enum(DEVICE_TYPES).default('PHONE'),
   publicKey: z.string().min(16),
   preferredUsername: z.string().max(30).optional(),
   displayName: z.string().max(60).optional(),
@@ -107,6 +109,7 @@ const googleAuthSchema = z.object({
 
 const googleLinkSchema = z.object({
   idToken: z.string().min(8).max(8000),
+  mergeExisting: z.boolean().default(false),
 });
 
 export function createAuthRouter({ config, configOverrides = {}, db, requireAuth, hub, fcm = null }) {
@@ -541,6 +544,20 @@ export function createAuthRouter({ config, configOverrides = {}, db, requireAuth
   function resolveRpId(req) {
     const explicit = String(config.webauthnRpId || process.env.WEBAUTHN_RP_ID || '').trim();
     if (explicit) return explicit;
+    const originHeader = String(req.headers.origin || '').trim();
+    if (originHeader) {
+      try {
+        const originUrl = new URL(originHeader);
+        const isAllowedCors =
+          config.corsOrigins.includes(originHeader) ||
+          (config.nodeEnv !== 'production' && (originUrl.hostname === 'localhost' || originUrl.hostname === '127.0.0.1'));
+        if (isAllowedCors && originUrl.hostname) {
+          return originUrl.hostname;
+        }
+      } catch {
+        // fall through
+      }
+    }
     const rawHost = String(req.headers['x-forwarded-host'] || req.headers.host || 'trustdrop.app')
       .split(',')[0]
       .trim();
@@ -1332,15 +1349,155 @@ export function createAuthRouter({ config, configOverrides = {}, db, requireAuth
       }
       identity = { ...identity, email: String(identity.email || '').trim().toLowerCase() };
 
+      const currentUser = await db.get('SELECT * FROM users WHERE user_id = $1', [req.auth.userId]);
       const ownerClash = await db.get(
-        `SELECT user_id FROM users
+        `SELECT * FROM users
          WHERE (google_sub = $1 OR ($2 IS NOT NULL AND firebase_uid = $2) OR LOWER(google_email) = $3)
            AND user_id != $4`,
         [identity.googleSub, identity.firebaseUid, identity.email.toLowerCase(), req.auth.userId],
       );
       if (ownerClash) {
-        return res.status(409).json({
-          error: `${identity.email} is already linked to another TrustDrop account`,
+        if (!parsed.data.mergeExisting) {
+          return res.status(409).json({
+            error: `${identity.email} is already linked to another TrustDrop account (${ownerClash.username})`,
+            canMergeExisting: true,
+            existingUsername: ownerClash.username,
+          });
+        }
+        if (currentUser?.google_sub && currentUser.google_sub !== identity.googleSub) {
+          return res.status(409).json({
+            error: `This profile is already linked to ${currentUser.google_email || 'another Google account'}`,
+          });
+        }
+
+        const sourceUserId = req.auth.userId;
+        const targetUserId = ownerClash.user_id;
+        const now = new Date().toISOString();
+        const wasScheduledForDeletion = Boolean(ownerClash.deletion_scheduled_for);
+        const prevScheduledFor = ownerClash.deletion_scheduled_for || null;
+
+        const session = await db.transaction(async (tx) => {
+          // 1. Move all devices (including current phone & paired TVs) to target Google account
+          await tx.run('UPDATE devices SET user_id = $1 WHERE user_id = $2', [targetUserId, sourceUserId]);
+
+          // 2. Merge contacts without violating UNIQUE(owner_user_id, contact_user_id) or self-loops
+          await tx.run(
+            `DELETE FROM contacts
+             WHERE (owner_user_id = $1 AND contact_user_id = $2)
+                OR (owner_user_id = $2 AND contact_user_id = $1)`,
+            [targetUserId, sourceUserId],
+          );
+          await tx.run(
+            `DELETE FROM contacts
+             WHERE owner_user_id = $1
+               AND contact_user_id IN (SELECT contact_user_id FROM contacts WHERE owner_user_id = $2)`,
+            [sourceUserId, targetUserId],
+          );
+          await tx.run('UPDATE contacts SET owner_user_id = $1 WHERE owner_user_id = $2', [targetUserId, sourceUserId]);
+          await tx.run(
+            `DELETE FROM contacts
+             WHERE contact_user_id = $1
+               AND owner_user_id IN (SELECT owner_user_id FROM contacts WHERE contact_user_id = $2)`,
+            [sourceUserId, targetUserId],
+          );
+          await tx.run('UPDATE contacts SET contact_user_id = $1 WHERE contact_user_id = $2', [targetUserId, sourceUserId]);
+
+          // 3. Merge groups & memberships cleanly
+          await tx.run('UPDATE groups SET owner_user_id = $1 WHERE owner_user_id = $2', [targetUserId, sourceUserId]);
+          await tx.run(
+            `DELETE FROM group_members
+             WHERE user_id = $1
+               AND group_id IN (SELECT group_id FROM group_members WHERE user_id = $2)`,
+            [sourceUserId, targetUserId],
+          );
+          await tx.run('UPDATE group_members SET user_id = $1 WHERE user_id = $2', [targetUserId, sourceUserId]);
+
+          // 4. Merge shared device access, transfer history, notifications, passkeys & link sessions
+          await tx.run('UPDATE shared_device_access SET granted_by_user_id = $1 WHERE granted_by_user_id = $2', [targetUserId, sourceUserId]);
+          await tx.run(
+            `DELETE FROM shared_device_access
+             WHERE user_id = $1
+               AND device_id IN (SELECT device_id FROM shared_device_access WHERE user_id = $2)`,
+            [sourceUserId, targetUserId],
+          );
+          await tx.run('UPDATE shared_device_access SET user_id = $1 WHERE user_id = $2', [targetUserId, sourceUserId]);
+
+          await tx.run('UPDATE transfer_history SET sender_user_id = $1 WHERE sender_user_id = $2', [targetUserId, sourceUserId]);
+          await tx.run('UPDATE transfer_history SET receiver_user_id = $1 WHERE receiver_user_id = $2', [targetUserId, sourceUserId]);
+          await tx.run('UPDATE notifications SET user_id = $1 WHERE user_id = $2', [targetUserId, sourceUserId]);
+          await tx.run('UPDATE passkey_credentials SET user_id = $1 WHERE user_id = $2', [targetUserId, sourceUserId]);
+          await tx.run('UPDATE passkey_challenges SET user_id = $1 WHERE user_id = $2', [targetUserId, sourceUserId]);
+          await tx.run('UPDATE quick_drop_sessions SET receiver_user_id = $1 WHERE receiver_user_id = $2', [targetUserId, sourceUserId]);
+          await tx.run('UPDATE tv_pair_sessions SET claimed_by_user_id = $1 WHERE claimed_by_user_id = $2', [targetUserId, sourceUserId]);
+          await tx.run('UPDATE device_link_sessions SET approved_by_user_id = $1 WHERE approved_by_user_id = $2', [targetUserId, sourceUserId]);
+          await tx.run('UPDATE pending_transfer_offers SET sender_user_id = $1 WHERE sender_user_id = $2', [targetUserId, sourceUserId]);
+          await tx.run('UPDATE pending_transfer_offers SET target_user_id = $1 WHERE target_user_id = $2', [targetUserId, sourceUserId]);
+          await tx.run('UPDATE ws_online_devices SET user_id = $1 WHERE user_id = $2', [targetUserId, sourceUserId]);
+          await tx.run('UPDATE auth_challenges SET user_id = $1 WHERE user_id = $2', [targetUserId, sourceUserId]);
+          await tx.run('UPDATE refresh_tokens SET user_id = $1 WHERE user_id = $2', [targetUserId, sourceUserId]);
+
+          // 5. Preserve recovery key if target lacked one, clear any pending 30-day deletion & update Google fields
+          await tx.run(
+            `UPDATE users
+             SET google_sub = $1,
+                 firebase_uid = COALESCE($2, firebase_uid),
+                 google_email = $3,
+                 recovery_key_hash = COALESCE(recovery_key_hash, $4),
+                 recovery_key_updated_at = COALESCE(recovery_key_updated_at, $5),
+                 deletion_requested_at = NULL,
+                 deletion_scheduled_for = NULL,
+                 updated_at = $6
+             WHERE user_id = $7`,
+            [
+              identity.googleSub,
+              identity.firebaseUid,
+              identity.email,
+              currentUser?.recovery_key_hash || null,
+              currentUser?.recovery_key_updated_at || null,
+              now,
+              targetUserId,
+            ],
+          );
+
+          // 6. Remove now-empty temporary skipped-login user row
+          await tx.run('DELETE FROM users WHERE user_id = $1', [sourceUserId]);
+          await tx.run('UPDATE devices SET last_seen = $1 WHERE device_id = $2', [now, req.auth.deviceId]);
+
+          return issueSessionTokens(tx, config, targetUserId, req.auth.deviceId);
+        });
+
+        hub.disconnectDevice(req.auth.deviceId, 'Profile linked & merged into Google account');
+        const targetUser = await db.get('SELECT * FROM users WHERE user_id = $1', [targetUserId]);
+        const currentDevice = await db.get('SELECT * FROM devices WHERE device_id = $1', [req.auth.deviceId]);
+
+        return res.json({
+          linked: true,
+          merged: true,
+          mergedFromUsername: currentUser?.username || null,
+          googleEmail: identity.email,
+          token: session.token,
+          refreshToken: session.refreshToken,
+          expiresInSeconds: session.expiresInSeconds,
+          deletionCancelledOnLogin: wasScheduledForDeletion,
+          previousDeletionScheduledFor: prevScheduledFor,
+          user: {
+            userId: targetUser.user_id,
+            username: targetUser.username,
+            displayName: targetUser.display_name,
+            inviteCode: targetUser.invite_code,
+            createdAt: targetUser.created_at,
+          },
+          device: {
+            deviceId: currentDevice.device_id,
+            name: currentDevice.device_name,
+            type: currentDevice.device_type,
+            isOnline: false,
+            lastSeen: currentDevice.last_seen,
+            registeredAt: currentDevice.created_at,
+            publicKeyFingerprint: currentDevice.public_key_fingerprint,
+            isCurrentDevice: true,
+            isRevoked: false,
+          },
         });
       }
 
@@ -1354,6 +1511,7 @@ export function createAuthRouter({ config, configOverrides = {}, db, requireAuth
 
       return res.json({
         linked: true,
+        merged: false,
         googleEmail: identity.email,
       });
     } catch (err) {

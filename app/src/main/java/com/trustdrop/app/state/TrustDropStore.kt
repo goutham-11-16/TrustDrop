@@ -4524,7 +4524,8 @@ class TrustDropStore(
         onSuccess: () -> Unit = {},
     ) {
         if (!isBackendConnected) {
-            showError("Connect to backend first to link a Google account")
+            val currentDevName = myDevices.firstOrNull { it.isCurrentDevice }?.name ?: "My Android Phone"
+            signInWithGoogle(activityContext, deviceName = currentDevName, onSuccess = onSuccess)
             return
         }
         scope.launch {
@@ -4532,11 +4533,19 @@ class TrustDropStore(
             restoreError = null
             runCatching {
                 val gs = PasskeyManager.signInWithGoogle(activityContext).getOrThrow()
-                executeAuthed { tok -> api.linkGoogleAccount(settings.backendUrl, tok, gs.idToken) }
-            }.onSuccess { email ->
-                linkedGoogleEmail = email
-                sessionPrefs.saveLinkedGoogleEmail(email)
-                showMessage("Linked $email — any phone using this Gmail can restore your account")
+                executeAuthed { tok ->
+                    api.linkGoogleAccount(settings.backendUrl, tok, gs.idToken, mergeExisting = true)
+                }
+            }.onSuccess { res ->
+                val mergedAuth = res.authResult
+                if (res.merged && mergedAuth != null) {
+                    applyAuthenticatedSession(mergedAuth, url = settings.backendUrl)
+                    showMessage("Signed in & mapped data to ${res.googleEmail} (${mergedAuth.user.username})")
+                } else {
+                    linkedGoogleEmail = res.googleEmail
+                    sessionPrefs.saveLinkedGoogleEmail(res.googleEmail)
+                    showMessage("Linked ${res.googleEmail} — your data & devices now sync with Google")
+                }
                 onSuccess()
             }.onFailure { err ->
                 val msg = friendlyThrowable(err, "Failed linking Google account")

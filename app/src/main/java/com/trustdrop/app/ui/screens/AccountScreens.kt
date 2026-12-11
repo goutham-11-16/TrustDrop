@@ -225,6 +225,7 @@ fun ProfileScreen(
     onOpenSecurity: () -> Unit,
     onOpenSettings: () -> Unit,
 ) {
+    val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
     var showEditUsername by remember { mutableStateOf(false) }
     var showMyQr by remember { mutableStateOf(false) }
@@ -272,6 +273,25 @@ fun ProfileScreen(
                         )
                     }
                 }
+            }
+        }
+
+        item {
+            Spacer(Modifier.height(18.dp))
+            SectionHeader(title = "Google Account & Sync")
+            GroupedCard {
+                GroupedRow(
+                    icon = Icons.Rounded.AccountCircle,
+                    title = if (store.linkedGoogleEmail != null) "Google Account Connected" else "Sign in with Google",
+                    subtitle = if (store.linkedGoogleEmail != null) {
+                        "Synced to ${store.linkedGoogleEmail} across your Android phones"
+                    } else {
+                        "Link Gmail to map your previous & current data to Google"
+                    },
+                    value = store.linkedGoogleEmail ?: "Sign in",
+                    iconTint = if (store.linkedGoogleEmail != null) TrustDropColors.Online else TrustDropColors.AccentSoft,
+                    onClick = { store.linkGoogleAccount(context) },
+                )
             }
         }
 

@@ -21,6 +21,7 @@ import com.trustdrop.app.data.TransferPath
 import com.trustdrop.app.data.TransferState
 import com.trustdrop.app.state.TrustDropStore
 import com.trustdrop.app.ui.screens.HistoryDetailsScreen
+import com.trustdrop.app.ui.screens.ProfileScreen
 import com.trustdrop.app.ui.screens.QuickTransferScreen
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -233,6 +234,25 @@ class MainActivityLaunchTest {
         composeTestRule.onNodeWithText("Google").performSemanticsAction(SemanticsActions.OnClick)
         repeat(8) { composeTestRule.mainClock.advanceTimeBy(50) }
         assertTrue(composeTestRule.onAllNodesWithText("Continue with Google").fetchSemanticsNodes().isNotEmpty())
+    }
+
+    @Test
+    fun profileScreenShowsGoogleSignInOptionWhenSkippedInOnboarding() {
+        composeTestRule.mainClock.autoAdvance = false
+        composeTestRule.setContent {
+            val scope = rememberCoroutineScope()
+            val store = remember { TrustDropStore(scope) }
+            ProfileScreen(
+                store = store,
+                contentPadding = androidx.compose.foundation.layout.PaddingValues(0.dp),
+                onOpenDevices = {},
+                onOpenSecurity = {},
+                onOpenSettings = {},
+            )
+        }
+        composeTestRule.mainClock.advanceTimeBy(100)
+        assertTrue(composeTestRule.onAllNodesWithText("Sign in with Google").fetchSemanticsNodes().isNotEmpty())
+        assertTrue(composeTestRule.onAllNodesWithText("Link Gmail to map your previous & current data to Google").fetchSemanticsNodes().isNotEmpty())
     }
 
     @Test
