@@ -270,22 +270,6 @@ fun ProfileScreen(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
-                    IconButton(
-                        onClick = {
-                            qrInitialTab = 0
-                            showMyQr = true
-                        },
-                    ) {
-                        Icon(Icons.Rounded.QrCode2, contentDescription = "My QR Code")
-                    }
-                    IconButton(
-                        onClick = {
-                            qrInitialTab = 1
-                            showMyQr = true
-                        },
-                    ) {
-                        Icon(Icons.Rounded.QrCodeScanner, contentDescription = "Scan QR Code")
-                    }
                 }
             }
         }
