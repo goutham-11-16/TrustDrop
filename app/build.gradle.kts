@@ -4,6 +4,10 @@ plugins {
     alias(libs.plugins.kotlin.compose)
 }
 
+if (file("google-services.json").exists()) {
+    apply(plugin = "com.google.gms.google-services")
+}
+
 android {
     namespace = "com.trustdrop.app"
     compileSdk = 35
@@ -83,6 +87,9 @@ dependencies {
     implementation(libs.camera.lifecycle)
     implementation(libs.camera.view)
     implementation(libs.stream.webrtc)
+    implementation(libs.firebase.messaging)
+    implementation(libs.credentials)
+    implementation(libs.credentials.play.services)
 
     testImplementation(libs.junit)
     testImplementation("org.robolectric:robolectric:4.13")

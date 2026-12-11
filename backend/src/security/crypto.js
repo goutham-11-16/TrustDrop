@@ -20,6 +20,43 @@ export function generateInviteCode() {
   return `TD-${chars.slice(0, 4)}-${chars.slice(4, 8)}-${chars.slice(8, 12)}`;
 }
 
+/**
+ * Generates a high-entropy 120-bit recovery key (TD-REC-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX)
+ * usable across uninstalls to recover a TrustDrop identity without external credentials.
+ */
+export function generateRecoveryKey() {
+  let chars = '';
+  for (let i = 0; i < 24; i++) {
+    chars += INVITE_ALPHABET[crypto.randomInt(0, INVITE_ALPHABET.length)];
+  }
+  return `TD-REC-${chars.slice(0, 4)}-${chars.slice(4, 8)}-${chars.slice(8, 12)}-${chars.slice(12, 16)}-${chars.slice(16, 20)}-${chars.slice(20, 24)}`;
+}
+
+export function normalizeRecoveryKey(input) {
+  let raw = String(input || '').trim();
+  if (raw.startsWith('trustdrop://recover?')) {
+    try {
+      const url = new URL(raw);
+      raw = url.searchParams.get('key') || raw;
+    } catch {
+      // fall through
+    }
+  }
+  const clean = raw.toUpperCase().replace(/[^A-Z0-9]/g, '');
+  const stripped = clean.startsWith('TDREC') ? clean.slice(5) : clean;
+  if (stripped.length < 16) return '';
+  return `TDREC:${stripped}`;
+}
+
+export function generateLinkCode() {
+  const num = crypto.randomInt(100_000, 1_000_000);
+  return String(num);
+}
+
+export function normalizeLinkCode(input) {
+  return String(input || '').replace(/[^0-9]/g, '');
+}
+
 export function normalizeUsername(input) {
   let clean = String(input || '').trim().toLowerCase();
   clean = clean.replace(/^@+/, '');

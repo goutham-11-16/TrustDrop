@@ -59,6 +59,10 @@ async function applySafeColumnMigrations(runner, dialect) {
           'ALTER TABLE contacts ADD COLUMN IF NOT EXISTS pre_block_status TEXT',
           'ALTER TABLE contacts ADD COLUMN IF NOT EXISTS was_accepted INTEGER NOT NULL DEFAULT 0',
           'ALTER TABLE contacts ADD COLUMN IF NOT EXISTS expires_at TEXT',
+          'ALTER TABLE users ADD COLUMN IF NOT EXISTS recovery_key_hash TEXT',
+          'ALTER TABLE users ADD COLUMN IF NOT EXISTS recovery_key_updated_at TEXT',
+          'ALTER TABLE devices ADD COLUMN IF NOT EXISTS fcm_token TEXT',
+          'ALTER TABLE devices ADD COLUMN IF NOT EXISTS fcm_updated_at TEXT',
         ]
       : [
           'ALTER TABLE tv_pair_sessions ADD COLUMN delivered_at TEXT',
@@ -66,6 +70,10 @@ async function applySafeColumnMigrations(runner, dialect) {
           'ALTER TABLE contacts ADD COLUMN pre_block_status TEXT',
           'ALTER TABLE contacts ADD COLUMN was_accepted INTEGER NOT NULL DEFAULT 0',
           'ALTER TABLE contacts ADD COLUMN expires_at TEXT',
+          'ALTER TABLE users ADD COLUMN recovery_key_hash TEXT',
+          'ALTER TABLE users ADD COLUMN recovery_key_updated_at TEXT',
+          'ALTER TABLE devices ADD COLUMN fcm_token TEXT',
+          'ALTER TABLE devices ADD COLUMN fcm_updated_at TEXT',
         ];
   for (const stmt of safeStatements) {
     try {
@@ -177,6 +185,9 @@ export async function createDatabase(config) {
         await pool.query('DELETE FROM revoked_tokens WHERE expires_at < $1', [now]);
         await pool.query('DELETE FROM ws_relay_queue WHERE expires_at < $1', [now]);
         await pool.query('DELETE FROM quick_drop_sessions WHERE expires_at < $1', [now]);
+        await pool.query('DELETE FROM device_link_sessions WHERE expires_at < $1', [now]);
+        await pool.query('DELETE FROM passkey_challenges WHERE expires_at < $1', [now]);
+        await pool.query('DELETE FROM pending_transfer_offers WHERE expires_at < $1', [now]);
         await pool.query('DELETE FROM ws_online_devices WHERE updated_at < $1', [stalePresence]);
         await pool.query(
           "DELETE FROM contacts WHERE status IN ('PENDING_INCOMING', 'PENDING_OUTGOING') AND expires_at IS NOT NULL AND expires_at < $1",
@@ -258,6 +269,9 @@ export async function createDatabase(config) {
       await txRunner.run('DELETE FROM revoked_tokens WHERE expires_at < $1', [now]);
       await txRunner.run('DELETE FROM ws_relay_queue WHERE expires_at < $1', [now]);
       await txRunner.run('DELETE FROM quick_drop_sessions WHERE expires_at < $1', [now]);
+      await txRunner.run('DELETE FROM device_link_sessions WHERE expires_at < $1', [now]);
+      await txRunner.run('DELETE FROM passkey_challenges WHERE expires_at < $1', [now]);
+      await txRunner.run('DELETE FROM pending_transfer_offers WHERE expires_at < $1', [now]);
       await txRunner.run('DELETE FROM ws_online_devices WHERE updated_at < $1', [stalePresence]);
       await txRunner.run(
         "DELETE FROM contacts WHERE status IN ('PENDING_INCOMING', 'PENDING_OUTGOING') AND expires_at IS NOT NULL AND expires_at < $1",

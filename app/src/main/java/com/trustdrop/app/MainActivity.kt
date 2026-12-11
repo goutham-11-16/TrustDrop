@@ -74,6 +74,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.trustdrop.app.notifications.TransferNotificationBridge
 import com.trustdrop.app.notifications.TrustDropNotifications
+import com.trustdrop.app.state.TrustDropAppHolder
 import com.trustdrop.app.state.TrustDropStore
 import com.trustdrop.app.ui.components.BottomFadeScrim
 import com.trustdrop.app.ui.components.BottomTab
@@ -141,8 +142,7 @@ class MainActivity : ComponentActivity() {
         handleIntentExtras(intent)
         captureShareIntentIfPresent(intent)
         setContent {
-            val scope = rememberCoroutineScope()
-            val store = remember { TrustDropStore(scope, applicationContext) }
+            val store = remember { TrustDropAppHolder.getOrCreate(applicationContext) }
             val incomingShareIntent by pendingShareIntentState
             LaunchedEffect(incomingShareIntent) {
                 val target = incomingShareIntent ?: return@LaunchedEffect
@@ -242,6 +242,7 @@ fun TrustDropRoot(
                     onCheckUsername = store::isUsernameAvailable,
                     onGenerateUsername = store::regenerateUsername,
                     onComplete = { u, d, dev -> store.completeOnboarding(u, d, dev) },
+                    store = store,
                 )
             }
             else -> TrustDropShell(store = store)

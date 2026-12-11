@@ -1,0 +1,443 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import WebSocket from 'ws';
+import { createTrustDropBackend } from '../src/app.js';
+
+function genEdKey() {
+  return crypto.generateKeyPairSync('ed25519', {
+    publicKeyEncoding: { type: 'spki', format: 'der' },
+    privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+  }).publicKey.toString('base64');
+}
+
+function b64url(buf) {
+  return Buffer.from(buf)
+    .toString('base64')
+    .replace(/=/g, '')
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_');
+}
+
+function encodeCborSimple(val) {
+  if (typeof val === 'number') {
+    if (val >= 0) {
+      if (val < 24) return Buffer.from([val]);
+      if (val <= 0xff) return Buffer.from([24, val]);
+      const b = Buffer.alloc(3);
+      b[0] = 25;
+      b.writeUInt16BE(val, 1);
+      return b;
+    }
+    const n = -1 - val;
+    if (n < 24) return Buffer.from([0x20 | n]);
+    if (n <= 0xff) return Buffer.from([0x20 | 24, n]);
+    const b = Buffer.alloc(3);
+    b[0] = 0x20 | 25;
+    b.writeUInt16BE(n, 1);
+    return b;
+  }
+  if (typeof val === 'string') {
+    const strBuf = Buffer.from(val, 'utf8');
+    if (strBuf.length < 24) return Buffer.concat([Buffer.from([0x60 | strBuf.length]), strBuf]);
+    return Buffer.concat([Buffer.from([0x60 | 24, strBuf.length]), strBuf]);
+  }
+  if (Buffer.isBuffer(val)) {
+    if (val.length < 24) return Buffer.concat([Buffer.from([0x40 | val.length]), val]);
+    if (val.length <= 0xff) return Buffer.concat([Buffer.from([0x40 | 24, val.length]), val]);
+    const hdr = Buffer.alloc(3);
+    hdr[0] = 0x40 | 25;
+    hdr.writeUInt16BE(val.length, 1);
+    return Buffer.concat([hdr, val]);
+  }
+  if (val instanceof Map) {
+    const parts = [Buffer.from([0xa0 | val.size])];
+    for (const [k, v] of val.entries()) {
+      parts.push(encodeCborSimple(k), encodeCborSimple(v));
+    }
+    return Buffer.concat(parts);
+  }
+  throw new Error('Unsupported test CBOR type');
+}
+
+async function api(baseUrl, path, { method = 'GET', token, body } = {}) {
+  const headers = { 'Content-Type': 'application/json' };
+  if (token) headers.Authorization = `Bearer ${token}`;
+  const res = await fetch(`${baseUrl}${path}`, {
+    method,
+    headers,
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
+  return { status: res.status, data: await res.json() };
+}
+
+test('Account Recovery: Recovery Key/QR, Approve from Other Device, and Android Passkey login', async () => {
+  const backend = await createTrustDropBackend({
+    sqlitePath: ':memory:',
+    disableRateLimit: true,
+  });
+  const port = await backend.listen(0);
+  const rootUrl = `http://127.0.0.1:${port}`;
+  const baseUrl = `${rootUrl}/api/v1`;
+
+  try {
+    // Verify /.well-known/assetlinks.json exists
+    const assetRes = await fetch(`${rootUrl}/.well-known/assetlinks.json`);
+    assert.equal(assetRes.status, 200);
+    const assetJson = await assetRes.json();
+    assert.equal(assetJson[0].target.package_name, 'com.trustdrop.app');
+
+    // 1. Register user and receive one-time Recovery Key
+    const reg = await api(baseUrl, '/auth/register', {
+      method: 'POST',
+      body: {
+        username: 'restore_hero',
+        displayName: 'Restore Hero',
+        deviceName: 'Pixel 9 Pro',
+        deviceType: 'PHONE',
+        publicKey: genEdKey(),
+      },
+    });
+    assert.equal(reg.status, 201);
+    assert.ok(reg.data.recoveryKey.startsWith('TD-REC-'));
+    const origUserId = reg.data.user.userId;
+
+    // 2. Wrong recovery key rejected
+    const badRec = await api(baseUrl, '/auth/recover', {
+      method: 'POST',
+      body: {
+        usernameOrHandle: '@restore_hero',
+        recoveryKey: 'TD-REC-AAAA-BBBB-CCCC-DDDD-EEEE-FFFF',
+        deviceName: 'Reinstalled Phone',
+        deviceType: 'PHONE',
+        publicKey: genEdKey(),
+      },
+    });
+    assert.equal(badRec.status, 401);
+
+    // 3. Valid recovery key attaches fresh device to same userId
+    const goodRec = await api(baseUrl, '/auth/recover', {
+      method: 'POST',
+      body: {
+        usernameOrHandle: '@restore_hero',
+        recoveryKey: reg.data.recoveryKey,
+        deviceName: 'Reinstalled Phone',
+        deviceType: 'PHONE',
+        publicKey: genEdKey(),
+      },
+    });
+    assert.equal(goodRec.status, 200);
+    assert.equal(goodRec.data.user.userId, origUserId);
+    assert.notEqual(goodRec.data.device.deviceId, reg.data.device.deviceId);
+    assert.ok(goodRec.data.token);
+
+    // 4. Rotate recovery key -> old key stops working, QR works cleanly
+    const rotated = await api(baseUrl, '/auth/recovery-key/rotate', {
+      method: 'POST',
+      token: goodRec.data.token,
+    });
+    assert.equal(rotated.status, 200);
+    assert.ok(rotated.data.qrPayload.startsWith('trustdrop://recover?'));
+
+    const oldRecRetry = await api(baseUrl, '/auth/recover', {
+      method: 'POST',
+      body: {
+        usernameOrHandle: '@restore_hero',
+        recoveryKey: reg.data.recoveryKey,
+        deviceName: 'Phone 3',
+        deviceType: 'PHONE',
+        publicKey: genEdKey(),
+      },
+    });
+    assert.equal(oldRecRetry.status, 401);
+
+    const qrRec = await api(baseUrl, '/auth/recover', {
+      method: 'POST',
+      body: {
+        usernameOrHandle: '@restore_hero',
+        recoveryKey: rotated.data.qrPayload,
+        deviceName: 'Phone 3 QR',
+        deviceType: 'PHONE',
+        publicKey: genEdKey(),
+      },
+    });
+    assert.equal(qrRec.status, 200);
+    assert.equal(qrRec.data.user.userId, origUserId);
+
+    // 5. "Approve from Other Device" using 6-digit code & one-time poll
+    const linkStart = await api(baseUrl, '/auth/link/start', {
+      method: 'POST',
+      body: {
+        deviceName: 'Tablet Reinstall',
+        deviceType: 'PHONE',
+        publicKey: genEdKey(),
+      },
+    });
+    assert.equal(linkStart.status, 201);
+    assert.equal(linkStart.data.linkCode.length, 6);
+
+    const pendingPoll = await api(
+      baseUrl,
+      `/auth/link/${linkStart.data.linkId}?linkToken=${encodeURIComponent(linkStart.data.linkToken)}`,
+    );
+    assert.equal(pendingPoll.status, 200);
+    assert.equal(pendingPoll.data.status, 'PENDING');
+
+    const approved = await api(baseUrl, '/auth/link/approve', {
+      method: 'POST',
+      token: reg.data.token,
+      body: { linkTokenOrCode: linkStart.data.linkCode },
+    });
+    assert.equal(approved.status, 200);
+    assert.equal(approved.data.approved, true);
+
+    const approvedPoll = await api(
+      baseUrl,
+      `/auth/link/${linkStart.data.linkId}?linkToken=${encodeURIComponent(linkStart.data.linkToken)}`,
+    );
+    assert.equal(approvedPoll.status, 200);
+    assert.equal(approvedPoll.data.status, 'APPROVED');
+    assert.equal(approvedPoll.data.user.userId, origUserId);
+    assert.ok(approvedPoll.data.token);
+
+    // Second poll fails with 410 CONSUMED
+    const replayPoll = await api(
+      baseUrl,
+      `/auth/link/${linkStart.data.linkId}?linkToken=${encodeURIComponent(linkStart.data.linkToken)}`,
+    );
+    assert.equal(replayPoll.status, 410);
+
+    // 6. Android Passkey (WebAuthn ES256 P-256) registration + 1-tap restore
+    const pkRegOpts = await api(baseUrl, '/auth/passkey/register/options', {
+      method: 'POST',
+      token: reg.data.token,
+    });
+    assert.equal(pkRegOpts.status, 200);
+    const rpId = pkRegOpts.data.options.rp.id;
+    const regChallenge = pkRegOpts.data.options.challenge;
+
+    const ecPair = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' });
+    const spkiDer = ecPair.publicKey.export({ type: 'spki', format: 'der' });
+    // Uncompressed EC point starts with 0x04 followed by 32-byte X and 32-byte Y (last 64 bytes of P-256 SPKI)
+    const xCoord = spkiDer.subarray(spkiDer.length - 64, spkiDer.length - 32);
+    const yCoord = spkiDer.subarray(spkiDer.length - 32);
+    const coseMap = new Map([
+      [1, 2],
+      [3, -7],
+      [-1, 1],
+      [-2, xCoord],
+      [-3, yCoord],
+    ]);
+    const coseBytes = encodeCborSimple(coseMap);
+    const credIdBytes = crypto.randomBytes(32);
+    const rpHash = crypto.createHash('sha256').update(rpId).digest();
+    const credIdLenBuf = Buffer.alloc(2);
+    credIdLenBuf.writeUInt16BE(credIdBytes.length, 0);
+    const authDataReg = Buffer.concat([
+      rpHash,
+      Buffer.from([0x41]), // UP + AT
+      Buffer.alloc(4), // signCount = 0
+      Buffer.alloc(16), // aaguid
+      credIdLenBuf,
+      credIdBytes,
+      coseBytes,
+    ]);
+    const attObj = encodeCborSimple(
+      new Map([
+        ['fmt', 'none'],
+        ['attStmt', new Map()],
+        ['authData', authDataReg],
+      ]),
+    );
+    const clientDataReg = Buffer.from(
+      JSON.stringify({
+        type: 'webauthn.create',
+        challenge: regChallenge,
+        origin: `https://${rpId}`,
+      }),
+    );
+
+    const pkRegVerify = await api(baseUrl, '/auth/passkey/register/verify', {
+      method: 'POST',
+      token: reg.data.token,
+      body: {
+        challengeId: pkRegOpts.data.challengeId,
+        registrationJson: JSON.stringify({
+          id: b64url(credIdBytes),
+          rawId: b64url(credIdBytes),
+          type: 'public-key',
+          response: {
+            clientDataJSON: b64url(clientDataReg),
+            attestationObject: b64url(attObj),
+          },
+        }),
+      },
+    });
+    assert.equal(pkRegVerify.status, 201);
+    assert.equal(pkRegVerify.data.registered, true);
+
+    // Passkey login flow
+    const pkLoginOpts = await api(baseUrl, '/auth/passkey/login/options', {
+      method: 'POST',
+      body: { usernameOrHandle: '@restore_hero' },
+    });
+    assert.equal(pkLoginOpts.status, 200);
+    const loginChallenge = pkLoginOpts.data.options.challenge;
+
+    const authDataLogin = Buffer.concat([
+      rpHash,
+      Buffer.from([0x01]), // UP
+      Buffer.from([0, 0, 0, 5]), // signCount = 5
+    ]);
+    const clientDataLogin = Buffer.from(
+      JSON.stringify({
+        type: 'webauthn.get',
+        challenge: loginChallenge,
+        origin: `https://${rpId}`,
+      }),
+    );
+    const clientHash = crypto.createHash('sha256').update(clientDataLogin).digest();
+    const signature = crypto.sign(
+      'sha256',
+      Buffer.concat([authDataLogin, clientHash]),
+      ecPair.privateKey,
+    );
+
+    const pkLoginVerify = await api(baseUrl, '/auth/passkey/login/verify', {
+      method: 'POST',
+      body: {
+        challengeId: pkLoginOpts.data.challengeId,
+        assertionJson: JSON.stringify({
+          id: b64url(credIdBytes),
+          rawId: b64url(credIdBytes),
+          type: 'public-key',
+          response: {
+            clientDataJSON: b64url(clientDataLogin),
+            authenticatorData: b64url(authDataLogin),
+            signature: b64url(signature),
+          },
+        }),
+        deviceName: 'Restored via Passkey',
+        deviceType: 'PHONE',
+        publicKey: genEdKey(),
+      },
+    });
+    assert.equal(pkLoginVerify.status, 200);
+    assert.equal(pkLoginVerify.data.user.userId, origUserId);
+    assert.equal(pkLoginVerify.data.device.name, 'Restored via Passkey');
+    assert.ok(pkLoginVerify.data.token);
+  } finally {
+    await backend.close();
+  }
+});
+
+test('FCM High-Priority Data Push wakes offline receiver and flushes queued offer on WS connect', async () => {
+  const sentPushes = [];
+  const backend = await createTrustDropBackend({
+    sqlitePath: ':memory:',
+    disableRateLimit: true,
+    fcmSender: async (msg) => {
+      sentPushes.push(msg);
+      return { sent: true };
+    },
+  });
+  const port = await backend.listen(0);
+  const baseUrl = `http://127.0.0.1:${port}/api/v1`;
+
+  try {
+    // Health endpoint reports fcmConfigured: true
+    const health = await api(baseUrl, '/health');
+    assert.equal(health.data.fcmConfigured, true);
+
+    const alice = await api(baseUrl, '/auth/register', {
+      method: 'POST',
+      body: { username: 'alice_fcm', displayName: 'Alice', deviceName: 'Alice Phone', deviceType: 'PHONE', publicKey: genEdKey() },
+    });
+    const bob = await api(baseUrl, '/auth/register', {
+      method: 'POST',
+      body: { username: 'bob_fcm', displayName: 'Bob', deviceName: 'Bob Closed App', deviceType: 'PHONE', publicKey: genEdKey() },
+    });
+
+    // Make Alice & Bob mutually accepted contacts
+    const reqRes = await api(baseUrl, '/contacts/request', {
+      method: 'POST',
+      token: alice.data.token,
+      body: { query: '@bob_fcm' },
+    });
+    assert.equal(reqRes.status, 201);
+    const bobContacts = await api(baseUrl, '/contacts', { token: bob.data.token });
+    const reqId = bobContacts.data.contacts[0].contactId;
+    await api(baseUrl, `/contacts/${reqId}/accept`, { method: 'POST', token: bob.data.token });
+
+    // Bob registers his device FCM push token, then stays offline (no open WebSocket)
+    const pushReg = await api(baseUrl, '/devices/push-token', {
+      method: 'POST',
+      token: bob.data.token,
+      body: { fcmToken: 'fcm_test_token_bob_phone_1234567890' },
+    });
+    assert.equal(pushReg.status, 200);
+    assert.equal(pushReg.data.fcmConfigured, true);
+
+    // Alice connects WS and sends transfer:offer while Bob has no active WS
+    const aliceWs = new WebSocket(`ws://127.0.0.1:${port}/ws`, {
+      headers: { Authorization: `Bearer ${alice.data.token}` },
+    });
+    const aliceFrames = [];
+    await new Promise((resolve) => {
+      aliceWs.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString());
+        aliceFrames.push(msg);
+        if (msg.type === 'session:ready') resolve();
+      });
+    });
+
+    aliceWs.send(
+      JSON.stringify({
+        type: 'transfer:offer',
+        targetDeviceId: bob.data.device.deviceId,
+        transferId: 'tx_fcm_wake_1',
+        payload: {
+          fileName: 'vacation.mp4',
+          fileSizeBytes: 4096,
+          sha256Expected: 'sha256:abcdef0123456789',
+          transferPath: 'LAN_DIRECT',
+        },
+      }),
+    );
+
+    // Alice receives transfer:push-waking instead of peer:offline
+    const wakingFrame = await new Promise((resolve) => {
+      const check = () => {
+        const found = aliceFrames.find((f) => f.type === 'transfer:push-waking');
+        if (found) return resolve(found);
+        setTimeout(check, 20);
+      };
+      check();
+    });
+    assert.equal(wakingFrame.transferId, 'tx_fcm_wake_1');
+    assert.equal(sentPushes.length, 1);
+    assert.equal(sentPushes[0].token, 'fcm_test_token_bob_phone_1234567890');
+    assert.equal(sentPushes[0].data.fileName, 'vacation.mp4');
+
+    // Bob wakes via FCM and connects WS -> queued offer arrives immediately
+    const bobWs = new WebSocket(`ws://127.0.0.1:${port}/ws`, {
+      headers: { Authorization: `Bearer ${bob.data.token}` },
+    });
+    const receivedOffer = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('Timed out waiting for queued offer')), 3000);
+      bobWs.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString());
+        if (msg.type === 'transfer:offer' && msg.transferId === 'tx_fcm_wake_1') {
+          clearTimeout(timer);
+          resolve(msg);
+        }
+      });
+    });
+    assert.equal(receivedOffer.payload.fileName, 'vacation.mp4');
+
+    aliceWs.close();
+    bobWs.close();
+  } finally {
+    await backend.close();
+  }
+});

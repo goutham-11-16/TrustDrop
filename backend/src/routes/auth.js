@@ -4,14 +4,23 @@ import { z } from 'zod';
 import {
   formatPublicKeyFingerprint,
   generateInviteCode,
+  generateLinkCode,
   generateRandomUsername,
+  generateRecoveryKey,
   hashToken,
   issueSessionTokens,
   isValidUsername,
   newId,
+  normalizeLinkCode,
+  normalizeRecoveryKey,
   normalizeUsername,
   verifyDeviceSignature,
 } from '../security/crypto.js';
+import {
+  toBase64Url,
+  verifyPasskeyAssertion,
+  verifyPasskeyRegistration,
+} from '../security/webauthn.js';
 
 const refreshSchema = z.object({
   refreshToken: z.string().min(12).max(256),
@@ -37,6 +46,42 @@ const verifyChallengeSchema = z.object({
 const profilePatchSchema = z.object({
   username: z.string().min(3).max(30).optional(),
   displayName: z.string().min(1).max(60).optional(),
+});
+
+const recoverSchema = z.object({
+  usernameOrHandle: z.string().min(3).max(80),
+  recoveryKey: z.string().min(16).max(200),
+  deviceName: z.string().min(1).max(80).default('Android Phone'),
+  deviceType: z.enum(['PHONE', 'ANDROID_TV', 'DESKTOP']).default('PHONE'),
+  publicKey: z.string().min(16),
+});
+
+const linkStartSchema = z.object({
+  deviceName: z.string().min(1).max(80).default('Android Phone'),
+  deviceType: z.enum(['PHONE', 'ANDROID_TV', 'DESKTOP']).default('PHONE'),
+  publicKey: z.string().min(16),
+});
+
+const linkApproveSchema = z.object({
+  linkTokenOrCode: z.string().min(4).max(200),
+});
+
+const passkeyRegVerifySchema = z.object({
+  challengeId: z.string().min(4),
+  registrationJson: z.union([z.string().min(10), z.record(z.string(), z.any())]),
+  label: z.string().min(1).max(80).optional(),
+});
+
+const passkeyLoginOptsSchema = z.object({
+  usernameOrHandle: z.string().max(80).optional(),
+});
+
+const passkeyLoginVerifySchema = z.object({
+  challengeId: z.string().min(4),
+  assertionJson: z.union([z.string().min(10), z.record(z.string(), z.any())]),
+  deviceName: z.string().min(1).max(80).default('Android Phone'),
+  deviceType: z.enum(['PHONE', 'ANDROID_TV', 'DESKTOP']).default('PHONE'),
+  publicKey: z.string().min(16),
 });
 
 export function createAuthRouter({ config, db, requireAuth, hub }) {
@@ -111,11 +156,14 @@ export function createAuthRouter({ config, db, requireAuth, hub }) {
         inviteCode = generateInviteCode();
       }
 
+      const recoveryKey = generateRecoveryKey();
+      const recoveryHash = hashToken(normalizeRecoveryKey(recoveryKey));
+
       const session = await db.transaction(async (tx) => {
         await tx.run(
-          `INSERT INTO users (user_id, username, username_lower, display_name, invite_code, created_at, updated_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-          [userId, username, username, displayName.trim(), inviteCode, now, now],
+          `INSERT INTO users (user_id, username, username_lower, display_name, invite_code, recovery_key_hash, recovery_key_updated_at, created_at, updated_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+          [userId, username, username, displayName.trim(), inviteCode, recoveryHash, now, now, now],
         );
         await tx.run(
           `INSERT INTO devices (device_id, user_id, device_name, device_type, public_key, public_key_fingerprint, last_seen, created_at)
@@ -142,6 +190,7 @@ export function createAuthRouter({ config, db, requireAuth, hub }) {
         token: session.token,
         refreshToken: session.refreshToken,
         expiresInSeconds: session.expiresInSeconds,
+        recoveryKey,
         user: {
           userId,
           username,
@@ -333,6 +382,10 @@ export function createAuthRouter({ config, db, requireAuth, hub }) {
           'UPDATE refresh_tokens SET revoked_at = $1 WHERE device_id = $2 AND revoked_at IS NULL',
           [now, req.auth.deviceId],
         );
+        await tx.run(
+          'UPDATE devices SET fcm_token = NULL, fcm_updated_at = NULL WHERE device_id = $1',
+          [req.auth.deviceId],
+        );
       });
       hub.disconnectDevice(req.auth.deviceId, 'Logged out');
       return res.json({ loggedOut: true });
@@ -450,6 +503,597 @@ export function createAuthRouter({ config, db, requireAuth, hub }) {
       );
       return res.json({ inviteCode: nextCode });
     } catch (err) {
+      next(err);
+    }
+  });
+
+  function resolveRpId(req) {
+    const explicit = String(config.webauthnRpId || process.env.WEBAUTHN_RP_ID || '').trim();
+    if (explicit) return explicit;
+    const rawHost = String(req.headers['x-forwarded-host'] || req.headers.host || 'trustdrop.app')
+      .split(',')[0]
+      .trim();
+    return rawHost.replace(/:\d+$/, '') || 'trustdrop.app';
+  }
+
+  async function enrollRecoveredDevice({ userId, deviceName, deviceType, publicKey, methodLabel }) {
+    const now = new Date().toISOString();
+    const deviceId = newId('dev');
+    const fingerprint = formatPublicKeyFingerprint(publicKey);
+
+    const { session, user } = await db.transaction(async (tx) => {
+      const userRow = await tx.get(
+        'SELECT user_id, username, display_name, invite_code, created_at FROM users WHERE user_id = $1',
+        [userId],
+      );
+      if (!userRow) throw new Error('Account not found');
+      await tx.run(
+        `INSERT INTO devices (device_id, user_id, device_name, device_type, public_key, public_key_fingerprint, last_seen, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+        [deviceId, userId, deviceName.trim(), deviceType, publicKey.trim(), fingerprint, now, now],
+      );
+      await tx.run(
+        `INSERT INTO notifications (notification_id, user_id, kind, title, body, unread, created_at)
+         VALUES ($1, $2, 'DEVICE_ALERT', $3, $4, 1, $5)`,
+        [
+          newId('notif'),
+          userId,
+          `Account restored on ${deviceName.trim()}`,
+          `Recovered via ${methodLabel}. Revoke unused old devices in Manage Devices anytime.`,
+          now,
+        ],
+      );
+      const tok = await issueSessionTokens(tx, config, userId, deviceId);
+      return { session: tok, user: userRow };
+    });
+
+    return {
+      token: session.token,
+      refreshToken: session.refreshToken,
+      expiresInSeconds: session.expiresInSeconds,
+      user: {
+        userId: user.user_id,
+        username: user.username,
+        displayName: user.display_name,
+        inviteCode: user.invite_code,
+        createdAt: user.created_at,
+      },
+      device: {
+        deviceId,
+        name: deviceName.trim(),
+        type: deviceType,
+        isOnline: false,
+        lastSeen: now,
+        registeredAt: now,
+        publicKeyFingerprint: fingerprint,
+        isCurrentDevice: true,
+        isRevoked: false,
+      },
+    };
+  }
+
+  // --- Recovery Key / QR ---
+
+  router.get('/auth/recovery-status', requireAuth, async (req, res, next) => {
+    try {
+      const [userRow, pkCountRow] = await Promise.all([
+        db.get('SELECT recovery_key_hash, recovery_key_updated_at FROM users WHERE user_id = $1', [
+          req.auth.userId,
+        ]),
+        db.get('SELECT COUNT(*) AS cnt FROM passkey_credentials WHERE user_id = $1', [req.auth.userId]),
+      ]);
+      return res.json({
+        hasRecoveryKey: Boolean(userRow?.recovery_key_hash),
+        recoveryKeyUpdatedAt: userRow?.recovery_key_updated_at || null,
+        passkeyCount: Number(pkCountRow?.cnt || 0),
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/auth/recovery-key/rotate', requireAuth, async (req, res, next) => {
+    try {
+      const recoveryKey = generateRecoveryKey();
+      const normalized = normalizeRecoveryKey(recoveryKey);
+      const recoveryHash = hashToken(normalized);
+      const now = new Date().toISOString();
+      await db.run(
+        'UPDATE users SET recovery_key_hash = $1, recovery_key_updated_at = $2, updated_at = $2 WHERE user_id = $3',
+        [recoveryHash, now, req.auth.userId],
+      );
+      return res.json({
+        recoveryKey,
+        updatedAt: now,
+        qrPayload: `trustdrop://recover?username=${encodeURIComponent(req.auth.user.username)}&key=${encodeURIComponent(recoveryKey)}`,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/auth/recover', async (req, res, next) => {
+    try {
+      const parsed = recoverSchema.safeParse(req.body);
+      if (!parsed.success) {
+        return res.status(400).json({ error: 'Invalid recovery request', details: parsed.error.flatten() });
+      }
+      const normKey = normalizeRecoveryKey(parsed.data.recoveryKey);
+      if (!normKey) {
+        return res.status(400).json({ error: 'Invalid recovery key format (expected TD-REC-...)' });
+      }
+      const suppliedHash = Buffer.from(hashToken(normKey), 'hex');
+      const rawHandle = parsed.data.usernameOrHandle.trim();
+      const normUser = normalizeUsername(rawHandle);
+      const user = await db.get(
+        `SELECT user_id, recovery_key_hash
+         FROM users WHERE username_lower = $1 OR invite_code = $2 OR user_id = $3`,
+        [normUser, rawHandle.toUpperCase(), rawHandle],
+      );
+      if (!user || !user.recovery_key_hash) {
+        return res.status(401).json({ error: 'Invalid @username or recovery key' });
+      }
+      const storedHash = Buffer.from(user.recovery_key_hash, 'hex');
+      if (storedHash.length !== suppliedHash.length || !crypto.timingSafeEqual(storedHash, suppliedHash)) {
+        return res.status(401).json({ error: 'Invalid @username or recovery key' });
+      }
+
+      const payload = await enrollRecoveredDevice({
+        userId: user.user_id,
+        deviceName: parsed.data.deviceName,
+        deviceType: parsed.data.deviceType,
+        publicKey: parsed.data.publicKey,
+        methodLabel: 'Recovery Key',
+      });
+      return res.status(200).json(payload);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // --- Approve from Another Signed-In Device (QR / 6-digit code) ---
+
+  router.post('/auth/link/start', async (req, res, next) => {
+    try {
+      const parsed = linkStartSchema.safeParse(req.body);
+      if (!parsed.success) {
+        return res.status(400).json({ error: 'Invalid device link request' });
+      }
+      const linkId = newId('lnk');
+      const linkToken = `tdlink_${crypto.randomBytes(24).toString('base64url')}`;
+      let linkCode = generateLinkCode();
+      for (let i = 0; i < 6; i++) {
+        const clash = await db.get('SELECT link_id FROM device_link_sessions WHERE link_code = $1', [linkCode]);
+        if (!clash) break;
+        linkCode = generateLinkCode();
+      }
+      const now = new Date().toISOString();
+      const expiresAt = new Date(Date.now() + 5 * 60 * 1000).toISOString();
+      const fingerprint = formatPublicKeyFingerprint(parsed.data.publicKey);
+
+      await db.run(
+        `INSERT INTO device_link_sessions
+           (link_id, link_token, link_code, device_name, device_type, public_key, public_key_fingerprint, expires_at, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+        [
+          linkId,
+          linkToken,
+          linkCode,
+          parsed.data.deviceName.trim(),
+          parsed.data.deviceType,
+          parsed.data.publicKey.trim(),
+          fingerprint,
+          expiresAt,
+          now,
+        ],
+      );
+
+      return res.status(201).json({
+        linkId,
+        linkToken,
+        linkCode,
+        expiresAt,
+        qrPayload: `trustdrop://link/${linkToken}`,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.get('/auth/link/:linkId', async (req, res, next) => {
+    try {
+      const providedToken = String(req.query.linkToken || '').trim();
+      const session = await db.get(
+        `SELECT link_id, link_token, device_name, device_type, approved_by_user_id, approved_device_id, delivered_at, expires_at
+         FROM device_link_sessions WHERE link_id = $1`,
+        [req.params.linkId],
+      );
+      if (!session) {
+        return res.status(404).json({ error: 'Device link session not found' });
+      }
+      if (!providedToken || session.link_token !== providedToken) {
+        return res.status(403).json({ error: 'Invalid link session token' });
+      }
+      if (new Date(session.expires_at).getTime() < Date.now()) {
+        return res.status(410).json({ error: 'Device link code expired' });
+      }
+      if (!session.approved_by_user_id || !session.approved_device_id) {
+        return res.json({ status: 'PENDING', expiresAt: session.expires_at });
+      }
+      if (session.delivered_at !== null) {
+        return res.status(410).json({ error: 'Device link credentials already consumed' });
+      }
+
+      const now = new Date().toISOString();
+      const delivery = await db.transaction(async (tx) => {
+        const claimed = await tx.run(
+          `UPDATE device_link_sessions SET delivered_at = $1
+           WHERE link_id = $2 AND approved_by_user_id IS NOT NULL AND delivered_at IS NULL AND expires_at >= $3`,
+          [now, session.link_id, now],
+        );
+        if (claimed.changes !== 1) return null;
+        const userRow = await tx.get(
+          'SELECT user_id, username, display_name, invite_code, created_at FROM users WHERE user_id = $1',
+          [session.approved_by_user_id],
+        );
+        const devRow = await tx.get(
+          `SELECT device_id, device_name, device_type, public_key_fingerprint, created_at
+           FROM devices WHERE device_id = $1`,
+          [session.approved_device_id],
+        );
+        if (!userRow || !devRow) return null;
+        const tok = await issueSessionTokens(tx, config, userRow.user_id, devRow.device_id);
+        return { tok, userRow, devRow };
+      });
+      if (!delivery) {
+        return res.status(410).json({ error: 'Device link session expired or already consumed' });
+      }
+
+      return res.json({
+        status: 'APPROVED',
+        token: delivery.tok.token,
+        refreshToken: delivery.tok.refreshToken,
+        expiresInSeconds: delivery.tok.expiresInSeconds,
+        user: {
+          userId: delivery.userRow.user_id,
+          username: delivery.userRow.username,
+          displayName: delivery.userRow.display_name,
+          inviteCode: delivery.userRow.invite_code,
+          createdAt: delivery.userRow.created_at,
+        },
+        device: {
+          deviceId: delivery.devRow.device_id,
+          name: delivery.devRow.device_name,
+          type: delivery.devRow.device_type,
+          isOnline: false,
+          lastSeen: now,
+          registeredAt: delivery.devRow.created_at,
+          publicKeyFingerprint: delivery.devRow.public_key_fingerprint,
+          isCurrentDevice: true,
+          isRevoked: false,
+        },
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/auth/link/approve', requireAuth, async (req, res, next) => {
+    try {
+      const parsed = linkApproveSchema.safeParse(req.body);
+      if (!parsed.success) {
+        return res.status(400).json({ error: 'Provide a valid 6-digit link code or QR payload' });
+      }
+      let raw = parsed.data.linkTokenOrCode.trim();
+      if (raw.startsWith('trustdrop://link/')) {
+        raw = raw.removePrefix ? raw : raw.slice('trustdrop://link/'.length).split('?')[0].trim();
+      }
+      const digits = normalizeLinkCode(raw);
+
+      const session = await db.get(
+        `SELECT link_id, device_name, device_type, public_key, public_key_fingerprint, approved_by_user_id, expires_at
+         FROM device_link_sessions
+         WHERE link_token = $1 OR (LENGTH($2) = 6 AND link_code = $2)`,
+        [raw, digits],
+      );
+      if (!session) {
+        return res.status(404).json({ error: 'Device link session not found' });
+      }
+      if (new Date(session.expires_at).getTime() < Date.now()) {
+        return res.status(410).json({ error: 'Device link code expired' });
+      }
+      if (session.approved_by_user_id) {
+        return res.status(409).json({ error: 'Device link code already approved' });
+      }
+
+      const now = new Date().toISOString();
+      const newDeviceId = newId('dev');
+      const ok = await db.transaction(async (tx) => {
+        const updated = await tx.run(
+          `UPDATE device_link_sessions SET approved_by_user_id = $1, approved_device_id = $2, approved_at = $3
+           WHERE link_id = $4 AND approved_by_user_id IS NULL AND expires_at >= $5`,
+          [req.auth.userId, newDeviceId, now, session.link_id, now],
+        );
+        if (updated.changes !== 1) return false;
+        await tx.run(
+          `INSERT INTO devices (device_id, user_id, device_name, device_type, public_key, public_key_fingerprint, last_seen, created_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+          [
+            newDeviceId,
+            req.auth.userId,
+            session.device_name,
+            session.device_type,
+            session.public_key,
+            session.public_key_fingerprint,
+            now,
+            now,
+          ],
+        );
+        await tx.run(
+          `INSERT INTO notifications (notification_id, user_id, kind, title, body, unread, created_at)
+           VALUES ($1, $2, 'DEVICE_ALERT', $3, $4, 1, $5)`,
+          [
+            newId('notif'),
+            req.auth.userId,
+            `Linked device approved: ${session.device_name}`,
+            `Approved from ${req.auth.device?.device_name || 'your trusted device'}.`,
+            now,
+          ],
+        );
+        return true;
+      });
+      if (!ok) {
+        return res.status(409).json({ error: 'Device link session expired or already approved' });
+      }
+
+      hub.broadcastUserEvent(req.auth.userId, {
+        type: 'profile:updated',
+        userId: req.auth.userId,
+      });
+
+      return res.json({
+        approved: true,
+        device: {
+          deviceId: newDeviceId,
+          name: session.device_name,
+          type: session.device_type,
+          isOnline: false,
+          lastSeen: 'Linked',
+          registeredAt: now,
+          publicKeyFingerprint: session.public_key_fingerprint,
+          isCurrentDevice: false,
+          isRevoked: false,
+        },
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // --- Android Passkey / Credential Manager (WebAuthn) ---
+
+  router.post('/auth/passkey/register/options', requireAuth, async (req, res, next) => {
+    try {
+      const rpId = resolveRpId(req);
+      const challenge = toBase64Url(crypto.randomBytes(32));
+      const challengeId = newId('pkreg');
+      const now = new Date().toISOString();
+      const expiresAt = new Date(Date.now() + 5 * 60 * 1000).toISOString();
+
+      await db.run(
+        `INSERT INTO passkey_challenges (challenge_id, user_id, flow, challenge, rp_id, expires_at, created_at)
+         VALUES ($1, $2, 'REGISTER', $3, $4, $5, $6)`,
+        [challengeId, req.auth.userId, challenge, rpId, expiresAt, now],
+      );
+
+      const existingCreds = await db.all(
+        'SELECT credential_id FROM passkey_credentials WHERE user_id = $1',
+        [req.auth.userId],
+      );
+
+      return res.json({
+        challengeId,
+        options: {
+          challenge,
+          rp: { name: 'TrustDrop', id: rpId },
+          user: {
+            id: toBase64Url(Buffer.from(req.auth.userId, 'utf8')),
+            name: req.auth.user.username,
+            displayName: req.auth.user.displayName,
+          },
+          pubKeyCredParams: [
+            { type: 'public-key', alg: -7 },
+            { type: 'public-key', alg: -257 },
+          ],
+          timeout: 120000,
+          attestation: 'none',
+          excludeCredentials: existingCreds.map((c) => ({
+            type: 'public-key',
+            id: c.credential_id,
+          })),
+          authenticatorSelection: {
+            residentKey: 'required',
+            requireResidentKey: true,
+            userVerification: 'required',
+          },
+        },
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/auth/passkey/register/verify', requireAuth, async (req, res, next) => {
+    try {
+      const parsed = passkeyRegVerifySchema.safeParse(req.body);
+      if (!parsed.success) {
+        return res.status(400).json({ error: 'Invalid passkey registration payload' });
+      }
+      const now = new Date().toISOString();
+      const chal = await db.get(
+        `SELECT challenge_id, user_id, flow, challenge, rp_id, expires_at, used_at
+         FROM passkey_challenges WHERE challenge_id = $1 AND user_id = $2 AND flow = 'REGISTER'`,
+        [parsed.data.challengeId, req.auth.userId],
+      );
+      if (!chal || chal.used_at !== null || new Date(chal.expires_at).getTime() < Date.now()) {
+        return res.status(400).json({ error: 'Passkey registration challenge expired or invalid' });
+      }
+
+      const verified = verifyPasskeyRegistration({
+        registrationJson: parsed.data.registrationJson,
+        expectedChallenge: chal.challenge,
+        expectedRpId: chal.rp_id,
+      });
+
+      const consumed = await db.transaction(async (tx) => {
+        const resUse = await tx.run(
+          `UPDATE passkey_challenges SET used_at = $1 WHERE challenge_id = $2 AND used_at IS NULL`,
+          [now, chal.challenge_id],
+        );
+        if (resUse.changes !== 1) return false;
+        await tx.run(
+          `INSERT INTO passkey_credentials (credential_id, user_id, public_key_spki, alg, sign_count, label, created_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7)
+           ON CONFLICT (credential_id) DO UPDATE SET public_key_spki = EXCLUDED.public_key_spki, alg = EXCLUDED.alg`,
+          [
+            verified.credentialId,
+            req.auth.userId,
+            verified.publicKeySpki,
+            verified.alg,
+            verified.signCount,
+            (parsed.data.label || 'Android Passkey').trim(),
+            now,
+          ],
+        );
+        return true;
+      });
+      if (!consumed) {
+        return res.status(409).json({ error: 'Passkey registration challenge already consumed' });
+      }
+
+      return res.status(201).json({
+        registered: true,
+        credentialId: verified.credentialId,
+      });
+    } catch (err) {
+      if (err?.message && /passkey|cbor|cose|clientData|authenticatorData|rp id/i.test(err.message)) {
+        return res.status(400).json({ error: err.message });
+      }
+      next(err);
+    }
+  });
+
+  router.post('/auth/passkey/login/options', async (req, res, next) => {
+    try {
+      const parsed = passkeyLoginOptsSchema.safeParse(req.body || {});
+      if (!parsed.success) {
+        return res.status(400).json({ error: 'Invalid passkey login options request' });
+      }
+      const rpId = resolveRpId(req);
+      const challenge = toBase64Url(crypto.randomBytes(32));
+      const challengeId = newId('pkauth');
+      const now = new Date().toISOString();
+      const expiresAt = new Date(Date.now() + 5 * 60 * 1000).toISOString();
+
+      let allowCredentials = [];
+      let userId = null;
+      const rawHandle = String(parsed.data.usernameOrHandle || '').trim();
+      if (rawHandle) {
+        const normUser = normalizeUsername(rawHandle);
+        const u = await db.get('SELECT user_id FROM users WHERE username_lower = $1', [normUser]);
+        if (u) {
+          userId = u.user_id;
+          const creds = await db.all('SELECT credential_id FROM passkey_credentials WHERE user_id = $1', [u.user_id]);
+          allowCredentials = creds.map((c) => ({ type: 'public-key', id: c.credential_id }));
+        }
+      }
+
+      await db.run(
+        `INSERT INTO passkey_challenges (challenge_id, user_id, flow, challenge, rp_id, expires_at, created_at)
+         VALUES ($1, $2, 'LOGIN', $3, $4, $5, $6)`,
+        [challengeId, userId, challenge, rpId, expiresAt, now],
+      );
+
+      return res.json({
+        challengeId,
+        options: {
+          challenge,
+          rpId,
+          timeout: 120000,
+          userVerification: 'required',
+          ...(allowCredentials.length > 0 ? { allowCredentials } : {}),
+        },
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/auth/passkey/login/verify', async (req, res, next) => {
+    try {
+      const parsed = passkeyLoginVerifySchema.safeParse(req.body);
+      if (!parsed.success) {
+        return res.status(400).json({ error: 'Invalid passkey assertion payload' });
+      }
+      const assertionObj =
+        typeof parsed.data.assertionJson === 'string'
+          ? JSON.parse(parsed.data.assertionJson)
+          : parsed.data.assertionJson;
+      const credId = String(assertionObj?.id || '').trim();
+      if (!credId) {
+        return res.status(400).json({ error: 'Missing passkey credential id' });
+      }
+
+      const now = new Date().toISOString();
+      const chal = await db.get(
+        `SELECT challenge_id, user_id, flow, challenge, rp_id, expires_at, used_at
+         FROM passkey_challenges WHERE challenge_id = $1 AND flow = 'LOGIN'`,
+        [parsed.data.challengeId],
+      );
+      if (!chal || chal.used_at !== null || new Date(chal.expires_at).getTime() < Date.now()) {
+        return res.status(401).json({ error: 'Passkey challenge expired or invalid' });
+      }
+
+      const cred = await db.get(
+        'SELECT credential_id, user_id, public_key_spki, sign_count FROM passkey_credentials WHERE credential_id = $1',
+        [credId],
+      );
+      if (!cred || (chal.user_id && chal.user_id !== cred.user_id)) {
+        return res.status(401).json({ error: 'Passkey not recognized for this account' });
+      }
+
+      const verified = verifyPasskeyAssertion({
+        assertionJson: assertionObj,
+        expectedChallenge: chal.challenge,
+        expectedRpId: chal.rp_id,
+        publicKeySpki: cred.public_key_spki,
+      });
+
+      const consumed = await db.run(
+        'UPDATE passkey_challenges SET used_at = $1 WHERE challenge_id = $2 AND used_at IS NULL',
+        [now, chal.challenge_id],
+      );
+      if (consumed.changes !== 1) {
+        return res.status(401).json({ error: 'Passkey challenge already consumed' });
+      }
+
+      await db.run('UPDATE passkey_credentials SET sign_count = $1 WHERE credential_id = $2', [
+        verified.signCount,
+        cred.credential_id,
+      ]);
+
+      const payload = await enrollRecoveredDevice({
+        userId: cred.user_id,
+        deviceName: parsed.data.deviceName,
+        deviceType: parsed.data.deviceType,
+        publicKey: parsed.data.publicKey,
+        methodLabel: 'Android Passkey',
+      });
+      return res.json(payload);
+    } catch (err) {
+      if (err?.message && /passkey|signature|clientData|authenticatorData|rp id/i.test(err.message)) {
+        return res.status(401).json({ error: err.message });
+      }
       next(err);
     }
   });

@@ -27,7 +27,11 @@ const shareTvDirectSchema = z.object({
   usernameOrCode: z.string().min(2).max(120),
 });
 
-export function createDevicesRouter({ config, db, requireAuth, hub }) {
+const pushTokenSchema = z.object({
+  fcmToken: z.string().min(16).max(512),
+});
+
+export function createDevicesRouter({ config, db, requireAuth, hub, fcm = null }) {
   const router = express.Router();
 
   function formatDeviceRow(d, currentDeviceId, isOwner = true) {
@@ -70,6 +74,39 @@ export function createDevicesRouter({ config, db, requireAuth, hub }) {
           ...sharedRows.map((d) => formatDeviceRow(d, req.auth.deviceId, false)),
         ],
       });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/devices/push-token', requireAuth, async (req, res, next) => {
+    try {
+      const parsed = pushTokenSchema.safeParse(req.body);
+      if (!parsed.success) {
+        return res.status(400).json({ error: 'Invalid FCM token payload' });
+      }
+      const now = new Date().toISOString();
+      await db.run(
+        `UPDATE devices SET fcm_token = $1, fcm_updated_at = $2 WHERE device_id = $3 AND user_id = $4 AND revoked_at IS NULL`,
+        [parsed.data.fcmToken.trim(), now, req.auth.deviceId, req.auth.userId],
+      );
+      return res.json({
+        registered: true,
+        fcmConfigured: Boolean(fcm?.isConfigured),
+        updatedAt: now,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.delete('/devices/push-token', requireAuth, async (req, res, next) => {
+    try {
+      await db.run(
+        'UPDATE devices SET fcm_token = NULL, fcm_updated_at = NULL WHERE device_id = $1 AND user_id = $2',
+        [req.auth.deviceId, req.auth.userId],
+      );
+      return res.json({ cleared: true });
     } catch (err) {
       next(err);
     }

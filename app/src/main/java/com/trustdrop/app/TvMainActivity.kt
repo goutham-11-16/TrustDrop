@@ -6,10 +6,9 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import com.trustdrop.app.notifications.TransferNotificationBridge
 import com.trustdrop.app.notifications.TrustDropNotifications
-import com.trustdrop.app.state.TrustDropStore
+import com.trustdrop.app.state.TrustDropAppHolder
 
 /**
  * Dedicated Android TV / Google TV entry point registered with CATEGORY_LEANBACK_LAUNCHER.
@@ -23,8 +22,7 @@ class TvMainActivity : ComponentActivity() {
         TrustDropNotifications.ensureChannels(applicationContext)
         handleIntentExtras(intent)
         setContent {
-            val scope = rememberCoroutineScope()
-            val store = remember { TrustDropStore(scope, applicationContext) }
+            val store = remember { TrustDropAppHolder.getOrCreate(applicationContext) }
             TrustDropRoot(store = store, forceTvMode = true)
         }
     }

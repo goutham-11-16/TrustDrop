@@ -182,3 +182,57 @@ CREATE TABLE IF NOT EXISTS quick_drop_sessions (
 );
 
 CREATE INDEX IF NOT EXISTS idx_quick_drop_expires ON quick_drop_sessions(expires_at);
+
+CREATE TABLE IF NOT EXISTS device_link_sessions (
+  link_id TEXT PRIMARY KEY,
+  link_token TEXT NOT NULL UNIQUE,
+  link_code TEXT NOT NULL UNIQUE,
+  device_name TEXT NOT NULL,
+  device_type TEXT NOT NULL,
+  public_key TEXT NOT NULL,
+  public_key_fingerprint TEXT NOT NULL,
+  approved_by_user_id TEXT,
+  approved_device_id TEXT,
+  approved_at TEXT,
+  delivered_at TEXT,
+  expires_at TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_device_link_expires ON device_link_sessions(expires_at);
+
+CREATE TABLE IF NOT EXISTS passkey_credentials (
+  credential_id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+  public_key_spki TEXT NOT NULL,
+  alg INTEGER NOT NULL DEFAULT -7,
+  sign_count BIGINT NOT NULL DEFAULT 0,
+  label TEXT NOT NULL DEFAULT 'Android Passkey',
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_passkeys_user ON passkey_credentials(user_id);
+
+CREATE TABLE IF NOT EXISTS passkey_challenges (
+  challenge_id TEXT PRIMARY KEY,
+  user_id TEXT,
+  flow TEXT NOT NULL, -- REGISTER | LOGIN
+  challenge TEXT NOT NULL,
+  rp_id TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  used_at TEXT,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS pending_transfer_offers (
+  transfer_id TEXT PRIMARY KEY,
+  sender_user_id TEXT NOT NULL,
+  sender_device_id TEXT NOT NULL,
+  target_user_id TEXT NOT NULL,
+  target_device_id TEXT NOT NULL,
+  offer_json TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_pending_offers_target ON pending_transfer_offers(target_device_id, expires_at);

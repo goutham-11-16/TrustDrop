@@ -13,6 +13,7 @@ import { createContactsRouter } from './routes/contacts.js';
 import { createGroupsRouter } from './routes/groups.js';
 import { createTransfersRouter } from './routes/transfers.js';
 import { createSignalingHub } from './ws/signaling.js';
+import { createFcmSender } from './notifications/fcm.js';
 
 export async function createTrustDropBackend(configOverrides = {}) {
   const config = loadConfig(configOverrides);
@@ -54,7 +55,8 @@ export async function createTrustDropBackend(configOverrides = {}) {
   });
   app.use(express.json({ limit: '512kb' }));
 
-  const hub = createSignalingHub({ config, db, pubSubFactory: configOverrides.pubSubFactory || null });
+  const fcm = createFcmSender(configOverrides);
+  const hub = createSignalingHub({ config, db, pubSubFactory: configOverrides.pubSubFactory || null, fcm });
   await hub.initCluster();
   const requireAuth = createAuthMiddleware({ config, db });
 
@@ -83,6 +85,26 @@ export async function createTrustDropBackend(configOverrides = {}) {
   app.use('/api/v1/devices/tv-pair', strictLimiter);
   app.use('/api/v1', generalLimiter);
 
+  app.get('/.well-known/assetlinks.json', (_req, res) => {
+    const rawPrints = String(process.env.ANDROID_SHA256_CERT_FINGERPRINTS || '').trim();
+    const fingerprints = rawPrints
+      ? rawPrints.split(',').map((s) => s.trim()).filter(Boolean)
+      : [];
+    res.json([
+      {
+        relation: [
+          'delegate_permission/common.handle_all_urls',
+          'delegate_permission/common.get_login_creds',
+        ],
+        target: {
+          namespace: 'android_app',
+          package_name: 'com.trustdrop.app',
+          sha256_cert_fingerprints: fingerprints,
+        },
+      },
+    ]);
+  });
+
   app.get('/api/v1/health', async (_req, res) => {
     try {
       await db.ping();
@@ -91,6 +113,7 @@ export async function createTrustDropBackend(configOverrides = {}) {
         service: 'trustdrop-backend',
         dbDialect: db.dialect,
         dbConnected: true,
+        fcmConfigured: fcm.isConfigured,
         timestamp: new Date().toISOString(),
       });
     } catch {
@@ -103,7 +126,7 @@ export async function createTrustDropBackend(configOverrides = {}) {
   });
 
   app.use('/api/v1', createAuthRouter({ config, db, requireAuth, hub }));
-  app.use('/api/v1', createDevicesRouter({ config, db, requireAuth, hub }));
+  app.use('/api/v1', createDevicesRouter({ config, db, requireAuth, hub, fcm }));
   app.use('/api/v1', createContactsRouter({ config, db, requireAuth, hub }));
   app.use('/api/v1', createGroupsRouter({ db, requireAuth, hub }));
   app.use('/api/v1', createTransfersRouter({ config, db, requireAuth, hub }));

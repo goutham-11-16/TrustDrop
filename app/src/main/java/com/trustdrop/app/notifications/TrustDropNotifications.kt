@@ -47,14 +47,17 @@ object TrustDropNotifications {
     const val CHANNEL_PROGRESS = "trustdrop_transfer_progress"
     const val CHANNEL_REQUESTS = "trustdrop_transfer_requests"
     const val CHANNEL_EVENTS = "trustdrop_transfer_events"
+    const val CHANNEL_ALWAYS_READY = "trustdrop_always_ready"
 
     const val NOTIFICATION_ID_PROGRESS = 4101
     const val NOTIFICATION_ID_INCOMING_REQUEST = 4102
+    const val NOTIFICATION_ID_ALWAYS_READY = 4103
     private const val NOTIFICATION_ID_EVENT_BASE = 4200
 
     const val ACTION_ACCEPT_INCOMING = "com.trustdrop.app.action.ACCEPT_INCOMING"
     const val ACTION_DECLINE_INCOMING = "com.trustdrop.app.action.DECLINE_INCOMING"
     const val ACTION_CANCEL_ALL = "com.trustdrop.app.action.CANCEL_ALL_TRANSFERS"
+    const val ACTION_STOP_ALWAYS_READY = "com.trustdrop.app.action.STOP_ALWAYS_READY"
     const val EXTRA_OPEN_TRANSFERS = "open_transfers_tab"
 
     private const val TRUSTDROP_ACCENT = 0xFF485982.toInt()
@@ -88,8 +91,42 @@ object TrustDropNotifications {
                 ).apply {
                     description = "Completion summaries, peer rejections, and offline/failure alerts"
                 },
+                NotificationChannel(
+                    CHANNEL_ALWAYS_READY,
+                    "Always Ready Receiver",
+                    NotificationManager.IMPORTANCE_MIN,
+                ).apply {
+                    description = "Quiet background listener keeping TrustDrop reachable when closed"
+                    setShowBadge(false)
+                },
             ),
         )
+    }
+
+    fun buildAlwaysReadyNotification(
+        context: Context,
+        statusLine: String,
+    ): Notification {
+        ensureChannels(context)
+        val pauseIntent = PendingIntent.getService(
+            context,
+            40,
+            Intent(context, TrustDropAlwaysReadyService::class.java).setAction(ACTION_STOP_ALWAYS_READY),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        return NotificationCompat.Builder(context, CHANNEL_ALWAYS_READY)
+            .setSmallIcon(R.drawable.ic_trustdrop_notification)
+            .setColor(TRUSTDROP_ACCENT)
+            .setContentTitle("TrustDrop Always Ready")
+            .setContentText(statusLine)
+            .setOngoing(true)
+            .setSilent(true)
+            .setOnlyAlertOnce(true)
+            .setPriority(NotificationCompat.PRIORITY_MIN)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setContentIntent(launchAppIntent(context, openTransfersTab = false, requestCode = 41))
+            .addAction(0, "Turn Off", pauseIntent)
+            .build()
     }
 
     fun buildOngoingProgressNotification(

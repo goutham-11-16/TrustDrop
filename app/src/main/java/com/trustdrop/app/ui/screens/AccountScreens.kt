@@ -75,6 +75,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -716,6 +717,10 @@ fun SecurityScreen(
     store: TrustDropStore,
     contentPadding: PaddingValues,
 ) {
+    val context = LocalContext.current
+    var showRecoveryDialog by remember { mutableStateOf(false) }
+    var showApproveDeviceDialog by remember { mutableStateOf(false) }
+
     TrustDropPullToRefresh(
         isRefreshing = store.isRefreshing,
         onRefresh = { store.manualRefresh() },
@@ -770,6 +775,37 @@ fun SecurityScreen(
         }
         item {
             Spacer(Modifier.height(18.dp))
+            SectionHeader(title = "Account Backup & Restore")
+            GroupedCard {
+                GroupedRow(
+                    icon = Icons.Rounded.Key,
+                    title = "Recovery Key & Backup QR",
+                    subtitle = "Restore @username, contacts & groups after uninstall",
+                    value = if (store.currentRecoveryKey != null) "Saved" else if (store.hasRecoveryKeyOnServer) "Active" else "Set Up",
+                    iconTint = TrustDropColors.AccentSoft,
+                    onClick = { showRecoveryDialog = true },
+                )
+                GroupedDivider()
+                GroupedRow(
+                    icon = Icons.Rounded.QrCodeScanner,
+                    title = "Approve Another Device",
+                    subtitle = "Scan QR or enter 6-digit code from a reinstalled phone/TV",
+                    value = "Link",
+                    iconTint = TrustDropColors.Online,
+                    onClick = { showApproveDeviceDialog = true },
+                )
+                GroupedDivider()
+                GroupedRow(
+                    icon = Icons.Rounded.VerifiedUser,
+                    title = "Android Passkey (1-Tap Restore)",
+                    subtitle = "Sync recovery credential via Google Password Manager",
+                    value = if (store.passkeyCount > 0) "${store.passkeyCount} saved" else "Add",
+                    onClick = { store.registerPasskey(context) },
+                )
+            }
+        }
+        item {
+            Spacer(Modifier.height(18.dp))
             SectionHeader(title = "Default New-Contact Policy")
             Box(Modifier.padding(horizontal = PAGE_GUTTER)) {
                 val policies = listOf(TransferPermission.ASK_EVERY_TIME, TransferPermission.ALWAYS_ACCEPT)
@@ -783,6 +819,13 @@ fun SecurityScreen(
             }
         }
     }
+    }
+
+    if (showRecoveryDialog) {
+        RecoveryKeyBackupDialog(store = store, onDismiss = { showRecoveryDialog = false })
+    }
+    if (showApproveDeviceDialog) {
+        ApproveDeviceLinkDialog(store = store, onDismiss = { showApproveDeviceDialog = false })
     }
 }
 
@@ -862,6 +905,33 @@ fun SettingsScreen(
                     subtitle = "Notify on incoming requests and completed drops",
                     checked = store.settings.notificationsEnabled,
                     onCheckedChange = { checked -> store.updateSettings { it.copy(notificationsEnabled = checked) } },
+                )
+                GroupedDivider()
+                GroupedToggleRow(
+                    icon = Icons.Rounded.Shield,
+                    title = "Always Ready in Background",
+                    subtitle = "Keep background listener alive when app is closed (great without FCM)",
+                    checked = store.settings.alwaysReadyEnabled,
+                    onCheckedChange = { checked -> store.setAlwaysReadyBackground(checked) },
+                )
+                GroupedDivider()
+                GroupedRow(
+                    icon = Icons.Rounded.Notifications,
+                    title = "Background Reachability",
+                    subtitle = if (store.fcmPushActiveOnServer) {
+                        "High-priority Push wakes this device when app is closed"
+                    } else if (store.settings.alwaysReadyEnabled) {
+                        "Persistent Always Ready listener active"
+                    } else {
+                        "Active while app is open or Always Ready is toggled ON"
+                    },
+                    value = when {
+                        store.fcmPushActiveOnServer -> "FCM Push"
+                        store.settings.alwaysReadyEnabled -> "Always On"
+                        else -> "Live WS"
+                    },
+                    iconTint = if (store.fcmPushActiveOnServer || store.settings.alwaysReadyEnabled) TrustDropColors.Online else TrustDropColors.AccentSoft,
+                    showChevron = false,
                 )
             }
         }
@@ -1078,4 +1148,135 @@ fun MyQrSheet(
             }
         }
     }
+}
+
+@Composable
+private fun RecoveryKeyBackupDialog(
+    store: TrustDropStore,
+    onDismiss: () -> Unit,
+) {
+    val clipboard = LocalClipboardManager.current
+    val keyText = store.currentRecoveryKey
+    val qrText = store.recoveryKeyQrPayload ?: keyText?.let {
+        "trustdrop://recover?username=${store.userProfile.username}&key=$it"
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Recovery Key & Backup QR") },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Text(
+                    text = "Save this key or QR outside this phone. After an uninstall, use Restore Existing Account to get back ${store.userProfile.username}.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(14.dp))
+                if (!keyText.isNullOrBlank() && !qrText.isNullOrBlank()) {
+                    QrCode(content = qrText, size = 168.dp)
+                    Spacer(Modifier.height(12.dp))
+                    Text(
+                        text = keyText,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.W800,
+                        fontSize = 13.sp,
+                        color = if (LocalIsDarkTheme.current) TrustDropColors.AccentSoft else TrustDropColors.Accent,
+                    )
+                } else {
+                    Text(
+                        text = "For security, old recovery keys are stored only as one-way hashes on the server. Tap Generate New Key below to reveal & save a fresh backup key.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            if (!keyText.isNullOrBlank()) {
+                TextButton(
+                    onClick = {
+                        clipboard.setText(AnnotatedString(keyText))
+                        store.showMessage("Recovery key copied")
+                    },
+                ) { Text("Copy Key") }
+            } else {
+                TextButton(
+                    enabled = !store.restoreBusy,
+                    onClick = { store.rotateRecoveryKey() },
+                ) { Text(if (store.restoreBusy) "Generating…" else "Generate New Key") }
+            }
+        },
+        dismissButton = {
+            Row {
+                if (!keyText.isNullOrBlank()) {
+                    TextButton(
+                        enabled = !store.restoreBusy,
+                        onClick = { store.rotateRecoveryKey() },
+                    ) { Text("Rotate") }
+                }
+                TextButton(onClick = onDismiss) { Text("Done") }
+            }
+        },
+    )
+}
+
+@Composable
+private fun ApproveDeviceLinkDialog(
+    store: TrustDropStore,
+    onDismiss: () -> Unit,
+) {
+    var codeInput by remember { mutableStateOf("") }
+    var useScanner by remember { mutableStateOf(false) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Approve Linked Device") },
+        text = {
+            Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                Text(
+                    text = "On your reinstalled phone or TV, choose Restore Account → Other Device, then enter its 6-digit code or scan its QR.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(12.dp))
+                if (!useScanner) {
+                    OutlinedTextField(
+                        value = codeInput,
+                        onValueChange = { codeInput = it.filter { c -> c.isDigit() || c == ' ' || c == '-' }.take(8) },
+                        label = { Text("6-Digit Link Code") },
+                        placeholder = { Text("482 917") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    TextButton(onClick = { useScanner = true }) {
+                        Icon(Icons.Rounded.QrCodeScanner, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Scan QR Instead")
+                    }
+                } else {
+                    QrScannerPanel(
+                        onPayloadDetected = { payload ->
+                            useScanner = false
+                            store.approveOtherDevice(payload, onSuccess = onDismiss)
+                        },
+                    )
+                    TextButton(onClick = { useScanner = false }) { Text("Enter 6-Digit Code Instead") }
+                }
+            }
+        },
+        confirmButton = {
+            if (!useScanner) {
+                TextButton(
+                    enabled = codeInput.filter { it.isDigit() }.length == 6,
+                    onClick = {
+                        store.approveOtherDevice(codeInput) { onDismiss() }
+                    },
+                ) { Text("Approve Device") }
+            }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
 }

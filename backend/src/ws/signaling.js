@@ -73,7 +73,7 @@ const WS_MSG_WINDOW_MS = 5000;
 const WS_MSG_MAX_PER_WINDOW = 250;
 const WS_CHUNK_MAX_PER_WINDOW = 2000;
 
-export function createSignalingHub({ config, db, pubSubFactory = null }) {
+export function createSignalingHub({ config, db, pubSubFactory = null, fcm = null }) {
   const serverId = newId('srv');
   const wss = new WebSocketServer({ noServer: true, maxPayload: WS_MAX_PAYLOAD_BYTES });
   const deviceSockets = new Map(); // deviceId -> Set<WebSocket>
@@ -500,6 +500,59 @@ export function createSignalingHub({ config, db, pubSubFactory = null }) {
 
     const delivered = await sendToDevice(targetDeviceId, envelope);
     if (!delivered) {
+      if (msg.type === 'transfer:offer' && fcm?.isConfigured && msg.transferId) {
+        const targetRow = await db.get(
+          'SELECT user_id, fcm_token, revoked_at FROM devices WHERE device_id = $1',
+          [targetDeviceId],
+        );
+        if (targetRow && targetRow.revoked_at === null && targetRow.fcm_token) {
+          const expiresAt = new Date(Date.now() + 60_000).toISOString();
+          await db.run(
+            `INSERT INTO pending_transfer_offers
+               (transfer_id, sender_user_id, sender_device_id, target_user_id, target_device_id, offer_json, expires_at, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+             ON CONFLICT (transfer_id) DO UPDATE SET offer_json = EXCLUDED.offer_json, expires_at = EXCLUDED.expires_at`,
+            [
+              msg.transferId,
+              sender.userId,
+              sender.deviceId,
+              targetRow.user_id,
+              targetDeviceId,
+              JSON.stringify(envelope),
+              expiresAt,
+              envelope.timestamp,
+            ],
+          );
+          const pushResult = await fcm.sendHighPriorityData({
+            token: targetRow.fcm_token,
+            data: {
+              type: 'transfer:offer',
+              transferId: msg.transferId,
+              fromUserId: sender.userId,
+              fromUsername: sender.username,
+              fromDisplayName: sender.displayName,
+              fromDeviceId: sender.deviceId,
+              fromDeviceName: sender.deviceName,
+              targetDeviceId,
+              fileName: String(msg.payload.fileName || ''),
+              fileSizeBytes: String(msg.payload.fileSizeBytes ?? 0),
+              sha256Expected: String(msg.payload.sha256Expected || ''),
+              transferPath: String(msg.payload.transferPath || 'LAN_DIRECT'),
+              autoAcceptHint: String(Boolean(policy.autoAcceptHint)),
+              quickToken: String(msg.payload.quickToken || ''),
+              timestamp: envelope.timestamp,
+            },
+          });
+          if (pushResult?.sent) {
+            sendJson(ws, {
+              type: 'transfer:push-waking',
+              targetDeviceId,
+              transferId: msg.transferId,
+            });
+            return;
+          }
+        }
+      }
       sendJson(ws, {
         type: 'peer:offline',
         targetDeviceId,
@@ -570,6 +623,27 @@ export function createSignalingHub({ config, db, pubSubFactory = null }) {
       deviceId,
       serverTime: now,
     });
+
+    // Deliver any queued incoming transfer:offers woken by high-priority FCM push while socket was offline
+    try {
+      const pendingOffers = await db.all(
+        `SELECT transfer_id, offer_json FROM pending_transfer_offers
+         WHERE target_device_id = $1 AND expires_at >= $2 ORDER BY created_at ASC`,
+        [deviceId, now],
+      );
+      for (const row of pendingOffers) {
+        try {
+          sendJson(ws, JSON.parse(row.offer_json));
+        } catch {
+          // ignore malformed queued offer
+        }
+      }
+      if (pendingOffers.length > 0) {
+        await db.run('DELETE FROM pending_transfer_offers WHERE target_device_id = $1', [deviceId]);
+      }
+    } catch {
+      // ignore queued offer flush errors
+    }
 
     if (!wasOnline) {
       notifyPresenceChange(userId, deviceId, true).catch(() => {});

@@ -1040,6 +1040,62 @@ private fun TvSettingsPane(
                 }
             }
 
+            Spacer(Modifier.height(4.dp))
+            Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(Color.White.copy(alpha = 0.12f)))
+            Spacer(Modifier.height(2.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("Always Ready in Background", fontWeight = FontWeight.W700, fontSize = 15.sp, color = Color.White)
+                    Text(
+                        text = if (store.settings.alwaysReadyEnabled) "Active — TV stays reachable when app closes" else "Off — runs while TV app is open",
+                        color = Color(0xFFA2B4D4),
+                        fontSize = 12.sp,
+                    )
+                }
+                Switch(
+                    checked = store.settings.alwaysReadyEnabled,
+                    onCheckedChange = { store.setAlwaysReadyBackground(it) },
+                )
+            }
+
+            var tvLinkCode by remember { mutableStateOf("") }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                OutlinedTextField(
+                    value = tvLinkCode,
+                    onValueChange = { tvLinkCode = it.filter { c -> c.isDigit() }.take(6) },
+                    singleLine = true,
+                    label = { Text("Approve Reinstalled Phone (6-Digit Code)", color = Color(0xFFA8B9D6), fontSize = 12.sp) },
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedTextColor = Color.White,
+                        unfocusedTextColor = Color.White,
+                        focusedBorderColor = TrustDropColors.AccentSoft,
+                        unfocusedBorderColor = Color.White.copy(alpha = 0.25f),
+                        cursorColor = TrustDropColors.AccentSoft,
+                    ),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.weight(1f),
+                )
+                TvActionButton(
+                    label = "Approve",
+                    icon = Icons.Rounded.CheckCircle,
+                    containerColor = if (tvLinkCode.length == 6) TrustDropColors.Accent else Color.White.copy(alpha = 0.12f),
+                    onClick = {
+                        if (tvLinkCode.length == 6) {
+                            store.approveOtherDevice(tvLinkCode) { tvLinkCode = "" }
+                        }
+                    },
+                )
+            }
+
             Spacer(Modifier.height(6.dp))
             if (!confirmUnpair) {
                 TvActionButton(

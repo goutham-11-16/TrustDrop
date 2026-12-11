@@ -2,12 +2,16 @@ package com.trustdrop.app.network
 
 import com.trustdrop.app.data.AppNotification
 import com.trustdrop.app.data.ContactStatus
+import com.trustdrop.app.data.DeviceLinkPollResult
+import com.trustdrop.app.data.DeviceLinkStartInfo
 import com.trustdrop.app.data.DeviceType
 import com.trustdrop.app.data.GroupMember
 import com.trustdrop.app.data.GroupRole
 import com.trustdrop.app.data.NotificationKind
+import com.trustdrop.app.data.PasskeyChallengeOptions
 import com.trustdrop.app.data.QuickDropPeer
 import com.trustdrop.app.data.QuickDropSession
+import com.trustdrop.app.data.RecoveryStatusInfo
 import com.trustdrop.app.data.SharedDeviceMember
 import com.trustdrop.app.data.TransferDirection
 import com.trustdrop.app.data.TransferHistoryItem
@@ -41,6 +45,7 @@ data class AuthResult(
     val expiresInSeconds: Int = 900,
     val user: UserProfile,
     val device: UserDevice,
+    val recoveryKey: String? = null,
 )
 
 data class RefreshedTokenPair(
@@ -182,6 +187,7 @@ class TrustDropApiClient {
             expiresInSeconds = res.optInt("expiresInSeconds", 900),
             user = parseUser(res.getJSONObject("user")),
             device = parseDevice(res.getJSONObject("device"), isCurrentOverride = true),
+            recoveryKey = res.optString("recoveryKey").takeIf { it.isNotBlank() && it != "null" },
         )
     }
 
@@ -255,6 +261,164 @@ class TrustDropApiClient {
     suspend fun rotateInviteCode(serverUrl: String, token: String): String {
         val res = executeJson(serverUrl, "/auth/invite-code/rotate", method = "POST", token = token)
         return res.getString("inviteCode")
+    }
+
+    suspend fun registerPushToken(serverUrl: String, token: String, fcmToken: String): Boolean {
+        val res = executeJson(
+            serverUrl,
+            "/devices/push-token",
+            method = "POST",
+            token = token,
+            body = JSONObject().put("fcmToken", fcmToken),
+        )
+        return res.optBoolean("fcmConfigured", false)
+    }
+
+    suspend fun clearPushToken(serverUrl: String, token: String) {
+        executeJson(serverUrl, "/devices/push-token", method = "DELETE", token = token)
+    }
+
+    suspend fun getRecoveryStatus(serverUrl: String, token: String): RecoveryStatusInfo {
+        val res = executeJson(serverUrl, "/auth/recovery-status", token = token)
+        return RecoveryStatusInfo(
+            hasRecoveryKey = res.optBoolean("hasRecoveryKey", false),
+            recoveryKeyUpdatedAt = res.optString("recoveryKeyUpdatedAt").takeIf { it.isNotBlank() && it != "null" },
+            passkeyCount = res.optInt("passkeyCount", 0),
+        )
+    }
+
+    suspend fun rotateRecoveryKey(serverUrl: String, token: String): Pair<String, String> {
+        val res = executeJson(serverUrl, "/auth/recovery-key/rotate", method = "POST", token = token)
+        return res.getString("recoveryKey") to res.getString("qrPayload")
+    }
+
+    suspend fun recoverWithKey(
+        serverUrl: String,
+        usernameOrHandle: String,
+        recoveryKey: String,
+        deviceName: String,
+        deviceType: DeviceType = DeviceType.PHONE,
+        publicKeyBase64: String,
+    ): AuthResult {
+        val body = JSONObject()
+            .put("usernameOrHandle", usernameOrHandle)
+            .put("recoveryKey", recoveryKey)
+            .put("deviceName", deviceName)
+            .put("deviceType", deviceType.name)
+            .put("publicKey", publicKeyBase64)
+        val res = executeJson(serverUrl, "/auth/recover", method = "POST", body = body)
+        return AuthResult(
+            token = res.getString("token"),
+            refreshToken = res.optString("refreshToken").takeIf { it.isNotBlank() && it != "null" },
+            expiresInSeconds = res.optInt("expiresInSeconds", 900),
+            user = parseUser(res.getJSONObject("user")),
+            device = parseDevice(res.getJSONObject("device"), isCurrentOverride = true),
+        )
+    }
+
+    suspend fun startDeviceLink(
+        serverUrl: String,
+        deviceName: String,
+        deviceType: DeviceType = DeviceType.PHONE,
+        publicKeyBase64: String,
+    ): DeviceLinkStartInfo {
+        val body = JSONObject()
+            .put("deviceName", deviceName)
+            .put("deviceType", deviceType.name)
+            .put("publicKey", publicKeyBase64)
+        val res = executeJson(serverUrl, "/auth/link/start", method = "POST", body = body)
+        return DeviceLinkStartInfo(
+            linkId = res.getString("linkId"),
+            linkToken = res.getString("linkToken"),
+            linkCode = res.getString("linkCode"),
+            expiresAt = res.getString("expiresAt"),
+            qrPayload = res.getString("qrPayload"),
+        )
+    }
+
+    suspend fun pollDeviceLink(serverUrl: String, linkId: String, linkToken: String): DeviceLinkPollResult {
+        val res = executeJson(
+            serverUrl,
+            "/auth/link/$linkId?linkToken=${URLEncoder.encode(linkToken, "UTF-8")}",
+        )
+        val status = res.optString("status", "PENDING")
+        return if (status == "APPROVED") {
+            DeviceLinkPollResult(
+                status = status,
+                token = res.optString("token").takeIf { it.isNotBlank() },
+                refreshToken = res.optString("refreshToken").takeIf { it.isNotBlank() && it != "null" },
+                user = res.optJSONObject("user")?.let(::parseUser),
+                device = res.optJSONObject("device")?.let { parseDevice(it, isCurrentOverride = true) },
+            )
+        } else {
+            DeviceLinkPollResult(status = status)
+        }
+    }
+
+    suspend fun approveDeviceLink(serverUrl: String, token: String, linkTokenOrCode: String): UserDevice {
+        val res = executeJson(
+            serverUrl,
+            "/auth/link/approve",
+            method = "POST",
+            token = token,
+            body = JSONObject().put("linkTokenOrCode", linkTokenOrCode.trim()),
+        )
+        return parseDevice(res.getJSONObject("device"), isCurrentOverride = false)
+    }
+
+    suspend fun getPasskeyRegisterOptions(serverUrl: String, token: String): PasskeyChallengeOptions {
+        val res = executeJson(serverUrl, "/auth/passkey/register/options", method = "POST", token = token)
+        return PasskeyChallengeOptions(
+            challengeId = res.getString("challengeId"),
+            optionsJson = res.getJSONObject("options").toString(),
+        )
+    }
+
+    suspend fun verifyPasskeyRegister(
+        serverUrl: String,
+        token: String,
+        challengeId: String,
+        registrationJson: String,
+    ): Boolean {
+        val body = JSONObject()
+            .put("challengeId", challengeId)
+            .put("registrationJson", registrationJson)
+        val res = executeJson(serverUrl, "/auth/passkey/register/verify", method = "POST", token = token, body = body)
+        return res.optBoolean("registered", false)
+    }
+
+    suspend fun getPasskeyLoginOptions(serverUrl: String, usernameOrHandle: String? = null): PasskeyChallengeOptions {
+        val body = JSONObject()
+        if (!usernameOrHandle.isNullOrBlank()) body.put("usernameOrHandle", usernameOrHandle.trim())
+        val res = executeJson(serverUrl, "/auth/passkey/login/options", method = "POST", body = body)
+        return PasskeyChallengeOptions(
+            challengeId = res.getString("challengeId"),
+            optionsJson = res.getJSONObject("options").toString(),
+        )
+    }
+
+    suspend fun verifyPasskeyLogin(
+        serverUrl: String,
+        challengeId: String,
+        assertionJson: String,
+        deviceName: String,
+        deviceType: DeviceType = DeviceType.PHONE,
+        publicKeyBase64: String,
+    ): AuthResult {
+        val body = JSONObject()
+            .put("challengeId", challengeId)
+            .put("assertionJson", assertionJson)
+            .put("deviceName", deviceName)
+            .put("deviceType", deviceType.name)
+            .put("publicKey", publicKeyBase64)
+        val res = executeJson(serverUrl, "/auth/passkey/login/verify", method = "POST", body = body)
+        return AuthResult(
+            token = res.getString("token"),
+            refreshToken = res.optString("refreshToken").takeIf { it.isNotBlank() && it != "null" },
+            expiresInSeconds = res.optInt("expiresInSeconds", 900),
+            user = parseUser(res.getJSONObject("user")),
+            device = parseDevice(res.getJSONObject("device"), isCurrentOverride = true),
+        )
     }
 
     suspend fun getDevices(serverUrl: String, token: String): List<UserDevice> {

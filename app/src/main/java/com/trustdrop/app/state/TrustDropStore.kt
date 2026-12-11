@@ -14,12 +14,16 @@ import android.util.Base64
 import android.util.Log
 import android.webkit.MimeTypeMap
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.content.FileProvider
+import com.google.firebase.messaging.FirebaseMessaging
 import com.trustdrop.app.crypto.DeviceKeyManager
+import com.trustdrop.app.crypto.PasskeyManager
 import com.trustdrop.app.data.*
 import com.trustdrop.app.network.ApiException
+import com.trustdrop.app.network.AuthResult
 import com.trustdrop.app.network.IceServerSpec
 import com.trustdrop.app.network.TrustDropApiClient
 import com.trustdrop.app.notifications.TransferForegroundService
@@ -72,6 +76,7 @@ import java.net.ConnectException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.security.MessageDigest
+import java.net.URLEncoder
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
@@ -132,11 +137,41 @@ class TrustDropStore(
             saveRelativePath = initialPersisted.saveRelativePath,
             saveTreeUri = initialPersisted.saveTreeUri,
             saveTreeLabel = initialPersisted.saveTreeLabel,
+            alwaysReadyEnabled = initialPersisted.alwaysReadyEnabled,
             backendUrl = initialPersisted.serverUrl,
             backupBackendUrl = initialPersisted.backupServerUrl,
         ),
     )
         private set
+
+    var currentRecoveryKey by mutableStateOf(initialPersisted.savedRecoveryKeyPreview)
+        private set
+
+    var recoveryKeyQrPayload by mutableStateOf<String?>(null)
+        private set
+
+    var hasRecoveryKeyOnServer by mutableStateOf(true)
+        private set
+
+    var passkeyCount by mutableIntStateOf(initialPersisted.passkeyRegisteredCount)
+        private set
+
+    var fcmPushActiveOnServer by mutableStateOf(false)
+        private set
+
+    var deviceLinkSession by mutableStateOf<DeviceLinkStartInfo?>(null)
+        private set
+
+    var deviceLinkStatusText by mutableStateOf<String?>(null)
+        private set
+
+    var restoreBusy by mutableStateOf(false)
+        private set
+
+    var restoreError by mutableStateOf<String?>(null)
+        private set
+
+    private var deviceLinkPollJob: Job? = null
 
     var myDevices by mutableStateOf(
         listOf(
@@ -262,6 +297,7 @@ class TrustDropStore(
     private val outgoingFailReasons = ConcurrentHashMap<String, String>()
     private val outgoingWebRtc = ConcurrentHashMap<String, WebRtcP2PTransport>()
     private val incomingStates = ConcurrentHashMap<String, IncomingSessionState>()
+    private val seenOfferIds: MutableSet<String> = java.util.Collections.synchronizedSet(HashSet())
     private val sendJobs = ConcurrentHashMap<String, Job>()
     private val lanUploadSemaphore = Semaphore(LocalSendLanConstants.LAN_UPLOAD_CONCURRENCY)
     private val lanServer = LocalSendLanServer(
@@ -605,6 +641,10 @@ class TrustDropStore(
         }
         periodicSyncJob?.cancel()
         periodicSyncJob = null
+        appContext?.let { TrustDropAppHolder.syncAlwaysReadyService(it, enabled = false, hasSession = false) }
+        if (!currentToken.isNullOrBlank()) {
+            scope.launch { runCatching { api.clearPushToken(url, currentToken) } }
+        }
         stopLanTransport()
         closeWebSocket()
         sessionPrefs.clearAuth()
@@ -612,6 +652,10 @@ class TrustDropStore(
         refreshToken = null
         tokenIssuedAtMs = 0L
         currentDeviceId = ""
+        currentRecoveryKey = null
+        recoveryKeyQrPayload = null
+        fcmPushActiveOnServer = false
+        passkeyCount = 0
         isBackendConnected = false
         wsConnected = false
         contacts = emptyList()
@@ -663,34 +707,8 @@ class TrustDropStore(
             )
         }
         result.onSuccess { auth ->
-            authToken = auth.token
-            refreshToken = auth.refreshToken
-            tokenIssuedAtMs = System.currentTimeMillis()
-            userProfile = auth.user
-            currentDeviceId = auth.device.deviceId
-            myDevices = listOf(auth.device)
-            isBackendConnected = true
-            backendStatusText = "Connected ($url)"
-            sessionPrefs.saveSession(
-                serverUrl = url,
-                authToken = auth.token,
-                refreshToken = auth.refreshToken,
-                userId = auth.user.userId,
-                deviceId = auth.device.deviceId,
-                username = auth.user.username,
-                displayName = auth.user.displayName,
-                inviteCode = auth.user.inviteCode,
-            )
-            activeTransfers = emptyList()
-            transferHistory = emptyList()
-            notifications = emptyList()
-            contacts = emptyList()
-            groups = emptyList()
-            refreshAllFromBackend()
-            ensureLanTransportStarted()
-            connectWebSocket()
-            startPeriodicSyncIfNeeded()
-            showMessage("Registered as ${auth.user.username}")
+            applyAuthenticatedSession(auth, url = url)
+            showMessage("Registered as ${auth.user.username} — backup Recovery Key saved in Security")
         }.onFailure { err ->
             if (tryPromoteBackupServer(allowHttpOnlyServer = true)) {
                 registerWithBackend(username, displayName, deviceName)
@@ -699,6 +717,50 @@ class TrustDropStore(
             isBackendConnected = false
             backendStatusText = "Offline (${friendlyThrowable(err)})"
             showError("Backend unavailable: ${friendlyThrowable(err)}")
+        }
+    }
+
+    private fun applyAuthenticatedSession(auth: AuthResult, url: String = settings.backendUrl) {
+        authToken = auth.token
+        refreshToken = auth.refreshToken
+        tokenIssuedAtMs = System.currentTimeMillis()
+        userProfile = auth.user
+        currentDeviceId = auth.device.deviceId
+        myDevices = listOf(auth.device)
+        isBackendConnected = true
+        isInitialLoading = false
+        showOnboarding = false
+        backendStatusText = "Connected ($url)"
+        sessionPrefs.saveSession(
+            serverUrl = url,
+            authToken = auth.token,
+            refreshToken = auth.refreshToken,
+            userId = auth.user.userId,
+            deviceId = auth.device.deviceId,
+            username = auth.user.username,
+            displayName = auth.user.displayName,
+            inviteCode = auth.user.inviteCode,
+        )
+        if (!auth.recoveryKey.isNullOrBlank()) {
+            currentRecoveryKey = auth.recoveryKey
+            recoveryKeyQrPayload =
+                "trustdrop://recover?username=${URLEncoder.encode(auth.user.username, "UTF-8")}&key=${URLEncoder.encode(auth.recoveryKey, "UTF-8")}"
+            hasRecoveryKeyOnServer = true
+            sessionPrefs.saveRecoveryKeyPreview(auth.recoveryKey)
+        }
+        activeTransfers = emptyList()
+        transferHistory = emptyList()
+        notifications = emptyList()
+        contacts = emptyList()
+        groups = emptyList()
+        scope.launch { refreshAllFromBackend() }
+        ensureLanTransportStarted()
+        connectWebSocket()
+        startPeriodicSyncIfNeeded()
+        syncFcmTokenAsync()
+        fetchRecoveryStatusAsync()
+        appContext?.let {
+            TrustDropAppHolder.syncAlwaysReadyService(it, settings.alwaysReadyEnabled, hasSession = true)
         }
     }
 
@@ -822,6 +884,11 @@ class TrustDropStore(
                             backendStatusText = if (wsConnected) "Live connected" else "Connected"
                             isInitialLoading = false
                             startPeriodicSyncIfNeeded()
+                            syncFcmTokenAsync()
+                            fetchRecoveryStatusAsync()
+                            appContext?.let {
+                                TrustDropAppHolder.syncAlwaysReadyService(it, settings.alwaysReadyEnabled, hasSession = true)
+                            }
                         }.onFailure { firstErr ->
                             val retryToken = if (firstErr is ApiException && firstErr.statusCode == 401) {
                                 ensureFreshToken(forceRefresh = true)
@@ -1195,61 +1262,26 @@ class TrustDropStore(
                     .getOrDefault(TransferPath.TURN_RELAY)
                 val autoHint = frame.optBoolean("autoAcceptHint", false)
 
-                val driveStorage = appContext?.let { ctx ->
-                    val dir = File(ctx.cacheDir, "rx_parts").apply { mkdirs() }
-                    DriveResumeStorage(
-                        rxPartsDir = dir,
-                        senderDeviceId = fromDeviceId,
-                        fileName = fileName,
-                        totalBytes = sizeBytes,
-                        expectedHash = shaExpected,
-                    )
-                }
-                val rxPartFile = driveStorage?.partFile
-                val state = IncomingSessionState(
+                registerIncomingOffer(
                     transferId = transferId,
-                    senderDeviceId = fromDeviceId,
-                    senderName = fromDisplay,
-                    senderUsername = fromUsername,
-                    senderDeviceName = fromDeviceName,
+                    fromUserId = fromUserId,
+                    fromUsername = fromUsername,
+                    fromDisplay = fromDisplay,
+                    fromDeviceId = fromDeviceId,
+                    fromDeviceName = fromDeviceName,
                     fileName = fileName,
-                    totalBytes = sizeBytes,
-                    expectedHash = shaExpected,
+                    sizeBytes = sizeBytes,
+                    shaExpected = shaExpected,
+                    quickToken = quickToken,
                     path = path,
-                    tempFile = rxPartFile,
-                    driveStorage = driveStorage,
-                    receivedBytes = driveStorage?.initialCompletedBytes() ?: 0L,
+                    autoHint = autoHint,
                 )
-                incomingStates[transferId] = state
-
-                val isQuickDrop = quickToken.isNotBlank()
-                val shouldAutoAccept = isQuickDrop || (autoHint && (fromUserId != userProfile.userId || settings.autoAcceptOwnDevices))
-                if (shouldAutoAccept) {
-                    beginReceivingSession(state)
-                } else {
-                    val ext = fileName.substringAfterLast('.', "FILE").uppercase()
-                    val req = IncomingTransferRequest(
-                        requestId = transferId,
-                        senderName = fromDisplay,
-                        senderUsername = fromUsername,
-                        senderDeviceId = fromDeviceId,
-                        senderDeviceName = fromDeviceName,
-                        fileName = fileName,
-                        fileTypeLabel = "$ext File",
-                        fileSizeLabel = formatHumanBytes(sizeBytes),
-                        totalBytes = sizeBytes,
-                        path = path,
-                        sha256Expected = shaExpected.ifBlank { "sha256:pending" },
-                    )
-                    pendingIncomingRequest = req
-                    recordInAppNotification(
-                        kind = NotificationKind.INCOMING_TRANSFER,
-                        title = "Incoming file from $fromDisplay",
-                        body = "$fileName (${req.fileSizeLabel}) from $fromDeviceName",
-                    )
-                    appContext?.let { ctx ->
-                        TrustDropNotifications.postIncomingTransferNotification(ctx, req, settings.notificationsEnabled)
-                    }
+            }
+            "transfer:push-waking" -> {
+                val txId = frame.optString("transferId")
+                activeTransfers = activeTransfers.map { tx ->
+                    if (tx.transferId != txId) tx
+                    else tx.copy(etaLabel = "Waking peer via Push…", speedLabel = "FCM Wake")
                 }
             }
             "transfer:accept" -> {
@@ -2605,6 +2637,9 @@ class TrustDropStore(
             raw.startsWith("tvpair_", ignoreCase = true) -> {
                 pairTv("Android TV", pairToken = raw)
             }
+            raw.startsWith("trustdrop://link/", ignoreCase = true) || raw.startsWith("tdlink_", ignoreCase = true) -> {
+                approveOtherDevice(raw)
+            }
             else -> sendFriendRequest(raw)
         }
     }
@@ -3335,7 +3370,7 @@ class TrustDropStore(
                     return@launch
                 }
 
-                val acceptSignal = withTimeoutOrNull(30_000L) { acceptDeferred.await() }
+                val acceptSignal = withTimeoutOrNull(45_000L) { acceptDeferred.await() }
                     ?: AcceptSignal(OfferOutcome.TIMEOUT)
                 outgoingAcceptWaiters.remove(txId)
                 if (acceptSignal.outcome != OfferOutcome.ACCEPTED) {
@@ -3728,7 +3763,9 @@ class TrustDropStore(
             outgoingAcceptWaiters.remove(txId)
         }
         incomingStates.entries.toList().forEach { (txId, state) ->
-            if (!state.lanConnected.get()) {
+            val isWaitingUserDecision = pendingIncomingRequest?.requestId == txId &&
+                activeTransfers.none { it.transferId == txId }
+            if (!state.lanConnected.get() && !isWaitingUserDecision) {
                 lanServer.unregisterTransferToken(txId)
                 closeQuietly(state.webRtcTransport)
                 state.driveStorage?.flushAndClose()
@@ -3779,20 +3816,47 @@ class TrustDropStore(
     }
 
     fun acceptIncomingTransfer() {
-        val req = pendingIncomingRequest ?: return
+        acceptIncomingTransferAsync()
+    }
+
+    fun acceptIncomingTransferAsync(onFinished: (() -> Unit)? = null) {
+        val req = pendingIncomingRequest ?: run {
+            onFinished?.invoke()
+            return
+        }
         pendingIncomingRequest = null
         appContext?.let { TrustDropNotifications.cancelIncomingTransferNotification(it) }
         val liveState = incomingStates[req.requestId]
         if (liveState == null) {
             showMessage("Transfer offer is no longer active")
+            onFinished?.invoke()
             return
         }
-        beginReceivingSession(liveState)
-        showMessage("Receiving ${req.fileName}")
+        scope.launch {
+            try {
+                if (!wsConnected) {
+                    withTimeoutOrNull(5_000L) {
+                        if (!isBackendConnected) resumeAuthenticatedSession()
+                        ensureLiveWsReady()
+                    }
+                }
+                beginReceivingSession(liveState)
+                showMessage("Receiving ${req.fileName}")
+            } finally {
+                onFinished?.invoke()
+            }
+        }
     }
 
     fun rejectIncomingTransfer() {
-        val req = pendingIncomingRequest ?: return
+        rejectIncomingTransferAsync()
+    }
+
+    fun rejectIncomingTransferAsync(onFinished: (() -> Unit)? = null) {
+        val req = pendingIncomingRequest ?: run {
+            onFinished?.invoke()
+            return
+        }
         pendingIncomingRequest = null
         appContext?.let { TrustDropNotifications.cancelIncomingTransferNotification(it) }
         val state = incomingStates.remove(req.requestId)
@@ -3800,9 +3864,387 @@ class TrustDropStore(
             lanServer.unregisterTransferToken(state.transferId)
             closeQuietly(state.webRtcTransport)
             state.driveStorage?.clearAllArtifacts()
-            sendWsRelay("transfer:reject", state.senderDeviceId, state.transferId)
+            scope.launch {
+                if (!wsConnected && (!authToken.isNullOrBlank() || !refreshToken.isNullOrBlank())) {
+                    withTimeoutOrNull(2_000L) { ensureLiveWsReady() }
+                }
+                if (wsConnected) {
+                    sendWsRelay("transfer:reject", state.senderDeviceId, state.transferId)
+                }
+            }
         }
         showMessage("Declined ${req.fileName} from ${req.senderName}")
+        onFinished?.invoke()
+    }
+
+    private fun registerIncomingOffer(
+        transferId: String,
+        fromUserId: String,
+        fromUsername: String,
+        fromDisplay: String,
+        fromDeviceId: String,
+        fromDeviceName: String,
+        fileName: String,
+        sizeBytes: Long,
+        shaExpected: String,
+        quickToken: String,
+        path: TransferPath,
+        autoHint: Boolean,
+    ) {
+        if (transferId.isBlank() || !seenOfferIds.add(transferId) || incomingStates.containsKey(transferId)) return
+        if (seenOfferIds.size > 300) seenOfferIds.clear().also { seenOfferIds.add(transferId) }
+
+        val driveStorage = appContext?.let { ctx ->
+            val dir = File(ctx.cacheDir, "rx_parts").apply { mkdirs() }
+            DriveResumeStorage(
+                rxPartsDir = dir,
+                senderDeviceId = fromDeviceId,
+                fileName = fileName,
+                totalBytes = sizeBytes,
+                expectedHash = shaExpected,
+            )
+        }
+        val state = IncomingSessionState(
+            transferId = transferId,
+            senderDeviceId = fromDeviceId,
+            senderName = fromDisplay,
+            senderUsername = fromUsername,
+            senderDeviceName = fromDeviceName,
+            fileName = fileName,
+            totalBytes = sizeBytes,
+            expectedHash = shaExpected,
+            path = path,
+            tempFile = driveStorage?.partFile,
+            driveStorage = driveStorage,
+            receivedBytes = driveStorage?.initialCompletedBytes() ?: 0L,
+        )
+        incomingStates[transferId] = state
+
+        val isQuickDrop = quickToken.isNotBlank()
+        val shouldAutoAccept = isQuickDrop || (autoHint && (fromUserId != userProfile.userId || settings.autoAcceptOwnDevices))
+        if (shouldAutoAccept) {
+            beginReceivingSession(state)
+        } else {
+            val ext = fileName.substringAfterLast('.', "FILE").uppercase()
+            val req = IncomingTransferRequest(
+                requestId = transferId,
+                senderName = fromDisplay,
+                senderUsername = fromUsername,
+                senderDeviceId = fromDeviceId,
+                senderDeviceName = fromDeviceName,
+                fileName = fileName,
+                fileTypeLabel = "$ext File",
+                fileSizeLabel = formatHumanBytes(sizeBytes),
+                totalBytes = sizeBytes,
+                path = path,
+                sha256Expected = shaExpected.ifBlank { "sha256:pending" },
+            )
+            pendingIncomingRequest = req
+            recordInAppNotification(
+                kind = NotificationKind.INCOMING_TRANSFER,
+                title = "Incoming file from $fromDisplay",
+                body = "$fileName (${req.fileSizeLabel}) from $fromDeviceName",
+            )
+            appContext?.let { ctx ->
+                TrustDropNotifications.postIncomingTransferNotification(ctx, req, settings.notificationsEnabled)
+            }
+        }
+    }
+
+    fun handleFcmIncomingOffer(data: Map<String, String>) {
+        if (showOnboarding) return
+        val transferId = data["transferId"].orEmpty()
+        if (transferId.isBlank()) return
+        ensureHeadlessReady()
+        scope.launch(Dispatchers.Main.immediate) {
+            val fileSize = data["fileSizeBytes"]?.toLongOrNull() ?: 0L
+            val path = runCatching { TransferPath.valueOf(data["transferPath"].orEmpty()) }
+                .getOrDefault(TransferPath.LAN_DIRECT)
+            registerIncomingOffer(
+                transferId = transferId,
+                fromUserId = data["fromUserId"].orEmpty(),
+                fromUsername = data["fromUsername"].orEmpty(),
+                fromDisplay = data["fromDisplayName"].orEmpty().ifBlank { data["fromUsername"].orEmpty() },
+                fromDeviceId = data["fromDeviceId"].orEmpty(),
+                fromDeviceName = data["fromDeviceName"].orEmpty().ifBlank { "Peer Device" },
+                fileName = data["fileName"].orEmpty().ifBlank { "incoming_file.bin" },
+                sizeBytes = fileSize,
+                shaExpected = data["sha256Expected"].orEmpty(),
+                quickToken = data["quickToken"].orEmpty(),
+                path = path,
+                autoHint = data["autoAcceptHint"] == "true",
+            )
+        }
+    }
+
+    fun ensureHeadlessReady() {
+        if (showOnboarding) return
+        if (authToken.isNullOrBlank() && refreshToken.isNullOrBlank()) return
+        ensureLanTransportStarted()
+        scope.launch {
+            if (!isBackendConnected) {
+                resumeAuthenticatedSession()
+            } else {
+                ensureLiveWsReady()
+            }
+        }
+    }
+
+    fun setAlwaysReadyBackground(enabled: Boolean) {
+        settings = settings.copy(alwaysReadyEnabled = enabled)
+        sessionPrefs.saveAlwaysReadyEnabled(enabled)
+        val hasCreds = !showOnboarding && (!authToken.isNullOrBlank() || !refreshToken.isNullOrBlank())
+        appContext?.let { TrustDropAppHolder.syncAlwaysReadyService(it, enabled, hasCreds) }
+        showMessage(
+            if (enabled) "Always Ready enabled — TrustDrop listens quietly in the background"
+            else "Always Ready background service paused",
+        )
+    }
+
+    fun syncFcmTokenAsync(overrideToken: String? = null) {
+        val ctx = appContext ?: return
+        if (showOnboarding || (authToken.isNullOrBlank() && refreshToken.isNullOrBlank())) return
+        val cached = overrideToken?.takeIf { it.isNotBlank() } ?: sessionPrefs.load().fcmToken
+        if (!cached.isNullOrBlank()) {
+            scope.launch {
+                runCatching {
+                    val configured = executeAuthed { tok -> api.registerPushToken(settings.backendUrl, tok, cached) }
+                    fcmPushActiveOnServer = configured
+                }
+            }
+            return
+        }
+        if (!TrustDropAppHolder.hasConfiguredFirebaseApp(ctx)) return
+        runCatching {
+            FirebaseMessaging.getInstance().token.addOnSuccessListener { fcmTok ->
+                if (!fcmTok.isNullOrBlank()) {
+                    sessionPrefs.saveFcmToken(fcmTok)
+                    scope.launch {
+                        runCatching {
+                            val configured = executeAuthed { tok -> api.registerPushToken(settings.backendUrl, tok, fcmTok) }
+                            fcmPushActiveOnServer = configured
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fun fetchRecoveryStatusAsync() {
+        if (showOnboarding || (authToken.isNullOrBlank() && refreshToken.isNullOrBlank())) return
+        scope.launch {
+            runCatching { executeAuthed { tok -> api.getRecoveryStatus(settings.backendUrl, tok) } }
+                .onSuccess { status ->
+                    hasRecoveryKeyOnServer = status.hasRecoveryKey
+                    passkeyCount = status.passkeyCount
+                    sessionPrefs.savePasskeyCount(status.passkeyCount)
+                }
+        }
+    }
+
+    fun rotateRecoveryKey() {
+        if (!isBackendConnected) {
+            showError("Connect to TrustDrop before generating a Recovery Key")
+            return
+        }
+        scope.launch {
+            restoreBusy = true
+            runCatching { executeAuthed { tok -> api.rotateRecoveryKey(settings.backendUrl, tok) } }
+                .onSuccess { (key, qr) ->
+                    currentRecoveryKey = key
+                    recoveryKeyQrPayload = qr
+                    hasRecoveryKeyOnServer = true
+                    sessionPrefs.saveRecoveryKeyPreview(key)
+                    showMessage("New Recovery Key generated — save or print QR securely")
+                }
+                .onFailure { err ->
+                    showError("Failed rotating recovery key: ${friendlyThrowable(err)}")
+                }
+            restoreBusy = false
+        }
+    }
+
+    fun clearRestoreError() {
+        restoreError = null
+    }
+
+    fun recoverAccountWithKey(
+        usernameOrHandle: String,
+        recoveryKey: String,
+        deviceName: String,
+        isTv: Boolean = false,
+        onSuccess: () -> Unit = {},
+    ) {
+        val cleanHandle = usernameOrHandle.trim()
+        val cleanKey = recoveryKey.trim()
+        val cleanDev = deviceName.trim().ifBlank { if (isTv) "Android TV" else "My Android Phone" }
+        if (cleanHandle.isBlank() || cleanKey.length < 16) {
+            restoreError = "Enter your @username and full Recovery Key (TD-REC-...)"
+            return
+        }
+        scope.launch {
+            restoreBusy = true
+            restoreError = null
+            val url = settings.backendUrl
+            val res = runCatching {
+                api.recoverWithKey(
+                    serverUrl = url,
+                    usernameOrHandle = cleanHandle,
+                    recoveryKey = cleanKey,
+                    deviceName = cleanDev,
+                    deviceType = if (isTv) DeviceType.ANDROID_TV else DeviceType.PHONE,
+                    publicKeyBase64 = keyManager.getOrCreatePublicKeyBase64(),
+                )
+            }
+            res.onSuccess { auth ->
+                applyAuthenticatedSession(auth, url = url)
+                showMessage("Welcome back, ${auth.user.username}!")
+                onSuccess()
+            }.onFailure { err ->
+                restoreError = friendlyThrowable(err, "Recovery failed")
+            }
+            restoreBusy = false
+        }
+    }
+
+    fun startApproveFromOtherDevice(
+        deviceName: String,
+        isTv: Boolean = false,
+        onRestored: () -> Unit = {},
+    ) {
+        val cleanDev = deviceName.trim().ifBlank { if (isTv) "Android TV" else "My Android Phone" }
+        deviceLinkPollJob?.cancel()
+        scope.launch {
+            restoreBusy = true
+            restoreError = null
+            deviceLinkStatusText = "Creating link code…"
+            val res = runCatching {
+                api.startDeviceLink(
+                    serverUrl = settings.backendUrl,
+                    deviceName = cleanDev,
+                    deviceType = if (isTv) DeviceType.ANDROID_TV else DeviceType.PHONE,
+                    publicKeyBase64 = keyManager.getOrCreatePublicKeyBase64(),
+                )
+            }
+            res.onSuccess { info ->
+                deviceLinkSession = info
+                deviceLinkStatusText = "Waiting for approval from your signed-in device…"
+                deviceLinkPollJob = scope.launch {
+                    repeat(150) {
+                        delay(2_000L)
+                        val poll = runCatching {
+                            api.pollDeviceLink(settings.backendUrl, info.linkId, info.linkToken)
+                        }.getOrNull() ?: return@repeat
+                        if (poll.status == "APPROVED" && !poll.token.isNullOrBlank() && poll.user != null && poll.device != null) {
+                            applyAuthenticatedSession(
+                                AuthResult(
+                                    token = poll.token,
+                                    refreshToken = poll.refreshToken,
+                                    user = poll.user,
+                                    device = poll.device,
+                                ),
+                                url = settings.backendUrl,
+                            )
+                            deviceLinkSession = null
+                            deviceLinkStatusText = "Restored!"
+                            showMessage("Device approved & restored as ${poll.user.username}")
+                            onRestored()
+                            return@launch
+                        }
+                    }
+                    deviceLinkStatusText = "Code expired — tap Refresh to generate a new code"
+                }
+            }.onFailure { err ->
+                restoreError = friendlyThrowable(err, "Unable to start device link")
+                deviceLinkStatusText = null
+            }
+            restoreBusy = false
+        }
+    }
+
+    fun cancelDeviceLinkSession() {
+        deviceLinkPollJob?.cancel()
+        deviceLinkPollJob = null
+        deviceLinkSession = null
+        deviceLinkStatusText = null
+    }
+
+    fun approveOtherDevice(linkTokenOrCode: String, onSuccess: () -> Unit = {}) {
+        val clean = linkTokenOrCode.trim()
+        if (clean.length < 6) {
+            showError("Enter a valid 6-digit link code or scan a device QR")
+            return
+        }
+        scope.launch {
+            runCatching { executeAuthed { tok -> api.approveDeviceLink(settings.backendUrl, tok, clean) } }
+                .onSuccess { dev ->
+                    myDevices = myDevices.filterNot { it.deviceId == dev.deviceId } + dev
+                    showMessage("Approved ${dev.name} into your TrustDrop account")
+                    onSuccess()
+                }
+                .onFailure { err ->
+                    showError("Approval failed: ${friendlyThrowable(err)}")
+                }
+        }
+    }
+
+    fun registerPasskey(activityContext: Context) {
+        if (!isBackendConnected) {
+            showError("Connect to backend first to save a Passkey")
+            return
+        }
+        scope.launch {
+            restoreBusy = true
+            restoreError = null
+            runCatching {
+                val opts = executeAuthed { tok -> api.getPasskeyRegisterOptions(settings.backendUrl, tok) }
+                val regJson = PasskeyManager.createPasskey(activityContext, opts.optionsJson).getOrThrow()
+                val ok = executeAuthed { tok -> api.verifyPasskeyRegister(settings.backendUrl, tok, opts.challengeId, regJson) }
+                if (!ok) error("Server rejected passkey registration")
+                ok
+            }.onSuccess {
+                passkeyCount += 1
+                sessionPrefs.savePasskeyCount(passkeyCount)
+                showMessage("Passkey saved! You can now 1-tap restore after uninstall")
+            }.onFailure { err ->
+                showError("Passkey setup: ${friendlyThrowable(err)}")
+            }
+            restoreBusy = false
+        }
+    }
+
+    fun signInWithPasskey(
+        activityContext: Context,
+        usernameOrHandle: String?,
+        deviceName: String,
+        isTv: Boolean = false,
+        onSuccess: () -> Unit = {},
+    ) {
+        val cleanDev = deviceName.trim().ifBlank { if (isTv) "Android TV" else "My Android Phone" }
+        scope.launch {
+            restoreBusy = true
+            restoreError = null
+            val url = settings.backendUrl
+            runCatching {
+                val opts = api.getPasskeyLoginOptions(url, usernameOrHandle?.trim()?.takeIf { it.isNotBlank() })
+                val assertionJson = PasskeyManager.signInWithPasskey(activityContext, opts.optionsJson).getOrThrow()
+                api.verifyPasskeyLogin(
+                    serverUrl = url,
+                    challengeId = opts.challengeId,
+                    assertionJson = assertionJson,
+                    deviceName = cleanDev,
+                    deviceType = if (isTv) DeviceType.ANDROID_TV else DeviceType.PHONE,
+                    publicKeyBase64 = keyManager.getOrCreatePublicKeyBase64(),
+                )
+            }.onSuccess { auth ->
+                applyAuthenticatedSession(auth, url = url)
+                showMessage("Signed in via Passkey as ${auth.user.username}")
+                onSuccess()
+            }.onFailure { err ->
+                restoreError = friendlyThrowable(err, "Passkey sign-in unavailable")
+            }
+            restoreBusy = false
+        }
     }
 
     fun markAllNotificationsRead() {

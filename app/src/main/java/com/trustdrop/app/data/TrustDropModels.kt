@@ -221,8 +221,36 @@ data class AppSettingsState(
     val saveRelativePath: String = "Download/TrustDrop",
     val saveTreeUri: String? = null,
     val saveTreeLabel: String = "",
+    val alwaysReadyEnabled: Boolean = false,
     val backendUrl: String = "https://3000-agrfsfzpytccx5pfvelbqk77cu.instabox.tech",
     val backupBackendUrl: String = "https://trustdrop-backend-three.vercel.app",
+)
+
+data class RecoveryStatusInfo(
+    val hasRecoveryKey: Boolean = false,
+    val recoveryKeyUpdatedAt: String? = null,
+    val passkeyCount: Int = 0,
+)
+
+data class DeviceLinkStartInfo(
+    val linkId: String,
+    val linkToken: String,
+    val linkCode: String,
+    val expiresAt: String,
+    val qrPayload: String,
+)
+
+data class DeviceLinkPollResult(
+    val status: String,
+    val token: String? = null,
+    val refreshToken: String? = null,
+    val user: UserProfile? = null,
+    val device: UserDevice? = null,
+)
+
+data class PasskeyChallengeOptions(
+    val challengeId: String,
+    val optionsJson: String,
 )
 
 data class QuickDropSession(

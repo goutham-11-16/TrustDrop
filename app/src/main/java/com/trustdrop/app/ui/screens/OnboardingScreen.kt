@@ -50,13 +50,18 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Devices
+import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.VerifiedUser
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -72,6 +77,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -82,6 +88,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.trustdrop.app.state.TrustDropStore
 import com.trustdrop.app.ui.components.MeshGradientBackground
+import com.trustdrop.app.ui.components.PillSegmentedControl
+import com.trustdrop.app.ui.components.QrCode
+import com.trustdrop.app.ui.components.QrScannerPanel
 import com.trustdrop.app.ui.components.TrustDropGlyph
 import com.trustdrop.app.ui.components.TrustDropOnboardingPalettes
 import com.trustdrop.app.ui.components.cyclingMeshPalette
@@ -105,6 +114,7 @@ fun OnboardingScreen(
     modifier: Modifier = Modifier,
     initialBackendUrl: String = "http://127.0.0.1:3000",
     onBackendUrlChange: (String) -> Unit = {},
+    store: TrustDropStore? = null,
 ) {
     var page by rememberSaveable { mutableIntStateOf(0) }
     var username by rememberSaveable { mutableStateOf(initialUsername) }
@@ -113,7 +123,15 @@ fun OnboardingScreen(
     var backendUrl by rememberSaveable { mutableStateOf(initialBackendUrl) }
     val focusManager = LocalFocusManager.current
 
-    BackHandler(enabled = page > 0) { page -= 1 }
+    BackHandler(enabled = page > 0) {
+        if (page == 3) {
+            store?.cancelDeviceLinkSession()
+            store?.clearRestoreError()
+            page = 0
+        } else {
+            page -= 1
+        }
+    }
 
     val palette = cyclingMeshPalette(TrustDropOnboardingPalettes)
 
@@ -167,6 +185,13 @@ fun OnboardingScreen(
                                 runCatching { focusManager.clearFocus(force = true) }
                                 page = 1
                             },
+                            onRestore = if (store != null) {
+                                {
+                                    runCatching { focusManager.clearFocus(force = true) }
+                                    store.clearRestoreError()
+                                    page = 3
+                                }
+                            } else null,
                         )
                         1 -> IdentityStep(
                             username = username,
@@ -188,7 +213,7 @@ fun OnboardingScreen(
                                 page = 2
                             },
                         )
-                        else -> DeviceStep(
+                        2 -> DeviceStep(
                             deviceName = deviceName,
                             onDeviceNameChange = { deviceName = it.take(36) },
                             onBack = {
@@ -201,6 +226,16 @@ fun OnboardingScreen(
                                 onComplete(username, displayName, deviceName)
                             },
                         )
+                        else -> RestoreStep(
+                            store = store,
+                            initialDeviceName = deviceName,
+                            onBack = {
+                                runCatching { focusManager.clearFocus(force = true) }
+                                store?.cancelDeviceLinkSession()
+                                store?.clearRestoreError()
+                                page = 0
+                            },
+                        )
                     }
                 }
             }
@@ -211,6 +246,7 @@ fun OnboardingScreen(
 @Composable
 private fun ColumnScope.WelcomeStep(
     onContinue: () -> Unit,
+    onRestore: (() -> Unit)? = null,
 ) {
     Spacer(Modifier.height(40.dp))
     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -254,6 +290,10 @@ private fun ColumnScope.WelcomeStep(
 
     Spacer(Modifier.weight(1f))
     OnboardingPillButton(label = "Create Account", primary = true, onClick = onContinue)
+    if (onRestore != null) {
+        Spacer(Modifier.height(10.dp))
+        OnboardingPillButton(label = "Restore Existing Account", primary = false, onClick = onRestore)
+    }
     Spacer(Modifier.height(16.dp))
 }
 
@@ -584,4 +624,266 @@ private fun OnboardingBackButton(onClick: () -> Unit) {
             modifier = Modifier.size(20.dp),
         )
     }
+}
+
+@Composable
+private fun ColumnScope.RestoreStep(
+    store: TrustDropStore?,
+    initialDeviceName: String,
+    onBack: () -> Unit,
+) {
+    val context = LocalContext.current
+    var modeTab by rememberSaveable { mutableIntStateOf(0) } // 0: Recovery Key/QR, 1: Other Device, 2: Passkey
+    var handleInput by rememberSaveable { mutableStateOf("") }
+    var recoveryKeyInput by rememberSaveable { mutableStateOf("") }
+    var deviceNameInput by rememberSaveable { mutableStateOf(initialDeviceName) }
+    var showQrScanner by remember { mutableStateOf(false) }
+
+    LaunchedEffect(modeTab) {
+        store?.clearRestoreError()
+        if (modeTab == 1 && store != null && store.deviceLinkSession == null && !store.restoreBusy) {
+            store.startApproveFromOtherDevice(deviceName = deviceNameInput)
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            store?.cancelDeviceLinkSession()
+        }
+    }
+
+    OnboardingBackButton(onBack)
+    Spacer(Modifier.height(16.dp))
+    OnboardingTitle("Restore account.")
+    Spacer(Modifier.height(6.dp))
+    Text(
+        text = "Recover your @username, trusted contacts, devices, and groups after an uninstall.",
+        style = MaterialTheme.typography.bodyMedium,
+        color = Color.White.copy(alpha = 0.78f),
+    )
+    Spacer(Modifier.height(16.dp))
+
+    PillSegmentedControl(
+        options = listOf("Recovery Key", "Other Device", "Passkey"),
+        selectedIndex = modeTab,
+        onSelect = { modeTab = it },
+    )
+    Spacer(Modifier.height(18.dp))
+
+    if (!store?.restoreError.isNullOrBlank()) {
+        Text(
+            text = store?.restoreError.orEmpty(),
+            color = Color(0xFFFFB4AB),
+            fontSize = 13.sp,
+            fontWeight = FontWeight.W600,
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .background(Color(0xFF690005).copy(alpha = 0.55f))
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+        )
+        Spacer(Modifier.height(12.dp))
+    }
+
+    when (modeTab) {
+        0 -> {
+            Text(
+                text = "USERNAME OR INVITE CODE",
+                style = MaterialTheme.typography.labelMedium,
+                color = Color.White.copy(alpha = 0.72f),
+            )
+            Spacer(Modifier.height(8.dp))
+            OnboardingCapsuleField(
+                value = handleInput,
+                onValueChange = { handleInput = it.trimStart().take(36) },
+                hint = "@username",
+                onDone = {},
+                capitalization = KeyboardCapitalization.None,
+            )
+            Spacer(Modifier.height(14.dp))
+            Text(
+                text = "RECOVERY KEY",
+                style = MaterialTheme.typography.labelMedium,
+                color = Color.White.copy(alpha = 0.72f),
+            )
+            Spacer(Modifier.height(8.dp))
+            OnboardingCapsuleField(
+                value = recoveryKeyInput,
+                onValueChange = { recoveryKeyInput = it.trim().take(120) },
+                hint = "TD-REC-XXXX-XXXX-...",
+                onDone = {},
+                capitalization = KeyboardCapitalization.Characters,
+            )
+            Spacer(Modifier.height(10.dp))
+            if (!showQrScanner) {
+                Row(
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(Color.White.copy(alpha = 0.14f))
+                        .clickable { showQrScanner = true }
+                        .padding(horizontal = 14.dp, vertical = 9.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(Icons.Rounded.QrCodeScanner, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Scan Recovery QR", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.W600)
+                }
+            } else {
+                QrScannerPanel(
+                    onPayloadDetected = { payload ->
+                        showQrScanner = false
+                        val trimmed = payload.trim()
+                        if (trimmed.startsWith("trustdrop://recover?", ignoreCase = true)) {
+                            runCatching {
+                                val uri = android.net.Uri.parse(trimmed)
+                                uri.getQueryParameter("username")?.takeIf { it.isNotBlank() }?.let { handleInput = it }
+                                uri.getQueryParameter("key")?.takeIf { it.isNotBlank() }?.let { recoveryKeyInput = it }
+                            }.onFailure { recoveryKeyInput = trimmed }
+                        } else {
+                            recoveryKeyInput = trimmed
+                        }
+                    },
+                )
+            }
+            Spacer(Modifier.height(14.dp))
+            Text(
+                text = "THIS DEVICE NAME",
+                style = MaterialTheme.typography.labelMedium,
+                color = Color.White.copy(alpha = 0.72f),
+            )
+            Spacer(Modifier.height(8.dp))
+            OnboardingCapsuleField(
+                value = deviceNameInput,
+                onValueChange = { deviceNameInput = it.take(36) },
+                hint = "My Android Phone",
+                onDone = {
+                    store?.recoverAccountWithKey(handleInput, recoveryKeyInput, deviceNameInput)
+                },
+            )
+            Spacer(Modifier.weight(1f))
+            Spacer(Modifier.height(16.dp))
+            OnboardingPillButton(
+                label = if (store?.restoreBusy == true) "Restoring…" else "Restore Account",
+                primary = true,
+                enabled = store?.restoreBusy != true && handleInput.isNotBlank() && recoveryKeyInput.length >= 16,
+                onClick = {
+                    store?.recoverAccountWithKey(handleInput, recoveryKeyInput, deviceNameInput)
+                },
+            )
+        }
+
+        1 -> {
+            val linkSession = store?.deviceLinkSession
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(22.dp))
+                    .background(Color.White.copy(alpha = 0.12f))
+                    .border(0.5.dp, Color.White.copy(alpha = 0.2f), RoundedCornerShape(22.dp))
+                    .padding(18.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Text(
+                    text = "On your other signed-in phone or TV, open Security → Approve Linked Device (or Scan QR):",
+                    color = Color.White.copy(alpha = 0.85f),
+                    fontSize = 13.sp,
+                    textAlign = TextAlign.Center,
+                )
+                Spacer(Modifier.height(14.dp))
+                if (linkSession != null) {
+                    QrCode(content = linkSession.qrPayload, size = 168.dp)
+                    Spacer(Modifier.height(12.dp))
+                    val formattedCode = if (linkSession.linkCode.length == 6) {
+                        "${linkSession.linkCode.take(3)} ${linkSession.linkCode.drop(3)}"
+                    } else {
+                        linkSession.linkCode
+                    }
+                    Text(
+                        text = formattedCode,
+                        color = Color.White,
+                        fontSize = 28.sp,
+                        fontWeight = FontWeight.W800,
+                        letterSpacing = 3.sp,
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = store.deviceLinkStatusText ?: "Waiting for approval…",
+                        color = Color.White.copy(alpha = 0.72f),
+                        fontSize = 12.sp,
+                        textAlign = TextAlign.Center,
+                    )
+                } else {
+                    CircularProgressIndicator(color = Color.White, modifier = Modifier.size(32.dp))
+                    Spacer(Modifier.height(10.dp))
+                    Text("Generating link session…", color = Color.White.copy(alpha = 0.75f), fontSize = 13.sp)
+                }
+            }
+            Spacer(Modifier.height(14.dp))
+            OnboardingPillButton(
+                label = "Generate New Code",
+                primary = false,
+                onClick = { store?.startApproveFromOtherDevice(deviceName = deviceNameInput) },
+            )
+            Spacer(Modifier.weight(1f))
+        }
+
+        else -> {
+            Text(
+                text = "USERNAME (OPTIONAL FOR DISCOVERABLE PASSKEY)",
+                style = MaterialTheme.typography.labelMedium,
+                color = Color.White.copy(alpha = 0.72f),
+            )
+            Spacer(Modifier.height(8.dp))
+            OnboardingCapsuleField(
+                value = handleInput,
+                onValueChange = { handleInput = it.trimStart().take(36) },
+                hint = "@username (leave blank to auto-pick)",
+                onDone = {},
+                capitalization = KeyboardCapitalization.None,
+            )
+            Spacer(Modifier.height(14.dp))
+            Text(
+                text = "THIS DEVICE NAME",
+                style = MaterialTheme.typography.labelMedium,
+                color = Color.White.copy(alpha = 0.72f),
+            )
+            Spacer(Modifier.height(8.dp))
+            OnboardingCapsuleField(
+                value = deviceNameInput,
+                onValueChange = { deviceNameInput = it.take(36) },
+                hint = "My Android Phone",
+                onDone = {
+                    store?.signInWithPasskey(context, handleInput, deviceNameInput)
+                },
+            )
+            Spacer(Modifier.height(16.dp))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(Color.White.copy(alpha = 0.12f))
+                    .padding(14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(Icons.Rounded.Key, contentDescription = null, tint = Color.White, modifier = Modifier.size(20.dp))
+                Spacer(Modifier.width(12.dp))
+                Text(
+                    text = "Uses Android Credential Manager / Google Password Manager Passkey synced to your Google account.",
+                    color = Color.White.copy(alpha = 0.82f),
+                    fontSize = 13.sp,
+                )
+            }
+            Spacer(Modifier.weight(1f))
+            Spacer(Modifier.height(16.dp))
+            OnboardingPillButton(
+                label = if (store?.restoreBusy == true) "Verifying Passkey…" else "1-Tap Passkey Sign-In",
+                primary = true,
+                enabled = store?.restoreBusy != true,
+                onClick = {
+                    store?.signInWithPasskey(context, handleInput, deviceNameInput)
+                },
+            )
+        }
+    }
+    Spacer(Modifier.height(16.dp))
 }

@@ -17,6 +17,10 @@ data class PersistedSession(
     val saveRelativePath: String = DEFAULT_SAVE_RELATIVE_PATH,
     val saveTreeUri: String? = null,
     val saveTreeLabel: String = "",
+    val alwaysReadyEnabled: Boolean = false,
+    val fcmToken: String? = null,
+    val savedRecoveryKeyPreview: String? = null,
+    val passkeyRegisteredCount: Int = 0,
 ) {
     val hasSession: Boolean
         get() = (!authToken.isNullOrBlank() || !refreshToken.isNullOrBlank()) && !deviceId.isNullOrBlank()
@@ -58,6 +62,10 @@ class TrustDropSessionPrefs(context: Context?) {
                 ?: PersistedSession.DEFAULT_SAVE_RELATIVE_PATH,
             saveTreeUri = prefs.getString("save_tree_uri", null)?.takeIf { it.isNotBlank() },
             saveTreeLabel = prefs.getString("save_tree_label", "") ?: "",
+            alwaysReadyEnabled = prefs.getBoolean("always_ready_enabled", false),
+            fcmToken = prefs.getString("fcm_token", null)?.takeIf { it.isNotBlank() },
+            savedRecoveryKeyPreview = prefs.getString("recovery_key_preview", null)?.takeIf { it.isNotBlank() },
+            passkeyRegisteredCount = prefs.getInt("passkey_count", 0),
         )
     }
 
@@ -103,12 +111,30 @@ class TrustDropSessionPrefs(context: Context?) {
             ?.apply()
     }
 
+    fun saveAlwaysReadyEnabled(enabled: Boolean) {
+        prefs?.edit()?.putBoolean("always_ready_enabled", enabled)?.apply()
+    }
+
+    fun saveFcmToken(token: String?) {
+        prefs?.edit()?.putString("fcm_token", token?.trim())?.apply()
+    }
+
+    fun saveRecoveryKeyPreview(key: String?) {
+        prefs?.edit()?.putString("recovery_key_preview", key?.trim())?.apply()
+    }
+
+    fun savePasskeyCount(count: Int) {
+        prefs?.edit()?.putInt("passkey_count", count.coerceAtLeast(0))?.apply()
+    }
+
     fun clearAuth() {
         prefs?.edit()
             ?.remove("auth_token")
             ?.remove("refresh_token")
             ?.remove("device_id")
             ?.remove("dashboard_snapshot_json")
+            ?.remove("recovery_key_preview")
+            ?.remove("passkey_count")
             ?.apply()
     }
 
