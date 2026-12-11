@@ -18,8 +18,10 @@ local.properties
 *.iml
 .DS_Store
 
-# Backend / Node
+# Backend / Node / Web
 backend/node_modules/
+web/node_modules/
+web/dist/
 node_modules/
 backend/data/
 *.db
@@ -28,3 +30,4 @@ backend/data/
 .env
 .env.*
 !.env.example
+.firebase/
