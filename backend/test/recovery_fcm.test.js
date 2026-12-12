@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import WebSocket from 'ws';
 import { createTrustDropBackend } from '../src/app.js';
 import { purgeExpiredScheduledDeletions } from '../src/routes/deletionHelper.js';
@@ -1289,6 +1292,74 @@ test('Google Sign-In works across PHONE, WEB, and DESKTOP (incl. 32-byte raw Des
       devs.data.devices.map((d) => d.type).sort(),
       ['DESKTOP', 'PHONE', 'WEB'],
     );
+  } finally {
+    await backend.close();
+  }
+});
+
+test('Regression: no untyped PostgreSQL $n IS (NOT) NULL parameters (42P08) and null firebaseUid works in Google Auth/Link', async () => {
+  const testDir = path.dirname(fileURLToPath(import.meta.url));
+  const srcDir = path.resolve(testDir, '../src');
+  const walk = (dir) =>
+    fs.readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+      const full = path.join(dir, entry.name);
+      return entry.isDirectory() ? walk(full) : entry.name.endsWith('.js') ? [full] : [];
+    });
+  for (const file of walk(srcDir)) {
+    const content = fs.readFileSync(file, 'utf8');
+    assert.equal(
+      /\$\d+\s+IS\s+(?:NOT\s+)?NULL/i.test(content),
+      false,
+      `Found untyped PostgreSQL "$n IS (NOT) NULL" in ${path.relative(srcDir, file)}`,
+    );
+  }
+
+  let nextTokenIdx = 0;
+  const backend = await createTrustDropBackend({
+    sqlitePath: ':memory:',
+    disableRateLimit: true,
+    googleTokenVerifier: async (idToken) => {
+      if (idToken === 'tok_no_fb_uid') {
+        return { googleSub: 'gsub_no_fb', firebaseUid: null, email: 'nofb@gmail.com', name: 'No FB' };
+      }
+      if (idToken === 'tok_with_fb_uid') {
+        return { googleSub: 'gsub_no_fb', firebaseUid: 'fb_added_later', email: 'nofb@gmail.com', name: 'With FB' };
+      }
+      nextTokenIdx += 1;
+      return { googleSub: `gsub_${nextTokenIdx}`, firebaseUid: null, email: `u${nextTokenIdx}@gmail.com`, name: 'Other' };
+    },
+  });
+  const port = await backend.listen(0);
+  const baseUrl = `http://127.0.0.1:${port}/api/v1`;
+
+  try {
+    const first = await api(baseUrl, '/auth/google', {
+      method: 'POST',
+      body: { idToken: 'tok_no_fb_uid', deviceName: 'Phone 1', deviceType: 'PHONE', publicKey: genEdKey() },
+    });
+    assert.equal(first.status, 201);
+
+    const second = await api(baseUrl, '/auth/google', {
+      method: 'POST',
+      body: { idToken: 'tok_with_fb_uid', deviceName: 'Web 1', deviceType: 'WEB', publicKey: genEdKey() },
+    });
+    assert.equal(second.status, 200);
+    assert.equal(second.data.user.userId, first.data.user.userId);
+
+    const temp = await api(baseUrl, '/auth/register', {
+      method: 'POST',
+      body: { username: '@pg_null_merge', displayName: 'Temp', deviceName: 'PC', deviceType: 'DESKTOP', publicKey: genEdKey() },
+    });
+    assert.equal(temp.status, 201);
+
+    const merged = await api(baseUrl, '/auth/google/link', {
+      method: 'POST',
+      token: temp.data.token,
+      body: { idToken: 'tok_no_fb_uid', mergeExisting: true },
+    });
+    assert.equal(merged.status, 200);
+    assert.equal(merged.data.merged, true);
+    assert.equal(merged.data.user.userId, first.data.user.userId);
   } finally {
     await backend.close();
   }

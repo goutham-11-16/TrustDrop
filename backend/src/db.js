@@ -118,6 +118,8 @@ export async function createDatabase(config) {
       max: poolMax,
       idleTimeoutMillis: poolMax <= 4 ? 8_000 : 30_000,
       connectionTimeoutMillis: 10_000,
+      keepAlive: true,
+      keepAliveInitialDelayMillis: 10_000,
       allowExitOnIdle: Boolean(process.env.VERCEL),
     });
     pool.on('error', (err) => {

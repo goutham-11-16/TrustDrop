@@ -1211,7 +1211,7 @@ export function createAuthRouter({ config, configOverrides = {}, db, requireAuth
         `SELECT user_id, google_sub, firebase_uid, google_email
          FROM users
          WHERE google_sub = $1
-            OR ($2 IS NOT NULL AND firebase_uid = $2)
+            OR (CAST($2 AS TEXT) IS NOT NULL AND firebase_uid = CAST($2 AS TEXT))
             OR LOWER(google_email) = $3`,
         [identity.googleSub, identity.firebaseUid, identity.email.toLowerCase()],
       );
@@ -1222,8 +1222,8 @@ export function createAuthRouter({ config, configOverrides = {}, db, requireAuth
         const now = new Date().toISOString();
         await db.run(
           `UPDATE users
-           SET google_sub = COALESCE(google_sub, $1),
-               firebase_uid = COALESCE(firebase_uid, $2),
+           SET google_sub = COALESCE(google_sub, CAST($1 AS TEXT)),
+               firebase_uid = COALESCE(firebase_uid, CAST($2 AS TEXT)),
                google_email = $3,
                updated_at = $4
            WHERE user_id = $5`,
@@ -1269,9 +1269,11 @@ export function createAuthRouter({ config, configOverrides = {}, db, requireAuth
         chosenUsername = generateRandomUsername();
       }
 
-      const displayName = (parsed.data.displayName || identity.name || identity.email.split('@')[0] || 'TrustDrop User')
-        .trim()
-        .slice(0, 60);
+      const displayName = (
+        [parsed.data.displayName, identity.name, identity.email.split('@')[0], 'TrustDrop User']
+          .map((s) => String(s || '').trim())
+          .find(Boolean) || 'TrustDrop User'
+      ).slice(0, 60);
       const now = new Date().toISOString();
       const userId = newId('td_usr');
       const deviceId = newId('dev');
@@ -1373,7 +1375,7 @@ export function createAuthRouter({ config, configOverrides = {}, db, requireAuth
       const currentUser = await db.get('SELECT * FROM users WHERE user_id = $1', [req.auth.userId]);
       const ownerClash = await db.get(
         `SELECT * FROM users
-         WHERE (google_sub = $1 OR ($2 IS NOT NULL AND firebase_uid = $2) OR LOWER(google_email) = $3)
+         WHERE (google_sub = $1 OR (CAST($2 AS TEXT) IS NOT NULL AND firebase_uid = CAST($2 AS TEXT)) OR LOWER(google_email) = $3)
            AND user_id != $4`,
         [identity.googleSub, identity.firebaseUid, identity.email.toLowerCase(), req.auth.userId],
       );
@@ -1463,10 +1465,10 @@ export function createAuthRouter({ config, configOverrides = {}, db, requireAuth
           await tx.run(
             `UPDATE users
              SET google_sub = $1,
-                 firebase_uid = COALESCE($2, firebase_uid),
+                 firebase_uid = COALESCE(CAST($2 AS TEXT), firebase_uid),
                  google_email = $3,
-                 recovery_key_hash = COALESCE(recovery_key_hash, $4),
-                 recovery_key_updated_at = COALESCE(recovery_key_updated_at, $5),
+                 recovery_key_hash = COALESCE(recovery_key_hash, CAST($4 AS TEXT)),
+                 recovery_key_updated_at = COALESCE(recovery_key_updated_at, CAST($5 AS TEXT)),
                  deletion_requested_at = NULL,
                  deletion_scheduled_for = NULL,
                  updated_at = $6
@@ -1548,7 +1550,7 @@ export function createAuthRouter({ config, configOverrides = {}, db, requireAuth
       const now = new Date().toISOString();
       await db.run(
         `UPDATE users
-         SET google_sub = $1, firebase_uid = COALESCE($2, firebase_uid), google_email = $3, updated_at = $4
+         SET google_sub = $1, firebase_uid = COALESCE(CAST($2 AS TEXT), firebase_uid), google_email = $3, updated_at = $4
          WHERE user_id = $5`,
         [identity.googleSub, identity.firebaseUid, identity.email, now, req.auth.userId],
       );
