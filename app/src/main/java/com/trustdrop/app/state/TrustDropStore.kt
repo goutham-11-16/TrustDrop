@@ -837,12 +837,16 @@ class TrustDropStore(
         }.getOrDefault(true)
     }
 
-    private suspend fun reloadAfterRemoteAccountMigration() {
+    private fun applyFetchedUserAndRecovery(
+        user: UserProfile? = null,
+        devices: List<UserDevice>? = null,
+        recovery: RecoveryStatusInfo? = null,
+        skipDevices: Boolean = false,
+    ): Boolean {
+        var changed = false
         val url = settings.backendUrl
-        val tok = authToken ?: return
-        runCatching { api.getMe(url, tok) }.onSuccess { (user, devs) ->
+        if (user != null && user != userProfile) {
             userProfile = user
-            myDevices = devs
             sessionPrefs.saveSession(
                 serverUrl = url,
                 authToken = authToken,
@@ -853,9 +857,53 @@ class TrustDropStore(
                 displayName = user.displayName,
                 inviteCode = user.inviteCode,
             )
-            fetchRecoveryStatusAsync()
-            refreshAllFromBackend(skipDevices = true)
+            changed = true
+        }
+        if (devices != null && !skipDevices && myDevices != devices) {
+            myDevices = devices
+            changed = true
+        }
+        if (recovery != null) {
+            if (hasRecoveryKeyOnServer != recovery.hasRecoveryKey) {
+                hasRecoveryKeyOnServer = recovery.hasRecoveryKey
+                changed = true
+            }
+            if (passkeyCount != recovery.passkeyCount) {
+                passkeyCount = recovery.passkeyCount
+                sessionPrefs.savePasskeyCount(recovery.passkeyCount)
+                changed = true
+            }
+            if (!recovery.googleEmail.isNullOrBlank() || linkedGoogleEmail != null) {
+                if (linkedGoogleEmail != recovery.googleEmail) {
+                    linkedGoogleEmail = recovery.googleEmail
+                    sessionPrefs.saveLinkedGoogleEmail(recovery.googleEmail)
+                    changed = true
+                }
+            }
+        }
+        return changed
+    }
+
+    private suspend fun reloadAfterRemoteAccountMigration() {
+        val url = settings.backendUrl
+        val prevUserId = userProfile.userId
+        val meRes = runCatching { executeAuthed { tok -> api.getMe(url, tok) } }.getOrNull()
+        val recRes = runCatching { executeAuthed { tok -> api.getRecoveryStatus(url, tok) } }.getOrNull()
+        if (meRes != null || recRes != null) {
+            applyFetchedUserAndRecovery(
+                user = meRes?.first,
+                devices = meRes?.second,
+                recovery = recRes,
+                skipDevices = false,
+            )
+            if (meRes != null && meRes.first.userId != prevUserId) {
+                showMessage("Synced account into ${meRes.first.username}")
+            }
+            reconnectJob?.cancel()
+            reconnectJob = null
+            refreshAllFromBackend(skipDevices = true, skipProfile = true)
             connectWebSocketAsync(forceReconnect = true)
+            persistDashboardSnapshot()
         }
     }
 
@@ -974,12 +1022,11 @@ class TrustDropStore(
                     coroutineScope {
                         val meDef = async { runCatching { api.getMe(url, activeToken) } }
                         val wsJob = launch { connectWebSocketAsync() }
-                        val refreshJob = launch { refreshAllFromBackendReturningError(skipDevices = true) }
+                        val refreshJob = launch { refreshAllFromBackendReturningError(skipDevices = true, skipProfile = true) }
 
                         val meRes = meDef.await()
                         meRes.onSuccess { (user, devs) ->
-                            userProfile = user
-                            myDevices = devs
+                            applyFetchedUserAndRecovery(user = user, devices = devs, skipDevices = false)
                             if (tokenIssuedAtMs == 0L) tokenIssuedAtMs = System.currentTimeMillis()
                             isBackendConnected = true
                             lastResumeSuccessAtMs = System.currentTimeMillis()
@@ -1005,15 +1052,18 @@ class TrustDropStore(
                             if (!retryToken.isNullOrBlank()) {
                                 val secondTry = runCatching { api.getMe(url, retryToken) }
                                 secondTry.onSuccess { (user, devs) ->
-                                    userProfile = user
-                                    myDevices = devs
+                                    applyFetchedUserAndRecovery(user = user, devices = devs, skipDevices = false)
                                     isBackendConnected = true
                                     lastResumeSuccessAtMs = System.currentTimeMillis()
                                     backendStatusText = "Connected"
                                     isInitialLoading = false
-                                    connectWebSocketAsync()
-                                    refreshAllFromBackendReturningError(skipDevices = true)
+                                    connectWebSocketAsync(forceReconnect = true)
+                                    refreshAllFromBackendReturningError(skipDevices = true, skipProfile = false)
+                                    syncFcmTokenAsync()
                                     startPeriodicSyncIfNeeded()
+                                    appContext?.let {
+                                        TrustDropAppHolder.syncAlwaysReadyService(it, settings.alwaysReadyEnabled, hasSession = true)
+                                    }
                                 }.onFailure { err2 ->
                                     isBackendConnected = false
                                     wsConnected = false
@@ -1126,15 +1176,21 @@ class TrustDropStore(
         }
     }
 
-    suspend fun refreshAllFromBackend(skipDevices: Boolean = false) {
-        refreshAllFromBackendReturningError(skipDevices = skipDevices)
+    suspend fun refreshAllFromBackend(skipDevices: Boolean = false, skipProfile: Boolean = false) {
+        refreshAllFromBackendReturningError(skipDevices = skipDevices, skipProfile = skipProfile)
     }
 
-    private suspend fun refreshAllFromBackendReturningError(skipDevices: Boolean = false): String? {
+    private suspend fun refreshAllFromBackendReturningError(
+        skipDevices: Boolean = false,
+        skipProfile: Boolean = false,
+    ): String? {
         if (authToken.isNullOrBlank() && refreshToken.isNullOrBlank()) return null
         val url = settings.backendUrl
+        val prevUserId = userProfile.userId
         return coroutineScope {
-            val devicesDef = if (skipDevices) null else async { runCatching { executeAuthed { tok -> api.getDevices(url, tok) } } }
+            val meDef = if (skipProfile) null else async { runCatching { executeAuthed { tok -> api.getMe(url, tok) } } }
+            val recoveryDef = if (skipProfile) null else async { runCatching { executeAuthed { tok -> api.getRecoveryStatus(url, tok) } } }
+            val devicesDef = if (!skipProfile || skipDevices) null else async { runCatching { executeAuthed { tok -> api.getDevices(url, tok) } } }
             val contactsDef = async { runCatching { executeAuthed { tok -> api.getContacts(url, tok) } } }
             val groupsDef = async { runCatching { executeAuthed { tok -> api.getGroups(url, tok) } } }
             val historyDef = async { runCatching { executeAuthed { tok -> api.getHistory(url, tok, scopeDeviceOnly = deviceOnlyHistory) } } }
@@ -1142,6 +1198,23 @@ class TrustDropStore(
 
             var firstError: String? = null
             var changed = false
+            val mePair = meDef?.await()
+                ?.onFailure { firstError = firstError ?: friendlyThrowable(it) }
+                ?.getOrNull()
+            val recoveryInfo = recoveryDef?.await()
+                ?.getOrNull()
+            if (applyFetchedUserAndRecovery(
+                    user = mePair?.first,
+                    devices = mePair?.second,
+                    recovery = recoveryInfo,
+                    skipDevices = skipDevices,
+                )
+            ) {
+                changed = true
+            }
+            if (mePair != null && mePair.first.userId != prevUserId) {
+                connectWebSocket(forceReconnect = true)
+            }
             devicesDef?.await()
                 ?.onSuccess { nextDevs ->
                     if (myDevices != nextDevs) {
@@ -1295,13 +1368,14 @@ class TrustDropStore(
             },
             onFailure = { err ->
                 Log.w("TrustDropWS", "WebSocket failure: ${err.message}")
+                val isAuthRejected = (err as? ApiException)?.statusCode == 401
                 scope.launch(Dispatchers.Main) {
                     if (socketRef[0] != null && socketRef[0] !== liveWs) return@launch
                     liveWs = null
                     wsConnected = false
                     failPendingTransfersOnDisconnect(friendlyThrowable(err, "Network connection lost"))
                     if (!intentionalClose && isBackendConnected) {
-                        scheduleWsReconnect()
+                        scheduleWsReconnect(forceTokenRefresh = isAuthRejected)
                     }
                 }
             },
@@ -1397,16 +1471,6 @@ class TrustDropStore(
                     if (linkedEmail != null) {
                         linkedGoogleEmail = linkedEmail
                         sessionPrefs.saveLinkedGoogleEmail(linkedEmail)
-                    }
-                    scope.launch {
-                        val tok = authToken
-                        if (!tok.isNullOrBlank()) {
-                            runCatching { api.getMe(settings.backendUrl, tok) }.onSuccess { (u, devs) ->
-                                userProfile = u
-                                myDevices = devs
-                            }
-                        }
-                        fetchRecoveryStatusAsync()
                     }
                 }
                 scope.launch { refreshAllFromBackend() }

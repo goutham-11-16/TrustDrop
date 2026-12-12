@@ -915,7 +915,11 @@ class TrustDropApiClient {
                 }
 
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                    onFailure(t)
+                    if (response?.code == 401) {
+                        onFailure(ApiException(401, "WebSocket authentication rejected"))
+                    } else {
+                        onFailure(t)
+                    }
                 }
             },
         )
