@@ -301,7 +301,15 @@ export async function sendFileOverWebRtc(opts: {
       sentBytes += Math.min(chunkSize, file.size - start);
     }
   }
-  callbacks.onProgress(sentBytes, file.size, session.selectedPath);
+  let lastProgressEmitMs = 0;
+  const emitProgress = (force = false) => {
+    const now = Date.now();
+    if (force || now - lastProgressEmitMs >= 80 || sentBytes >= file.size) {
+      lastProgressEmitMs = now;
+      callbacks.onProgress(sentBytes, file.size, session.selectedPath);
+    }
+  };
+  emitProgress(true);
 
   let lastPausedSent = false;
   for (let i = 0; i < totalChunks; i++) {
@@ -347,10 +355,11 @@ export async function sendFileOverWebRtc(opts: {
         return { ok: false, sha256Verified: false, path: session.selectedPath, error: 'Connection lost during transfer' };
       }
       sentBytes += slice.length;
-      callbacks.onProgress(sentBytes, file.size, session.selectedPath);
+      emitProgress();
     }
   }
 
+  emitProgress(true);
   callbacks.onStateChange('VERIFYING');
   await session.sendFrame({ kind: 'complete', transferId });
 
@@ -388,18 +397,7 @@ export async function receiveFileOverWebRtc(opts: {
   const totalChunks = totalBytes > 0 ? Math.ceil(totalBytes / chunkSize) : 0;
   const bitmapBytes = new Uint8Array(Math.ceil(totalChunks / 8));
 
-  let writableStream: FileSystemWritableFileStream | null = null;
   const memoryChunks: BlobPart[] = [];
-
-  if ('showSaveFilePicker' in window) {
-    try {
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const handle = await (window as any).showSaveFilePicker({ suggestedName: fileName });
-      writableStream = await handle.createWritable();
-    } catch {
-      writableStream = null;
-    }
-  }
 
   await session.sendFrame({ kind: 'need', transferId, completedBitmap: bitmapBytes });
 
@@ -407,29 +405,31 @@ export async function receiveFileOverWebRtc(opts: {
   hasher.init();
 
   let receivedBytes = 0;
+  let lastProgressEmitMs = 0;
+  const emitProgress = (force = false) => {
+    const now = Date.now();
+    if (force || now - lastProgressEmitMs >= 80 || receivedBytes >= totalBytes) {
+      lastProgressEmitMs = now;
+      callbacks.onProgress(receivedBytes, totalBytes, session.selectedPath);
+    }
+  };
   let currentChunkIndex = -1;
   let currentChunkBuf: Uint8Array | null = null;
   let currentChunkFilled = 0;
 
   const flushChunk = async (buf: Uint8Array) => {
     hasher.update(buf);
-    if (writableStream) {
-      await writableStream.write(buf as unknown as BufferSource);
-    } else {
-      memoryChunks.push(buf as unknown as BlobPart);
-    }
+    memoryChunks.push(buf as unknown as BlobPart);
   };
 
   while (true) {
     if (isCancelled()) {
       await session.sendFrame({ kind: 'cancel', transferId, reason: 'Cancelled by receiver' });
-      await writableStream?.abort().catch(() => {});
       return { ok: false, cancelled: true, sha256Verified: false, sha256Hex: '', path: session.selectedPath };
     }
 
     const frame = await session.receiveFrame(DRIVE_CONSTANTS.PEER_SILENCE_TIMEOUT_MS);
     if (!frame) {
-      await writableStream?.abort().catch(() => {});
       return { ok: false, sha256Verified: false, sha256Hex: '', path: session.selectedPath, error: 'Peer timed out' };
     }
 
@@ -438,7 +438,6 @@ export async function receiveFileOverWebRtc(opts: {
       continue;
     }
     if (frame.kind === 'cancel') {
-      await writableStream?.abort().catch(() => {});
       return { ok: false, cancelled: true, sha256Verified: false, sha256Hex: '', path: session.selectedPath, error: frame.reason };
     }
     if (frame.kind === 'chunk') {
@@ -453,7 +452,7 @@ export async function receiveFileOverWebRtc(opts: {
       currentChunkBuf.set(frame.data, frame.subOffset);
       currentChunkFilled = Math.max(currentChunkFilled, frame.subOffset + frame.data.length);
       receivedBytes += frame.data.length;
-      callbacks.onProgress(receivedBytes, totalBytes, session.selectedPath);
+      emitProgress();
       if (currentChunkFilled >= frame.chunkTotalLength) {
         await flushChunk(currentChunkBuf);
         currentChunkBuf = null;
@@ -470,31 +469,28 @@ export async function receiveFileOverWebRtc(opts: {
     }
   }
 
+  emitProgress(true);
   callbacks.onStateChange('VERIFYING');
   const expectedClean = (startFrame.sha256Expected || sha256Expected || '').trim().toLowerCase();
 
   const sha256Hex = `sha256:${hasher.digest('hex')}`;
   const verified = !autoVerifySha256 || !expectedClean.startsWith('sha256:') || sha256Hex === expectedClean;
 
-  if (writableStream) {
-    await writableStream.close();
-  } else {
-    const blob = new Blob(memoryChunks);
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = fileName;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 10_000);
-  }
+  const blob = new Blob(memoryChunks);
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = fileName;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10_000);
 
   await session.sendFrame({
     kind: 'ack',
     transferId,
     sha256Verified: verified,
-    savedTo: writableStream ? 'Saved file' : `Downloads/${fileName}`,
+    savedTo: `Downloads/${fileName}`,
   });
 
   return {

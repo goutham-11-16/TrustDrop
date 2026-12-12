@@ -117,17 +117,14 @@ export const SendFilesModal: React.FC<{
 
   if (!target) return null;
 
-  const handleSend = async () => {
-    if (files.length === 0) return;
+  const handleSend = () => {
+    if (files.length === 0 || sending) return;
     setSending(true);
-    try {
-      await sendFilesToDevice(target, files);
-      setFiles([]);
-      onSent?.();
-      onClose();
-    } finally {
-      setSending(false);
-    }
+    const chosen = [...files];
+    setFiles([]);
+    onSent?.();
+    onClose();
+    void sendFilesToDevice(target, chosen).finally(() => setSending(false));
   };
 
   return (
