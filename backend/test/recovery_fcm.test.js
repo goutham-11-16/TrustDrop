@@ -4,6 +4,8 @@ import crypto from 'node:crypto';
 import WebSocket from 'ws';
 import { createTrustDropBackend } from '../src/app.js';
 import { purgeExpiredScheduledDeletions } from '../src/routes/deletionHelper.js';
+import { verifyDeviceSignature } from '../src/security/crypto.js';
+import { clearGoogleJwksCache, verifyGoogleOrFirebaseToken } from '../src/security/googleAuth.js';
 
 function genEdKey() {
   return crypto.generateKeyPairSync('ed25519', {
@@ -1045,6 +1047,248 @@ test('Multi-device Google link and merge notifies and migrates all other connect
     const freshBRec = await api(baseUrl, '/auth/recovery-status', { token: freshB.data.token });
     assert.equal(freshBRec.status, 200);
     assert.equal(freshBRec.data.googleEmail, 'freshmulti@gmail.com');
+  } finally {
+    await backend.close();
+  }
+});
+
+function signTestRs256Jwt({ kid, privateKey, claims }) {
+  const headerB64 = b64url(JSON.stringify({ alg: 'RS256', typ: 'JWT', kid }));
+  const payloadB64 = b64url(JSON.stringify(claims));
+  const unsigned = `${headerB64}.${payloadB64}`;
+  const sig = crypto.sign('RSA-SHA256', Buffer.from(unsigned), privateKey);
+  return `${unsigned}.${b64url(sig)}`;
+}
+
+test('verifyGoogleOrFirebaseToken validates RS256 Firebase & Google tokens, handles JWKS key rotation, and enforces claims', async () => {
+  clearGoogleJwksCache();
+  const key1 = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const key2 = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const jwk1 = { ...key1.publicKey.export({ format: 'jwk' }), kid: 'kid-1', use: 'sig', alg: 'RS256' };
+  const jwk2 = { ...key2.publicKey.export({ format: 'jwk' }), kid: 'kid-2', use: 'sig', alg: 'RS256' };
+
+  let activeKeys = [jwk1];
+  let fetchCalls = 0;
+  const mockFetch = async () => {
+    fetchCalls += 1;
+    return {
+      ok: true,
+      status: 200,
+      headers: { get: () => 'public, max-age=3600' },
+      json: async () => ({ keys: activeKeys }),
+    };
+  };
+
+  const now = Math.floor(Date.now() / 1000);
+
+  // 1. Firebase ID token (Android, Web, Desktop bridge) for trustdrop-app-1116
+  const fbJwt = signTestRs256Jwt({
+    kid: 'kid-1',
+    privateKey: key1.privateKey,
+    claims: {
+      iss: 'https://securetoken.google.com/trustdrop-app-1116',
+      aud: 'trustdrop-app-1116',
+      sub: 'fb_user_abc',
+      user_id: 'fb_user_abc',
+      email: 'Goutham.Test@gmail.com',
+      email_verified: true,
+      name: 'Goutham Reddy',
+      firebase: { identities: { 'google.com': ['10999888777'] } },
+      iat: now,
+      exp: now + 3600,
+    },
+  });
+  const fbParsed = await verifyGoogleOrFirebaseToken(fbJwt, { jwksFetch: mockFetch });
+  assert.equal(fbParsed.firebaseUid, 'fb_user_abc');
+  assert.equal(fbParsed.googleSub, '10999888777');
+  assert.equal(fbParsed.email, 'goutham.test@gmail.com');
+  assert.equal(fbParsed.name, 'Goutham Reddy');
+  assert.equal(fetchCalls, 1);
+
+  // 2. JWKS rotation: server encounters unseen kid-2 while cache is still warm -> refreshes JWKS automatically
+  activeKeys = [jwk1, jwk2];
+  const rotatedFbJwt = signTestRs256Jwt({
+    kid: 'kid-2',
+    privateKey: key2.privateKey,
+    claims: {
+      iss: 'https://securetoken.google.com/trustdrop-app-1116',
+      aud: 'trustdrop-app-1116',
+      sub: 'fb_user_rot',
+      email: 'rotated@gmail.com',
+      email_verified: true,
+      iat: now,
+      exp: now + 3600,
+    },
+  });
+  const rotParsed = await verifyGoogleOrFirebaseToken(rotatedFbJwt, { jwksFetch: mockFetch });
+  assert.equal(rotParsed.email, 'rotated@gmail.com');
+  assert.equal(fetchCalls, 2);
+
+  // 3. Direct Google OAuth ID token (Web client ID aud or Android client azp)
+  const googleJwt = signTestRs256Jwt({
+    kid: 'kid-2',
+    privateKey: key2.privateKey,
+    claims: {
+      iss: 'https://accounts.google.com',
+      aud: '836533628567-eisge12pbv1rvpr1nkk2okbg4a702g6r.apps.googleusercontent.com',
+      azp: '836533628567-3ij7l77s3r786ggtg7jq2qt8778ocjln.apps.googleusercontent.com',
+      sub: 'google_sub_direct',
+      email: 'direct@gmail.com',
+      email_verified: true,
+      iat: now,
+      exp: now + 3600,
+    },
+  });
+  const googleParsed = await verifyGoogleOrFirebaseToken(googleJwt, { jwksFetch: mockFetch });
+  assert.equal(googleParsed.googleSub, 'google_sub_direct');
+  assert.equal(googleParsed.firebaseUid, null);
+  assert.equal(googleParsed.email, 'direct@gmail.com');
+
+  // 4. Reject unverified email and untrusted audience
+  const unverifiedJwt = signTestRs256Jwt({
+    kid: 'kid-2',
+    privateKey: key2.privateKey,
+    claims: {
+      iss: 'https://securetoken.google.com/trustdrop-app-1116',
+      aud: 'trustdrop-app-1116',
+      sub: 'fb_unverified',
+      email: 'nope@gmail.com',
+      email_verified: 'false',
+      iat: now,
+      exp: now + 3600,
+    },
+  });
+  await assert.rejects(() => verifyGoogleOrFirebaseToken(unverifiedJwt, { jwksFetch: mockFetch }), /Verified Google email/);
+
+  const badAudJwt = signTestRs256Jwt({
+    kid: 'kid-2',
+    privateKey: key2.privateKey,
+    claims: {
+      iss: 'https://accounts.google.com',
+      aud: '999999999999-otherapp.apps.googleusercontent.com',
+      sub: 'sub_other',
+      email: 'other@gmail.com',
+      email_verified: true,
+      iat: now,
+      exp: now + 3600,
+    },
+  });
+  await assert.rejects(() => verifyGoogleOrFirebaseToken(badAudJwt, { jwksFetch: mockFetch }), /audience mismatch/);
+});
+
+test('Google Sign-In works across PHONE, WEB, and DESKTOP (incl. 32-byte raw Desktop keys & production CORS)', async () => {
+  const backend = await createTrustDropBackend({
+    nodeEnv: 'production',
+    tokenSecret: 'test-prod-secret-at-least-32-chars-long',
+    sqlitePath: ':memory:',
+    disableRateLimit: true,
+    googleTokenVerifier: async () => ({
+      googleSub: 'sub_cross_platform',
+      firebaseUid: 'fb_cross_platform',
+      email: 'cross@gmail.com',
+      name: 'Cross Platform User',
+    }),
+  });
+  const port = await backend.listen(0);
+  const baseUrl = `http://127.0.0.1:${port}/api/v1`;
+
+  try {
+    // 1. Production CORS allows Web hosting origins & blocks untrusted origin
+    for (const allowedOrigin of [
+      'https://trustdrop-app-1116.web.app',
+      'https://trustdrop-app-1116.firebaseapp.com',
+      'https://trustdrop-web.vercel.app',
+      'https://trustdrop-web-preview123.vercel.app',
+    ]) {
+      const preflight = await fetch(`${baseUrl}/auth/google`, {
+        method: 'OPTIONS',
+        headers: {
+          Origin: allowedOrigin,
+          'Access-Control-Request-Method': 'POST',
+          'Access-Control-Request-Headers': 'Content-Type, Authorization',
+        },
+      });
+      assert.equal(preflight.headers.get('access-control-allow-origin'), allowedOrigin);
+    }
+
+    const blockedPreflight = await fetch(`${baseUrl}/auth/google`, {
+      method: 'OPTIONS',
+      headers: {
+        Origin: 'https://evil.example.com',
+        'Access-Control-Request-Method': 'POST',
+      },
+    });
+    assert.equal(blockedPreflight.headers.get('access-control-allow-origin'), null);
+
+    // 2. WEB client signs in with long/null fields normalized cleanly
+    const webRes = await api(baseUrl, '/auth/google', {
+      method: 'POST',
+      body: {
+        idToken: 'tok_web_google',
+        deviceName: '   ',
+        deviceType: 'WEB',
+        publicKey: genEdKey(),
+        preferredUsername: null,
+        displayName: 'A'.repeat(120),
+      },
+    });
+    assert.equal(webRes.status, 201);
+    assert.equal(webRes.data.device.type, 'WEB');
+    assert.equal(webRes.data.device.name, 'Web Browser');
+    assert.equal(webRes.data.user.displayName.length, 60);
+
+    // 3. DESKTOP client (raw 32-byte Ed25519 key) signs in to same Google account & completes challenge-verify
+    const deskPair = crypto.generateKeyPairSync('ed25519');
+    const spkiDer = deskPair.publicKey.export({ type: 'spki', format: 'der' });
+    const raw32B64 = spkiDer.subarray(spkiDer.length - 32).toString('base64');
+
+    const deskRes = await api(baseUrl, '/auth/google', {
+      method: 'POST',
+      body: {
+        idToken: 'tok_desktop_google',
+        deviceName: 'Windows Workstation',
+        deviceType: 'DESKTOP',
+        publicKey: raw32B64,
+      },
+    });
+    assert.equal(deskRes.status, 200);
+    assert.equal(deskRes.data.user.userId, webRes.data.user.userId);
+    assert.equal(deskRes.data.device.type, 'DESKTOP');
+
+    const chal = await api(baseUrl, '/auth/challenge', {
+      method: 'POST',
+      body: { deviceId: deskRes.data.device.deviceId },
+    });
+    assert.equal(chal.status, 200);
+    const sigB64 = crypto.sign(null, Buffer.from(chal.data.nonce, 'utf8'), deskPair.privateKey).toString('base64');
+    assert.equal(verifyDeviceSignature(raw32B64, chal.data.nonce, sigB64), true);
+
+    const ver = await api(baseUrl, '/auth/verify', {
+      method: 'POST',
+      body: { challengeId: chal.data.challengeId, signature: sigB64 },
+    });
+    assert.equal(ver.status, 200);
+    assert.ok(ver.data.token);
+
+    // 4. PHONE client joins same account
+    const phoneRes = await api(baseUrl, '/auth/google', {
+      method: 'POST',
+      body: {
+        idToken: 'tok_phone_google',
+        deviceName: 'Pixel 9',
+        deviceType: 'PHONE',
+        publicKey: genEdKey(),
+      },
+    });
+    assert.equal(phoneRes.status, 200);
+    assert.equal(phoneRes.data.user.userId, webRes.data.user.userId);
+
+    const devs = await api(baseUrl, '/devices', { token: phoneRes.data.token });
+    assert.equal(devs.status, 200);
+    assert.deepEqual(
+      devs.data.devices.map((d) => d.type).sort(),
+      ['DESKTOP', 'PHONE', 'WEB'],
+    );
   } finally {
     await backend.close();
   }

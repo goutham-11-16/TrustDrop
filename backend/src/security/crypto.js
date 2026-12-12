@@ -85,21 +85,34 @@ export function formatPublicKeyFingerprint(publicKey) {
   return `ED25519: ${pairs.join(':')}`;
 }
 
+const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
+
+function decodeBase64Flexible(raw) {
+  const clean = String(raw || '').trim().replace(/-/g, '+').replace(/_/g, '/');
+  const pad = (4 - (clean.length % 4)) % 4;
+  return Buffer.from(clean + '='.repeat(pad), 'base64');
+}
+
 /**
- * Verifies an Ed25519 signature produced by an Android Keystore / WebCrypto device key.
- * Accepts PEM SPKI or base64 DER SPKI public keys.
+ * Verifies an Ed25519 signature produced by Android Keystore, WebCrypto, or Desktop Tink keys.
+ * Accepts PEM SPKI, base64/base64url DER SPKI (44 bytes), or raw 32-byte Ed25519 public keys.
  */
 export function verifyDeviceSignature(publicKeyInput, nonce, signatureBase64) {
   try {
     const raw = String(publicKeyInput || '').trim();
-    const keyObj = raw.includes('BEGIN PUBLIC KEY')
-      ? crypto.createPublicKey(raw)
-      : crypto.createPublicKey({
-          key: Buffer.from(raw, 'base64'),
-          format: 'der',
-          type: 'spki',
-        });
-    const sig = Buffer.from(String(signatureBase64 || '').trim(), 'base64');
+    let keyObj;
+    if (raw.includes('BEGIN PUBLIC KEY')) {
+      keyObj = crypto.createPublicKey(raw);
+    } else {
+      const keyBytes = decodeBase64Flexible(raw);
+      const spkiBytes = keyBytes.length === 32 ? Buffer.concat([ED25519_SPKI_PREFIX, keyBytes]) : keyBytes;
+      keyObj = crypto.createPublicKey({
+        key: spkiBytes,
+        format: 'der',
+        type: 'spki',
+      });
+    }
+    const sig = decodeBase64Flexible(signatureBase64);
     return crypto.verify(null, Buffer.from(String(nonce), 'utf8'), keyObj, sig);
   } catch {
     return false;

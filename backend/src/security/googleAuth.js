@@ -3,23 +3,30 @@ import crypto from 'node:crypto';
 const FIREBASE_JWKS_URL =
   'https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com';
 const GOOGLE_JWKS_URL = 'https://www.googleapis.com/oauth2/v3/certs';
+const DEFAULT_CLOCK_SKEW_SEC = 60;
 
 const jwksCache = new Map(); // url -> { keysByKid: Map<string, object>, expiresAtMs: number }
+
+export function clearGoogleJwksCache() {
+  jwksCache.clear();
+}
 
 function decodeJwtPart(segment) {
   return JSON.parse(Buffer.from(segment, 'base64url').toString('utf8'));
 }
 
-async function fetchJwksKeys(url) {
+async function fetchJwksKeys(url, { forceRefresh = false, fetchImpl = fetch } = {}) {
   const cached = jwksCache.get(url);
-  if (cached && cached.expiresAtMs > Date.now()) {
+  if (!forceRefresh && cached && cached.expiresAtMs > Date.now()) {
     return cached.keysByKid;
   }
-  const resp = await fetch(url);
+  const resp = await fetchImpl(url, {
+    signal: AbortSignal.timeout(8_000),
+  });
   if (!resp.ok) {
     throw new Error(`Failed to fetch public keys (${resp.status})`);
   }
-  const cacheControl = String(resp.headers.get('cache-control') || '');
+  const cacheControl = String(resp.headers?.get?.('cache-control') || '');
   const maxAgeMatch = cacheControl.match(/max-age=(\d+)/i);
   const ttlSec = maxAgeMatch ? Math.max(60, Number(maxAgeMatch[1])) : 3600;
   const data = await resp.json();
@@ -59,12 +66,18 @@ export async function verifyGoogleOrFirebaseToken(idToken, configOverrides = {})
   }
 
   const nowSec = Math.floor(Date.now() / 1000);
-  if (!Number.isFinite(claims.exp) || claims.exp <= nowSec) {
+  if (!Number.isFinite(claims.exp) || claims.exp + DEFAULT_CLOCK_SKEW_SEC <= nowSec) {
     throw new Error('Google/Firebase sign-in token expired — try again');
+  }
+  if (Number.isFinite(claims.nbf) && claims.nbf - DEFAULT_CLOCK_SKEW_SEC > nowSec) {
+    throw new Error('Google/Firebase sign-in token not active yet');
   }
 
   const firebaseProjectId = String(
     configOverrides.firebaseProjectId ?? process.env.FIREBASE_PROJECT_ID ?? 'trustdrop-app-1116',
+  ).trim();
+  const firebaseProjectNumber = String(
+    configOverrides.firebaseProjectNumber ?? process.env.FIREBASE_PROJECT_NUMBER ?? '836533628567',
   ).trim();
   const allowedClientIds = String(
     configOverrides.googleClientIds ??
@@ -84,16 +97,35 @@ export async function verifyGoogleOrFirebaseToken(idToken, configOverrides = {})
       throw new Error('Firebase token audience mismatch');
     }
   } else if (isGoogleToken) {
-    if (allowedClientIds.length > 0 && !allowedClientIds.includes(claims.aud)) {
-      throw new Error('Google token audience mismatch');
+    if (allowedClientIds.length > 0) {
+      const aud = String(claims.aud || '').trim();
+      const azp = String(claims.azp || '').trim();
+      const audAllowed = allowedClientIds.includes(aud);
+      const azpProjectAllowed =
+        azp &&
+        allowedClientIds.includes(azp) &&
+        aud.startsWith(`${firebaseProjectNumber}-`) &&
+        aud.endsWith('.apps.googleusercontent.com');
+      if (!audAllowed && !azpProjectAllowed) {
+        throw new Error('Google token audience mismatch');
+      }
     }
   } else {
     throw new Error('Untrusted token issuer');
   }
 
-  const jwksUrl = isFirebaseToken ? FIREBASE_JWKS_URL : GOOGLE_JWKS_URL;
-  const keysByKid = await fetchJwksKeys(jwksUrl);
-  const jwk = keysByKid.get(header.kid);
+  const jwksUrl = isFirebaseToken
+    ? (configOverrides.firebaseJwksUrl || FIREBASE_JWKS_URL)
+    : (configOverrides.googleJwksUrl || GOOGLE_JWKS_URL);
+  const fetchImpl = typeof configOverrides.jwksFetch === 'function' ? configOverrides.jwksFetch : fetch;
+
+  let keysByKid = await fetchJwksKeys(jwksUrl, { fetchImpl });
+  let jwk = keysByKid.get(header.kid);
+  if (!jwk) {
+    // Google/Firebase rotates JWKS keys periodically before Cache-Control expires.
+    keysByKid = await fetchJwksKeys(jwksUrl, { forceRefresh: true, fetchImpl });
+    jwk = keysByKid.get(header.kid);
+  }
   if (!jwk) {
     throw new Error('Signing certificate not found for Google/Firebase token');
   }
@@ -115,7 +147,7 @@ export async function verifyGoogleOrFirebaseToken(idToken, configOverrides = {})
     (Array.isArray(googleIdentities) && googleIdentities[0]) || claims.sub || firebaseUid || '',
   ).trim();
   const email = claims.email ? String(claims.email).trim().toLowerCase() : null;
-  const emailVerified = claims.email_verified !== false;
+  const emailVerified = claims.email_verified !== false && String(claims.email_verified || '').toLowerCase() !== 'false';
 
   if (!googleSub || !email || !emailVerified) {
     throw new Error('Verified Google email address is required');

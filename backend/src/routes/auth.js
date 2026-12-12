@@ -22,6 +22,7 @@ import {
   verifyPasskeyRegistration,
 } from '../security/webauthn.js';
 import { verifyGoogleOrFirebaseToken } from '../security/googleAuth.js';
+import { isAllowedCorsOrigin } from '../config.js';
 import {
   cancelScheduledDeletionOnLogin,
   executeUserDataDeletion,
@@ -99,18 +100,36 @@ const deleteRequestSchema = z.object({
 });
 
 const googleAuthSchema = z.object({
-  idToken: z.string().min(8).max(8000),
-  deviceName: z.string().min(1).max(80).default('Android Phone'),
+  idToken: z.string().trim().min(8).max(12000),
+  deviceName: z.string().trim().max(120).nullish(),
   deviceType: z.enum(DEVICE_TYPES).default('PHONE'),
-  publicKey: z.string().min(16),
-  preferredUsername: z.string().max(30).optional(),
-  displayName: z.string().max(60).optional(),
+  publicKey: z.string().trim().min(16).max(4096),
+  preferredUsername: z.string().trim().max(60).nullish(),
+  displayName: z.string().trim().max(200).nullish(),
 });
 
 const googleLinkSchema = z.object({
-  idToken: z.string().min(8).max(8000),
-  mergeExisting: z.boolean().default(false),
+  idToken: z.string().trim().min(8).max(12000),
+  mergeExisting: z.preprocess((v) => v ?? false, z.boolean()),
 });
+
+function defaultDeviceNameForType(deviceType) {
+  switch (deviceType) {
+    case 'ANDROID_TV':
+      return 'Android TV';
+    case 'DESKTOP':
+      return 'Desktop';
+    case 'WEB':
+      return 'Web Browser';
+    default:
+      return 'Android Phone';
+  }
+}
+
+function normalizeDeviceName(rawName, deviceType) {
+  const cleaned = String(rawName || '').trim().slice(0, 80);
+  return cleaned || defaultDeviceNameForType(deviceType);
+}
 
 export function createAuthRouter({ config, configOverrides = {}, db, requireAuth, hub, fcm = null }) {
   const router = express.Router();
@@ -549,7 +568,7 @@ export function createAuthRouter({ config, configOverrides = {}, db, requireAuth
       try {
         const originUrl = new URL(originHeader);
         const isAllowedCors =
-          config.corsOrigins.includes(originHeader) ||
+          isAllowedCorsOrigin(originHeader, config) ||
           (config.nodeEnv !== 'production' && (originUrl.hostname === 'localhost' || originUrl.hostname === '127.0.0.1'));
         if (isAllowedCors && originUrl.hostname) {
           return originUrl.hostname;
@@ -1197,6 +1216,8 @@ export function createAuthRouter({ config, configOverrides = {}, db, requireAuth
         [identity.googleSub, identity.firebaseUid, identity.email.toLowerCase()],
       );
 
+      const normalizedDeviceName = normalizeDeviceName(parsed.data.deviceName, parsed.data.deviceType);
+
       if (existing) {
         const now = new Date().toISOString();
         await db.run(
@@ -1211,7 +1232,7 @@ export function createAuthRouter({ config, configOverrides = {}, db, requireAuth
         try {
           const payload = await enrollRecoveredDevice({
             userId: existing.user_id,
-            deviceName: parsed.data.deviceName,
+            deviceName: normalizedDeviceName,
             deviceType: parsed.data.deviceType,
             publicKey: parsed.data.publicKey,
             methodLabel: `Google (${identity.email})`,
@@ -1287,7 +1308,7 @@ export function createAuthRouter({ config, configOverrides = {}, db, requireAuth
         await tx.run(
           `INSERT INTO devices (device_id, user_id, device_name, device_type, public_key, public_key_fingerprint, last_seen, created_at)
            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
-          [deviceId, userId, parsed.data.deviceName.trim(), parsed.data.deviceType, parsed.data.publicKey.trim(), fingerprint, now, now],
+          [deviceId, userId, normalizedDeviceName, parsed.data.deviceType, parsed.data.publicKey.trim(), fingerprint, now, now],
         );
         await tx.run(
           `INSERT INTO notifications (notification_id, user_id, kind, title, body, unread, created_at)
@@ -1320,7 +1341,7 @@ export function createAuthRouter({ config, configOverrides = {}, db, requireAuth
         },
         device: {
           deviceId,
-          name: parsed.data.deviceName.trim(),
+          name: normalizedDeviceName,
           type: parsed.data.deviceType,
           isOnline: false,
           lastSeen: now,
@@ -1437,7 +1458,8 @@ export function createAuthRouter({ config, configOverrides = {}, db, requireAuth
           await tx.run('UPDATE auth_challenges SET user_id = $1 WHERE user_id = $2', [targetUserId, sourceUserId]);
           await tx.run('UPDATE refresh_tokens SET user_id = $1 WHERE user_id = $2', [targetUserId, sourceUserId]);
 
-          // 5. Preserve recovery key if target lacked one, clear any pending 30-day deletion & update Google fields
+          // 5. Clear any Google unique columns on source row before updating target row, preserve recovery key & cancel 30-day deletion
+          await tx.run('UPDATE users SET google_sub = NULL, firebase_uid = NULL WHERE user_id = $1', [sourceUserId]);
           await tx.run(
             `UPDATE users
              SET google_sub = $1,

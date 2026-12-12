@@ -3,7 +3,7 @@ import http from 'node:http';
 import express from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
-import { loadConfig } from './config.js';
+import { isAllowedCorsOrigin, loadConfig } from './config.js';
 import { createDatabase } from './db.js';
 import { createAuthMiddleware } from './middleware/auth.js';
 import { createRateLimitRegistry } from './middleware/rateLimit.js';
@@ -24,12 +24,17 @@ export async function createTrustDropBackend(configOverrides = {}) {
   const rateLimits = createRateLimitRegistry();
 
   app.set('trust proxy', config.trustProxy);
-  app.use(helmet());
+  app.use(
+    helmet({
+      crossOriginResourcePolicy: { policy: 'cross-origin' },
+    }),
+  );
   app.use(
     cors({
-      origin: config.corsOrigins.length > 0
-        ? config.corsOrigins
-        : (config.nodeEnv === 'production' ? false : true),
+      origin: (origin, callback) => callback(null, isAllowedCorsOrigin(origin, config)),
+      methods: ['GET', 'POST', 'PATCH', 'DELETE', 'OPTIONS'],
+      allowedHeaders: ['Content-Type', 'Authorization'],
+      maxAge: 86_400,
     }),
   );
   app.use((req, res, next) => {

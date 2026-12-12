@@ -4,6 +4,25 @@ const KNOWN_PLACEHOLDER_SECRETS = new Set([
   'change-me-in-production-trustdrop-32-byte-secret',
 ]);
 
+export const DEFAULT_TRUSTED_WEB_ORIGINS = [
+  'https://trustdrop-app-1116.web.app',
+  'https://trustdrop-app-1116.firebaseapp.com',
+  'https://trustdrop-web.vercel.app',
+];
+
+const TRUSTED_WEB_PREVIEW_REGEX = /^https:\/\/trustdrop-web-[a-z0-9-]+\.vercel\.app$/i;
+
+export function isAllowedCorsOrigin(origin, config) {
+  if (!origin) return true;
+  if (config.corsOrigins.length > 0) {
+    return config.corsOrigins.includes(origin);
+  }
+  if (config.nodeEnv !== 'production') {
+    return true;
+  }
+  return DEFAULT_TRUSTED_WEB_ORIGINS.includes(origin) || TRUSTED_WEB_PREVIEW_REGEX.test(origin);
+}
+
 export function loadConfig(overrides = {}) {
   const env = { ...process.env, ...overrides };
   const nodeEnv = String(overrides.nodeEnv ?? env.NODE_ENV ?? 'development').trim();
