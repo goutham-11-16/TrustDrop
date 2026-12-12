@@ -815,6 +815,16 @@ class TrustDropStore(
         }
     }
 
+    private fun extractJwtUserId(jwt: String?): String? {
+        if (jwt.isNullOrBlank()) return null
+        return runCatching {
+            val parts = jwt.split('.')
+            if (parts.size < 2) return@runCatching null
+            val payloadJson = String(Base64.decode(parts[1], Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP))
+            JSONObject(payloadJson).optString("sub").takeIf { it.isNotBlank() && it != "null" }
+        }.getOrNull()
+    }
+
     private fun isJwtExpiringSoon(jwt: String?, bufferMs: Long = 60_000L): Boolean {
         if (jwt.isNullOrBlank()) return true
         return runCatching {
@@ -827,12 +837,41 @@ class TrustDropStore(
         }.getOrDefault(true)
     }
 
-    private suspend fun ensureFreshToken(forceRefresh: Boolean = false): String? {
-        return tokenRefreshMutex.withLock {
+    private suspend fun reloadAfterRemoteAccountMigration() {
+        val url = settings.backendUrl
+        val tok = authToken ?: return
+        runCatching { api.getMe(url, tok) }.onSuccess { (user, devs) ->
+            userProfile = user
+            myDevices = devs
+            sessionPrefs.saveSession(
+                serverUrl = url,
+                authToken = authToken,
+                refreshToken = refreshToken,
+                userId = user.userId,
+                deviceId = currentDeviceId,
+                username = user.username,
+                displayName = user.displayName,
+                inviteCode = user.inviteCode,
+            )
+            fetchRecoveryStatusAsync()
+            refreshAllFromBackend(skipDevices = true)
+            connectWebSocketAsync(forceReconnect = true)
+        }
+    }
+
+    private suspend fun ensureFreshToken(
+        forceRefresh: Boolean = false,
+        rejectedToken: String? = null,
+    ): String? {
+        var accountMigrated = false
+        val resolved = tokenRefreshMutex.withLock {
             val current = authToken
             val url = settings.backendUrl
+            if (rejectedToken != null && current != rejectedToken && !isJwtExpiringSoon(current, bufferMs = 30_000L)) {
+                return@withLock current
+            }
             val jwtValid = !isJwtExpiringSoon(current, bufferMs = if (forceRefresh) 90_000L else 60_000L)
-            val justRefreshed = tokenIssuedAtMs > 0L && (System.currentTimeMillis() - tokenIssuedAtMs) < 15_000L
+            val justRefreshed = rejectedToken == null && tokenIssuedAtMs > 0L && (System.currentTimeMillis() - tokenIssuedAtMs) < 15_000L
             if (jwtValid && (!forceRefresh || justRefreshed)) {
                 return@withLock current
             }
@@ -841,6 +880,11 @@ class TrustDropStore(
             if (!savedRt.isNullOrBlank()) {
                 val refreshed = runCatching { api.refreshTokens(url, savedRt) }.getOrNull()
                 if (refreshed != null) {
+                    val nextUserId = extractJwtUserId(refreshed.token) ?: userProfile.userId
+                    if (nextUserId != userProfile.userId) {
+                        accountMigrated = true
+                        userProfile = userProfile.copy(userId = nextUserId)
+                    }
                     authToken = refreshed.token
                     refreshToken = refreshed.refreshToken
                     tokenIssuedAtMs = System.currentTimeMillis()
@@ -848,7 +892,7 @@ class TrustDropStore(
                         serverUrl = url,
                         authToken = refreshed.token,
                         refreshToken = refreshed.refreshToken,
-                        userId = userProfile.userId,
+                        userId = nextUserId,
                         deviceId = currentDeviceId,
                         username = userProfile.username,
                         displayName = userProfile.displayName,
@@ -863,6 +907,9 @@ class TrustDropStore(
                     api.challengeAndVerify(url, currentDeviceId, keyManager::signChallengeNonce)
                 }.getOrNull()
                 if (reAuth != null) {
+                    if (reAuth.user.userId != userProfile.userId) {
+                        accountMigrated = true
+                    }
                     authToken = reAuth.token
                     refreshToken = reAuth.refreshToken
                     tokenIssuedAtMs = System.currentTimeMillis()
@@ -883,6 +930,10 @@ class TrustDropStore(
 
             current
         }
+        if (accountMigrated && !resolved.isNullOrBlank()) {
+            scope.launch { reloadAfterRemoteAccountMigration() }
+        }
+        return resolved
     }
 
     private suspend fun <T> executeAuthed(block: suspend (String) -> T): T {
@@ -893,7 +944,7 @@ class TrustDropStore(
             block(token)
         } catch (err: ApiException) {
             if (err.statusCode == 401) {
-                val renewed = ensureFreshToken(forceRefresh = true)
+                val renewed = ensureFreshToken(forceRefresh = true, rejectedToken = token)
                     ?: throw err
                 block(renewed)
             } else {
@@ -942,7 +993,7 @@ class TrustDropStore(
                             }
                         }.onFailure { firstErr ->
                             val retryToken = if (firstErr is ApiException && firstErr.statusCode == 401) {
-                                ensureFreshToken(forceRefresh = true)
+                                ensureFreshToken(forceRefresh = true, rejectedToken = activeToken)
                             } else {
                                 if ((firstErr !is ApiException || firstErr.statusCode >= 500) &&
                                     tryPromoteBackupServer(allowHttpOnlyServer = true)
@@ -1235,6 +1286,8 @@ class TrustDropStore(
                     if (code == 4001) {
                         isBackendConnected = false
                         showError("Session disconnected: $reason")
+                    } else if (code == 4002 && !intentionalClose && isBackendConnected) {
+                        scheduleWsReconnect(forceTokenRefresh = true)
                     } else if (!intentionalClose && isBackendConnected) {
                         scheduleWsReconnect()
                     }
@@ -1258,16 +1311,19 @@ class TrustDropStore(
         runCatching { previousSocket?.close(1000, "Replacing socket") }
     }
 
-    private fun scheduleWsReconnect() {
+    private fun scheduleWsReconnect(forceTokenRefresh: Boolean = false) {
         if (reconnectJob?.isActive == true || !isBackendConnected || (authToken.isNullOrBlank() && refreshToken.isNullOrBlank())) return
         val delaysMs = longArrayOf(1000L, 2000L, 4000L, 8000L, 15000L, 30000L, 60000L)
-        val waitMs = delaysMs[reconnectAttempt.coerceAtMost(delaysMs.lastIndex)]
+        val waitMs = if (forceTokenRefresh) 300L else delaysMs[reconnectAttempt.coerceAtMost(delaysMs.lastIndex)]
         reconnectAttempt += 1
-        backendStatusText = "Reconnecting… (${waitMs / 1000}s)"
+        backendStatusText = if (forceTokenRefresh) "Syncing Google session…" else "Reconnecting… (${waitMs / 1000}s)"
         reconnectJob = scope.launch {
             delay(waitMs)
             if (isBackendConnected && !intentionalClose && !wsConnected) {
-                ensureFreshToken(forceRefresh = (System.currentTimeMillis() - tokenIssuedAtMs) > 10 * 60_000L)
+                ensureFreshToken(
+                    forceRefresh = forceTokenRefresh || (System.currentTimeMillis() - tokenIssuedAtMs) > 10 * 60_000L,
+                    rejectedToken = if (forceTokenRefresh) authToken else null,
+                )
                 connectWebSocketAsync(forceReconnect = true)
             }
         }
@@ -1336,6 +1392,23 @@ class TrustDropStore(
                 }
             }
             "contact:request", "contact:accepted", "contact:rejected", "contact:removed", "profile:updated", "device:updated" -> {
+                if (frame.optString("type") == "profile:updated") {
+                    val linkedEmail = frame.optString("googleEmail").takeIf { it.isNotBlank() && it != "null" }
+                    if (linkedEmail != null) {
+                        linkedGoogleEmail = linkedEmail
+                        sessionPrefs.saveLinkedGoogleEmail(linkedEmail)
+                    }
+                    scope.launch {
+                        val tok = authToken
+                        if (!tok.isNullOrBlank()) {
+                            runCatching { api.getMe(settings.backendUrl, tok) }.onSuccess { (u, devs) ->
+                                userProfile = u
+                                myDevices = devs
+                            }
+                        }
+                        fetchRecoveryStatusAsync()
+                    }
+                }
                 scope.launch { refreshAllFromBackend() }
                 if (frame.optString("type") == "contact:request") {
                     val u = frame.optJSONObject("fromUser")?.optString("username").orEmpty()
@@ -1343,6 +1416,23 @@ class TrustDropStore(
                 } else if (frame.optString("type") == "contact:accepted") {
                     val u = frame.optString("username")
                     showMessage("$u accepted your trust request")
+                }
+            }
+            "session:migrated" -> {
+                val targetHandle = frame.optString("username").takeIf { it.isNotBlank() }
+                val googleMail = frame.optString("googleEmail").takeIf { it.isNotBlank() && it != "null" }
+                if (googleMail != null) {
+                    linkedGoogleEmail = googleMail
+                    sessionPrefs.saveLinkedGoogleEmail(googleMail)
+                }
+                showMessage(
+                    if (targetHandle != null) "Synced device into $targetHandle via Google" else "Account synced with Google",
+                )
+                scope.launch {
+                    val tok = ensureFreshToken(forceRefresh = true, rejectedToken = authToken)
+                    if (!tok.isNullOrBlank()) {
+                        reloadAfterRemoteAccountMigration()
+                    }
                 }
             }
             "session:revoked" -> {
