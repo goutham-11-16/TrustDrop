@@ -8,5 +8,13 @@
         "supportEmail": "esambadigouthamreddy@gmail.com"
       }
     }
+  },
+  "hosting": {
+    "public": "hosting",
+    "ignore": [
+      "firebase.json",
+      "**/.*",
+      "**/node_modules/**"
+    ]
   }
 }
