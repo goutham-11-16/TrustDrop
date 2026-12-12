@@ -733,10 +733,14 @@ export const TrustDropApi = {
     patch: { nickname?: string; isFavourite?: boolean; permission?: TransferPermission },
     backup?: string,
   ) {
+    const body: Record<string, unknown> = {};
+    if (patch.nickname !== undefined) body.nickname = patch.nickname;
+    if (patch.isFavourite !== undefined) body.isFavourite = patch.isFavourite;
+    if (patch.permission !== undefined) body.transferPermission = patch.permission;
     await requestJson(serverUrl, `/contacts/${encodeURIComponent(contactId)}`, {
       method: 'PATCH',
       token,
-      body: patch,
+      body,
       backupServerUrl: backup,
     });
   },

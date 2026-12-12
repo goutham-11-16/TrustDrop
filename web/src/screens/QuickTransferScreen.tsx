@@ -15,6 +15,7 @@ import {
 import { useTrustDrop } from '../state/TrustDropContext';
 import { GlassCard, StatusBadge } from '../components/CommonUi';
 import { QrCodeBox, QrScannerModal } from '../components/QrComponents';
+import { ActiveTransfersSection } from './TransfersScreen';
 import { formatBytes } from '../lib/crypto';
 import { QuickDropPeer } from '../types/trustdrop';
 
@@ -33,6 +34,7 @@ export const QuickTransferScreen: React.FC<QuickTransferProps> = ({
 }) => {
   const {
     isSignedIn,
+    activeTransfers,
     quickSession,
     generateQuickDropSession,
     resolveQuickDropSession,
@@ -79,18 +81,19 @@ export const QuickTransferScreen: React.FC<QuickTransferProps> = ({
   const handleStartSend = async () => {
     if (!resolvedPeer || files.length === 0) return;
     setBusy(true);
+    const sendPromise = sendFilesToDevice(
+      {
+        deviceId: resolvedPeer.deviceId,
+        deviceName: resolvedPeer.deviceName,
+        peerName: resolvedPeer.displayName,
+        peerUsername: resolvedPeer.username,
+        quickToken: resolvedPeer.quickToken,
+      },
+      files,
+    );
+    onTransferStarted?.();
     try {
-      await sendFilesToDevice(
-        {
-          deviceId: resolvedPeer.deviceId,
-          deviceName: resolvedPeer.deviceName,
-          peerName: resolvedPeer.displayName,
-          peerUsername: resolvedPeer.username,
-          quickToken: resolvedPeer.quickToken,
-        },
-        files,
-      );
-      onTransferStarted?.();
+      await sendPromise;
     } finally {
       setBusy(false);
     }
@@ -339,6 +342,8 @@ export const QuickTransferScreen: React.FC<QuickTransferProps> = ({
           )}
         </GlassCard>
       )}
+
+      {activeTransfers.length > 0 && <ActiveTransfersSection />}
 
       {showScanner && (
         <QrScannerModal

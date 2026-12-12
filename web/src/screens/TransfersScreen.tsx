@@ -10,10 +10,96 @@ import {
 } from 'lucide-react';
 import { useTrustDrop } from '../state/TrustDropContext';
 import { GlassCard, StatusBadge } from '../components/CommonUi';
+import { formatBytes } from '../lib/crypto';
 import { TransferHistoryItem } from '../types/trustdrop';
 
+export const ActiveTransfersSection: React.FC = () => {
+  const { activeTransfers, togglePauseTransfer, cancelTransfer } = useTrustDrop();
+
+  return (
+    <div>
+      <div style={{ fontWeight: 700, fontSize: 13, color: 'var(--td-text-muted)', marginBottom: 8 }}>
+        Active ({activeTransfers.length})
+      </div>
+      {activeTransfers.length === 0 ? (
+        <GlassCard style={{ fontSize: 13, color: 'var(--td-text-muted)' }}>
+          No active transfers right now.
+        </GlassCard>
+      ) : (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+          {activeTransfers.map((t) => (
+            <GlassCard key={t.transferId} style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
+                  {t.direction === 'SENDING' ? (
+                    <ArrowUpRight size={18} color="#7B90C2" style={{ flexShrink: 0 }} />
+                  ) : (
+                    <ArrowDownLeft size={18} color="#22C55E" style={{ flexShrink: 0 }} />
+                  )}
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ fontWeight: 700, fontSize: 14, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      {t.fileName}
+                    </div>
+                    <div style={{ fontSize: 12, color: 'var(--td-text-muted)' }}>
+                      {t.direction === 'SENDING' ? 'To' : 'From'} {t.peerName} ({t.deviceName}) · {t.path}
+                    </div>
+                  </div>
+                </div>
+                <StatusBadge
+                  label={t.state}
+                  tone={t.state === 'COMPLETED' ? 'online' : t.state === 'PAUSED' ? 'warn' : 'accent'}
+                />
+              </div>
+
+              <div style={{ height: 7, borderRadius: 999, background: 'var(--td-surface-high)', overflow: 'hidden' }}>
+                <div
+                  style={{
+                    width: `${Math.round(t.progress * 100)}%`,
+                    height: '100%',
+                    background: 'linear-gradient(90deg, var(--td-accent), var(--td-accent-soft))',
+                    transition: 'width 0.12s ease',
+                  }}
+                />
+              </div>
+
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 12, color: 'var(--td-text-muted)', flexWrap: 'wrap', gap: 8 }}>
+                <span>
+                  {Math.round(t.progress * 100)}% · {formatBytes(t.transferredBytes)} / {t.fileSizeLabel} · {t.speedLabel} · ETA {t.etaLabel}
+                </span>
+                <div style={{ display: 'flex', gap: 6 }}>
+                  {(t.state === 'TRANSFERRING' || t.state === 'PAUSED') && (
+                    <button
+                      type="button"
+                      className="td-btn-secondary"
+                      style={{ padding: '6px 10px', fontSize: 12 }}
+                      onClick={() => togglePauseTransfer(t.transferId)}
+                    >
+                      {t.state === 'PAUSED' ? <Play size={13} /> : <Pause size={13} />}
+                      {t.state === 'PAUSED' ? 'Resume' : 'Pause'}
+                    </button>
+                  )}
+                  {(t.state === 'TRANSFERRING' || t.state === 'PAUSED') && (
+                    <button
+                      type="button"
+                      className="td-btn-danger"
+                      style={{ padding: '6px 10px', fontSize: 12 }}
+                      onClick={() => cancelTransfer(t.transferId)}
+                    >
+                      <X size={13} /> Cancel
+                    </button>
+                  )}
+                </div>
+              </div>
+            </GlassCard>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+};
+
 export const TransfersScreen: React.FC = () => {
-  const { activeTransfers, history, togglePauseTransfer, cancelTransfer } = useTrustDrop();
+  const { history } = useTrustDrop();
   const [selectedHistory, setSelectedHistory] = useState<TransferHistoryItem | null>(null);
 
   return (
@@ -26,82 +112,7 @@ export const TransfersScreen: React.FC = () => {
       </div>
 
       {/* Active */}
-      <div>
-        <div style={{ fontWeight: 700, fontSize: 13, color: 'var(--td-text-muted)', marginBottom: 8 }}>
-          Active ({activeTransfers.length})
-        </div>
-        {activeTransfers.length === 0 ? (
-          <GlassCard style={{ fontSize: 13, color: 'var(--td-text-muted)' }}>
-            No active transfers right now.
-          </GlassCard>
-        ) : (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            {activeTransfers.map((t) => (
-              <GlassCard key={t.transferId} style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                    {t.direction === 'SENDING' ? (
-                      <ArrowUpRight size={18} color="#7B90C2" />
-                    ) : (
-                      <ArrowDownLeft size={18} color="#22C55E" />
-                    )}
-                    <div>
-                      <div style={{ fontWeight: 700, fontSize: 14 }}>{t.fileName}</div>
-                      <div style={{ fontSize: 12, color: 'var(--td-text-muted)' }}>
-                        {t.direction === 'SENDING' ? 'To' : 'From'} {t.peerName} ({t.deviceName}) · {t.path}
-                      </div>
-                    </div>
-                  </div>
-                  <StatusBadge
-                    label={t.state}
-                    tone={t.state === 'COMPLETED' ? 'online' : t.state === 'PAUSED' ? 'warn' : 'accent'}
-                  />
-                </div>
-
-                <div style={{ height: 7, borderRadius: 999, background: 'var(--td-surface-high)', overflow: 'hidden' }}>
-                  <div
-                    style={{
-                      width: `${Math.round(t.progress * 100)}%`,
-                      height: '100%',
-                      background: 'linear-gradient(90deg, var(--td-accent), var(--td-accent-soft))',
-                      transition: 'width 0.15s ease',
-                    }}
-                  />
-                </div>
-
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 12, color: 'var(--td-text-muted)' }}>
-                  <span>
-                    {Math.round(t.progress * 100)}% · {t.fileSizeLabel} · {t.speedLabel} · ETA {t.etaLabel}
-                  </span>
-                  <div style={{ display: 'flex', gap: 6 }}>
-                    {(t.state === 'TRANSFERRING' || t.state === 'PAUSED') && (
-                      <button
-                        type="button"
-                        className="td-btn-secondary"
-                        style={{ padding: '6px 10px', fontSize: 12 }}
-                        onClick={() => togglePauseTransfer(t.transferId)}
-                      >
-                        {t.state === 'PAUSED' ? <Play size={13} /> : <Pause size={13} />}
-                        {t.state === 'PAUSED' ? 'Resume' : 'Pause'}
-                      </button>
-                    )}
-                    {(t.state === 'TRANSFERRING' || t.state === 'PAUSED') && (
-                      <button
-                        type="button"
-                        className="td-btn-danger"
-                        style={{ padding: '6px 10px', fontSize: 12 }}
-                        onClick={() => cancelTransfer(t.transferId)}
-                      >
-                        <X size={13} /> Cancel
-                      </button>
-                    )}
-                  </div>
-                </div>
-              </GlassCard>
-            ))}
-          </div>
-        )}
-      </div>
+      <ActiveTransfersSection />
 
       {/* History */}
       <div>

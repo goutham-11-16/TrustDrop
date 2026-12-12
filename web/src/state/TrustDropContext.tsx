@@ -177,6 +177,7 @@ interface ContextValue {
   recoveryStatus: RecoveryStatusInfo;
   quickSession: QuickDropSession | null;
   deviceLinkInfo: DeviceLinkStartInfo | null;
+  transferViewTrigger: number;
 
   showToast: (msg: string) => void;
   updateSettings: (patch: Partial<TrustDropSettings>) => void;
@@ -268,6 +269,7 @@ export const TrustDropProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   });
   const [quickSession, setQuickSession] = useState<QuickDropSession | null>(null);
   const [deviceLinkInfo, setDeviceLinkInfo] = useState<DeviceLinkStartInfo | null>(null);
+  const [transferViewTrigger, setTransferViewTrigger] = useState(0);
 
   const [systemDark, setSystemDark] = useState(
     () => window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? true,
@@ -288,6 +290,7 @@ export const TrustDropProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const transferControlRef = useRef<Map<string, { paused: boolean; cancelled: boolean; targetDeviceId: string }>>(new Map());
   const pendingAcceptRef = useRef<Map<string, (accepted: { ok: boolean; lanIps?: string[]; lanPort?: number; lanToken?: string }) => void>>(new Map());
   const wsAckWaitersRef = useRef<Map<string, (ok: boolean) => void>>(new Map());
+  const pendingOffersRef = useRef<Map<string, IncomingTransferRequest>>(new Map());
   const wsRelayRxRef = useRef<
     Map<
       string,
@@ -298,7 +301,12 @@ export const TrustDropProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         receivedBytes: number;
         totalChunks: number;
         senderName: string;
+        senderUsername: string;
+        deviceId: string;
         deviceName: string;
+        sha256Expected: string;
+        startedAt: number;
+        lastUiEmitAt: number;
       }
     >
   >(new Map());
@@ -430,7 +438,8 @@ export const TrustDropProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   const refreshAll = useCallback(
     async (manual = false) => {
-      if (!auth) return;
+      const currentAuth = activeSessionRef.current;
+      if (!currentAuth || !auth) return;
       if (manual) setIsRefreshing(true);
       try {
         const [me, contactList, groupList, histList, notifList, recStatus, health] = await Promise.all([
@@ -442,7 +451,7 @@ export const TrustDropProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           withValidToken((s) => TrustDropApi.getRecoveryStatus(s.serverUrl, s.token, s.backupServerUrl)).catch(
             () => ({ hasRecoveryKey: false, passkeyCount: 0, googleEmail: null }),
           ),
-          TrustDropApi.checkHealth(auth.serverUrl).catch(() => ({ ok: false, fcmConfigured: false })),
+          TrustDropApi.checkHealth(currentAuth.serverUrl).catch(() => ({ ok: false, fcmConfigured: false })),
         ]);
         setDevices(me.devices);
         setContacts(contactList);
@@ -453,12 +462,21 @@ export const TrustDropProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         setFcmActiveOnServer(health.fcmConfigured);
         setAuth((prev) => {
           if (!prev) return prev;
+          const nextGoogleEmail = recStatus.googleEmail ?? prev.linkedGoogleEmail;
+          if (
+            prev.username === me.user.username &&
+            prev.displayName === me.user.displayName &&
+            prev.inviteCode === me.user.inviteCode &&
+            prev.linkedGoogleEmail === nextGoogleEmail
+          ) {
+            return prev;
+          }
           const next = {
             ...prev,
             username: me.user.username,
             displayName: me.user.displayName,
             inviteCode: me.user.inviteCode,
-            linkedGoogleEmail: recStatus.googleEmail ?? prev.linkedGoogleEmail,
+            linkedGoogleEmail: nextGoogleEmail,
           };
           localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
           return next;
@@ -470,8 +488,10 @@ export const TrustDropProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         if (manual) setIsRefreshing(false);
       }
     },
-    [auth, withValidToken, showToast],
+    [Boolean(auth), withValidToken, showToast],
   );
+  const refreshAllRef = useRef(refreshAll);
+  refreshAllRef.current = refreshAll;
 
   const upsertActiveTransfer = useCallback((item: ActiveTransfer) => {
     setActiveTransfers((prev) => {
@@ -517,7 +537,7 @@ export const TrustDropProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         totalBytes: req.fileSizeBytes,
         transferredBytes: 0,
         progress: 0,
-        speedLabel: '0 B/s',
+        speedLabel: 'Connecting...',
         etaLabel: '—',
         direction: 'RECEIVING',
         peerName: req.senderName,
@@ -528,6 +548,7 @@ export const TrustDropProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         state: 'TRANSFERRING',
         sha256Preview: req.sha256Expected.slice(0, 18),
       });
+      setTransferViewTrigger((n) => n + 1);
 
       const iceServers = await withValidToken((s) =>
         TrustDropApi.getIceServers(s.serverUrl, s.token, s.backupServerUrl),
@@ -605,6 +626,8 @@ export const TrustDropProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       refreshAll,
     ],
   );
+  const startReceivingWebRtcRef = useRef(startReceivingWebRtc);
+  startReceivingWebRtcRef.current = startReceivingWebRtc;
 
   // WebSocket signaling & 15s sync
   useEffect(() => {
@@ -659,7 +682,7 @@ export const TrustDropProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         const payload = (msg.payload || {}) as Record<string, unknown>;
 
         if (type === 'presence:update' || type === 'contacts:updated' || type === 'groups:updated' || type === 'profile:updated') {
-          refreshAll();
+          refreshAllRef.current();
           return;
         }
         if (type === 'device:revoked') {
@@ -693,8 +716,11 @@ export const TrustDropProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             (contact?.permission === 'ALWAYS_ACCEPT') ||
             Boolean(msg.autoAcceptHint);
 
+          pendingOffersRef.current.set(transferId, req);
+
           if (shouldAutoAccept) {
-            startReceivingWebRtc(req);
+            showToast(`Receiving ${req.fileName} from ${req.senderName}`);
+            startReceivingWebRtcRef.current(req);
           } else {
             setIncomingRequests((prev) => [req, ...prev.filter((r) => r.requestId !== req.requestId)]);
             if (settingsRef.current.notificationsEnabled && typeof Notification !== 'undefined' && Notification.permission === 'granted') {
@@ -766,34 +792,84 @@ export const TrustDropProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           if (!rx) {
             const active = activeSessionRef.current;
             if (!active) return;
+            // Cancel any pending WebRTC handshake since sender switched to WS relay
+            const pendingRtc = rtcSessionsRef.current.get(transferId);
+            if (pendingRtc) {
+              pendingRtc.close();
+              rtcSessionsRef.current.delete(transferId);
+            }
+            const offer = pendingOffersRef.current.get(transferId);
+            const fileName = String(payload.fileName || offer?.fileName || `drop_${transferId}.bin`);
+            const totalBytes = Number(payload.fileSizeBytes || offer?.fileSizeBytes || 0);
+            const senderName = offer?.senderName || 'Peer';
+            const senderUsername = offer?.senderUsername || '';
+            const deviceName = offer?.senderDeviceName || fromDeviceId;
             rx = {
-              fileName: String(payload.fileName || `drop_${transferId}.bin`),
-              totalBytes: Number(payload.fileSizeBytes || 0),
+              fileName,
+              totalBytes,
               chunks: new Map(),
               receivedBytes: 0,
               totalChunks: Number(payload.totalChunks || 1),
-              senderName: 'Peer',
-              deviceName: fromDeviceId,
+              senderName,
+              senderUsername,
+              deviceId: fromDeviceId,
+              deviceName,
+              sha256Expected: offer?.sha256Expected || '',
+              startedAt: Date.now(),
+              lastUiEmitAt: 0,
             };
             wsRelayRxRef.current.set(transferId, rx);
+            upsertActiveTransfer({
+              transferId,
+              fileName,
+              fileSizeLabel: formatBytes(totalBytes),
+              totalBytes,
+              transferredBytes: 0,
+              progress: 0,
+              speedLabel: 'Relay',
+              etaLabel: '—',
+              direction: 'RECEIVING',
+              peerName: senderName,
+              peerUsername: senderUsername,
+              deviceId: fromDeviceId,
+              deviceName,
+              path: 'TURN_RELAY',
+              state: 'TRANSFERRING',
+              sha256Preview: (offer?.sha256Expected || '').slice(0, 18),
+            });
           }
           const idx = Number(payload.index || 0);
           const bytes = base64ToBytes(String(payload.dataB64 || ''));
-          rx.chunks.set(idx, bytes);
-          rx.receivedBytes += bytes.length;
+          if (!rx.chunks.has(idx)) {
+            rx.chunks.set(idx, bytes);
+            rx.receivedBytes += bytes.length;
+          }
           rx.totalChunks = Number(payload.totalChunks || rx.totalChunks);
-          updateActiveProgress(transferId, {
-            transferredBytes: rx.receivedBytes,
-            progress: rx.totalChunks > 0 ? rx.chunks.size / rx.totalChunks : 0,
-            path: 'TURN_RELAY',
-          });
+          const nowMs = Date.now();
+          if (nowMs - rx.lastUiEmitAt >= 80 || rx.chunks.size >= rx.totalChunks) {
+            rx.lastUiEmitAt = nowMs;
+            const elapsedSec = Math.max(0.25, (nowMs - rx.startedAt) / 1000);
+            const speed = rx.receivedBytes / elapsedSec;
+            const totalKnown = rx.totalBytes > 0 ? rx.totalBytes : rx.receivedBytes;
+            const progress = rx.totalChunks > 0 ? Math.min(1, rx.chunks.size / rx.totalChunks) : 0;
+            updateActiveProgress(transferId, {
+              transferredBytes: rx.receivedBytes,
+              progress,
+              speedLabel: formatSpeed(speed),
+              etaLabel: formatEta(Math.max(0, totalKnown - rx.receivedBytes), speed),
+              path: 'TURN_RELAY',
+              state: 'TRANSFERRING',
+            });
+          }
           sendSignaling('transfer:chunk-ack', fromDeviceId, transferId, { index: idx });
           return;
         }
         if (type === 'transfer:complete') {
+          pendingOffersRef.current.delete(transferId);
           const rx = wsRelayRxRef.current.get(transferId);
           if (rx) {
             wsRelayRxRef.current.delete(transferId);
+            updateActiveProgress(transferId, { state: 'VERIFYING', progress: 1 });
             const ordered: BlobPart[] = [];
             const hasher = await createSHA256();
             hasher.init();
@@ -804,24 +880,47 @@ export const TrustDropProvider: React.FC<{ children: React.ReactNode }> = ({ chi
                 ordered.push(part as unknown as BlobPart);
               }
             }
+            const shaHex = `sha256:${hasher.digest('hex')}`;
+            const expectedClean = String(payload.sha256Hash || rx.sha256Expected || '').trim().toLowerCase();
+            const verified =
+              !settingsRef.current.autoVerifySha256 ||
+              !expectedClean.startsWith('sha256:') ||
+              shaHex === expectedClean;
             const finalName = String(payload.fileName || rx.fileName);
-            const blob = new Blob(ordered);
-            const url = URL.createObjectURL(blob);
-            const a = document.createElement('a');
-            a.href = url;
-            a.download = finalName;
-            document.body.appendChild(a);
-            a.click();
-            a.remove();
-            setTimeout(() => URL.revokeObjectURL(url), 10_000);
-            updateActiveProgress(transferId, { state: 'COMPLETED', progress: 1 });
+            if (verified) {
+              const blob = new Blob(ordered);
+              const url = URL.createObjectURL(blob);
+              const a = document.createElement('a');
+              a.href = url;
+              a.download = finalName;
+              document.body.appendChild(a);
+              a.click();
+              a.remove();
+              setTimeout(() => URL.revokeObjectURL(url), 10_000);
+            }
+            updateActiveProgress(transferId, {
+              state: verified ? 'COMPLETED' : 'FAILED',
+              progress: verified ? 1 : undefined,
+            });
             removeActiveTransferDelayed(transferId);
-            showToast(`Received ${finalName}`);
-            refreshAll();
+            showToast(verified ? `Received ${finalName} · SHA-256 verified` : `Checksum mismatch for ${finalName}`);
+            if (verified && settingsRef.current.notificationsEnabled && typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+              new Notification('Transfer Received', { body: `${finalName} saved` });
+            }
+            refreshAllRef.current();
           }
           return;
         }
+        if (type === 'transfer:pause' || type === 'transfer:resume') {
+          const paused = type === 'transfer:pause';
+          const ctrl = transferControlRef.current.get(transferId);
+          if (ctrl) ctrl.paused = paused;
+          updateActiveProgress(transferId, { state: paused ? 'PAUSED' : 'TRANSFERRING' });
+          return;
+        }
         if (type === 'transfer:cancel') {
+          pendingOffersRef.current.delete(transferId);
+          wsRelayRxRef.current.delete(transferId);
           const ctrl = transferControlRef.current.get(transferId);
           if (ctrl) ctrl.cancelled = true;
           updateActiveProgress(transferId, { state: 'CANCELLED' });
@@ -837,15 +936,15 @@ export const TrustDropProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       if (pingTimer) window.clearInterval(pingTimer);
       wsRef.current?.close();
     };
-  }, [activeSession?.token, activeSession?.serverUrl, refreshAll, showToast, startReceivingWebRtc, sendSignaling, updateActiveProgress, removeActiveTransferDelayed]);
+  }, [activeSession?.token, activeSession?.serverUrl]);
 
   // 15s concurrent server sync while signed in
   useEffect(() => {
-    if (!auth) return;
-    refreshAll();
-    const timer = window.setInterval(() => refreshAll(), 15_000);
+    if (!auth?.deviceId) return;
+    refreshAllRef.current();
+    const timer = window.setInterval(() => refreshAllRef.current(), 15_000);
     return () => window.clearInterval(timer);
-  }, [auth?.deviceId, refreshAll]);
+  }, [auth?.deviceId]);
 
   const suggestUsername = useCallback(async () => {
     const base = activeSessionRef.current?.serverUrl || DEFAULT_BACKEND_URL;
@@ -1298,6 +1397,7 @@ export const TrustDropProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           state: 'TRANSFERRING',
           sha256Preview: 'Computing...',
         });
+        setTransferViewTrigger((n) => n + 1);
 
         const sha256Expected = await computeFileSha256(file);
         updateActiveProgress(transferId, { sha256Preview: sha256Expected.slice(0, 18) });
@@ -1537,6 +1637,13 @@ export const TrustDropProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   const cancelTransfer = useCallback(
     (transferId: string) => {
+      pendingOffersRef.current.delete(transferId);
+      wsRelayRxRef.current.delete(transferId);
+      const rtc = rtcSessionsRef.current.get(transferId);
+      if (rtc) {
+        rtc.close();
+        rtcSessionsRef.current.delete(transferId);
+      }
       const ctrl = transferControlRef.current.get(transferId);
       if (ctrl) {
         ctrl.cancelled = true;
@@ -1594,6 +1701,7 @@ export const TrustDropProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     recoveryStatus,
     quickSession,
     deviceLinkInfo,
+    transferViewTrigger,
     showToast,
     updateSettings,
     setServerUrls,

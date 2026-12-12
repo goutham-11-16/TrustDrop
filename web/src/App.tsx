@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowLeftRight,
   Bell,
@@ -40,6 +40,7 @@ const MainShell: React.FC = () => {
     wsConnected,
     notifications,
     activeTransfers,
+    transferViewTrigger,
     toast,
   } = useTrustDrop();
 
@@ -51,6 +52,12 @@ const MainShell: React.FC = () => {
     initialQuickParam ? 'send' : null,
   );
   const [sendTarget, setSendTarget] = useState<SendTarget | null>(null);
+
+  useEffect(() => {
+    if (isSignedIn && transferViewTrigger > 0) {
+      setTab('transfers');
+    }
+  }, [isSignedIn, transferViewTrigger]);
 
   const unreadNotifs = notifications.filter((n) => n.unread).length;
 
@@ -278,6 +285,33 @@ const MainShell: React.FC = () => {
         onClose={() => setSendTarget(null)}
         onSent={() => setTab('transfers')}
       />
+      {activeTransfers.length > 0 && tab !== 'transfers' && (
+        <button
+          type="button"
+          className="td-glass-nav"
+          onClick={() => setTab('transfers')}
+          style={{
+            position: 'fixed',
+            bottom: 76,
+            right: 20,
+            zIndex: 45,
+            padding: '10px 16px',
+            borderRadius: 999,
+            border: '1px solid rgba(123, 144, 194, 0.55)',
+            color: 'var(--td-text)',
+            display: 'flex',
+            alignItems: 'center',
+            gap: 8,
+            fontSize: 13,
+            fontWeight: 700,
+            cursor: 'pointer',
+          }}
+        >
+          <ArrowLeftRight size={15} color="#22C55E" />
+          {activeTransfers[0].direction === 'RECEIVING' ? 'Receiving' : 'Sending'}{' '}
+          {activeTransfers[0].fileName} · {Math.round(activeTransfers[0].progress * 100)}%
+        </button>
+      )}
       <IncomingTransferModal />
       <DeletionCancelledModal />
       {toast && <ToastPill message={toast} />}
