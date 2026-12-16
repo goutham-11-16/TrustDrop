@@ -2,8 +2,12 @@ package com.trustdrop.app.transfer
 
 import com.trustdrop.app.data.TransferPath
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.BufferedInputStream
@@ -15,6 +19,10 @@ import java.io.File
 import java.io.FileInputStream
 import java.net.Socket
 import java.nio.ByteBuffer
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 interface DriveChannel : Closeable {
     val path: TransferPath
@@ -24,6 +32,7 @@ interface DriveChannel : Closeable {
     suspend fun send(frame: DriveFrame): Boolean
     suspend fun receive(timeoutMs: Long): DriveFrame?
     suspend fun awaitWritable(highWaterBytes: Long)
+    fun bufferedAmountBytes(): Long = 0L
 }
 
 /**
@@ -130,67 +139,164 @@ object DriveSessionDriver {
                 ?: return DriveSendOutcome.Failed("Incompatible resume bitmap from receiver")
         }
         val missingIndices = resumeBitmap.missingIndices()
-        var doneBytes = resumeBitmap.completedBytes(fileSize, chunkSize)
-        if (doneBytes > 0L) {
-            onProgress(doneBytes, fileSize)
+        val initialDoneBytes = resumeBitmap.completedBytes(fileSize, chunkSize)
+        if (initialDoneBytes > 0L) {
+            onProgress(initialDoneBytes, fileSize)
         }
 
-        val streamError = withContext(Dispatchers.IO) {
-            runCatching {
-                streamMissingChunks(
-                    channel = channel,
-                    sourceFile = sourceFile,
-                    txId = txId,
-                    fileSize = fileSize,
-                    chunkSize = chunkSize,
-                    missingIndices = missingIndices,
-                    initialDoneBytes = doneBytes,
-                    isPaused = isPaused,
-                    isCancelled = isCancelled,
-                    onBytesSent = { updatedDone ->
-                        doneBytes = updatedDone
-                        onProgress(updatedDone, fileSize)
-                    },
-                )
-            }.getOrElse { err ->
-                if (err is CancellationException) throw err
-                err.message ?: "Failed reading $fileName"
+        val peerSupportsFrameAck = AtomicBoolean(false)
+        val sentBytes = AtomicLong(initialDoneBytes)
+        val ackedBytes = AtomicLong(initialDoneBytes)
+        val ackedMissingChunks = AtomicInteger(0)
+        val lastReportedBytes = AtomicLong(initialDoneBytes)
+        val lastPeerActivityMs = AtomicLong(System.currentTimeMillis())
+        val remotePaused = AtomicBoolean(false)
+        val remoteCancelReason = AtomicReference<String?>(null)
+        val finalReply = CompletableDeferred<DriveFrame>()
+        val ackStateLock = Any()
+        var missingAckCursor = 0
+        val windowWakeup = AtomicReference<CompletableDeferred<Unit>?>(null)
+        var lastAckProgressEmitMs = 0L
+
+        return coroutineScope {
+            val readerJob = launch(Dispatchers.IO) {
+                while (isActive && !isCancelled() && !finalReply.isCompleted) {
+                    val callStart = System.currentTimeMillis()
+                    val frame = channel.receive(1_000L)
+                    if (frame == null) {
+                        if (System.currentTimeMillis() - callStart < 50L) {
+                            delay(50L)
+                        }
+                        continue
+                    }
+                    if (frame.transferId != txId) continue
+                    lastPeerActivityMs.set(System.currentTimeMillis())
+                    when (frame) {
+                        is DriveFrame.FrameAck -> {
+                            var newAckedBytes: Long
+                            synchronized(ackStateLock) {
+                                peerSupportsFrameAck.set(true)
+                                newAckedBytes = ackedBytes.get()
+                                var newAckedCount = ackedMissingChunks.get()
+                                while (missingAckCursor < missingIndices.size &&
+                                    missingIndices[missingAckCursor] <= frame.highestChunkIndex
+                                ) {
+                                    val ackedIdx = missingIndices[missingAckCursor]
+                                    val chunkLen = DriveChunker.chunkRange(ackedIdx, fileSize, chunkSize).length.toLong()
+                                    newAckedBytes = (newAckedBytes + chunkLen).coerceAtMost(fileSize)
+                                    newAckedCount += 1
+                                    missingAckCursor += 1
+                                }
+                                ackedBytes.set(newAckedBytes)
+                                ackedMissingChunks.set(newAckedCount)
+                                windowWakeup.get()?.complete(Unit)
+                            }
+                            val now = System.currentTimeMillis()
+                            if (newAckedBytes > lastReportedBytes.get() &&
+                                (now - lastAckProgressEmitMs >= 80L || newAckedBytes >= fileSize)
+                            ) {
+                                lastAckProgressEmitMs = now
+                                lastReportedBytes.set(newAckedBytes)
+                                onProgress(newAckedBytes, fileSize)
+                            }
+                        }
+                        is DriveFrame.Pause -> {
+                            remotePaused.set(frame.paused)
+                            windowWakeup.get()?.complete(Unit)
+                            onRemotePaused(frame.paused)
+                        }
+                        is DriveFrame.Cancel -> {
+                            remoteCancelReason.compareAndSet(
+                                null,
+                                frame.reason.ifBlank { "Transfer rejected by receiver" },
+                            )
+                            finalReply.complete(frame)
+                            windowWakeup.get()?.complete(Unit)
+                            break
+                        }
+                        is DriveFrame.Ack -> {
+                            finalReply.complete(frame)
+                            windowWakeup.get()?.complete(Unit)
+                            break
+                        }
+                        else -> Unit
+                    }
+                }
+            }
+
+            try {
+                val streamError = withContext(Dispatchers.IO) {
+                    runCatching {
+                        streamMissingChunks(
+                            channel = channel,
+                            sourceFile = sourceFile,
+                            txId = txId,
+                            fileSize = fileSize,
+                            chunkSize = chunkSize,
+                            missingIndices = missingIndices,
+                            initialDoneBytes = initialDoneBytes,
+                            peerSupportsFrameAck = peerSupportsFrameAck,
+                            sentBytes = sentBytes,
+                            ackedBytes = ackedBytes,
+                            ackedMissingChunks = ackedMissingChunks,
+                            lastReportedBytes = lastReportedBytes,
+                            lastPeerActivityMs = lastPeerActivityMs,
+                            remotePaused = remotePaused,
+                            remoteCancelReason = remoteCancelReason,
+                            finalReply = finalReply,
+                            armWakeup = { w -> windowWakeup.set(w) },
+                            clearWakeup = { w -> windowWakeup.compareAndSet(w, null) },
+                            isPaused = isPaused,
+                            isCancelled = isCancelled,
+                            onProgress = onProgress,
+                        )
+                    }.getOrElse { err ->
+                        if (err is CancellationException) throw err
+                        err.message ?: "Failed reading $fileName"
+                    }
+                }
+
+                if (streamError == "CANCELLED") {
+                    channel.send(DriveFrame.Cancel(txId, "Cancelled by sender"))
+                    return@coroutineScope DriveSendOutcome.Cancelled
+                }
+                if (streamError != null) {
+                    return@coroutineScope DriveSendOutcome.Failed(streamError)
+                }
+
+                if (!channel.send(DriveFrame.Complete(txId))) {
+                    return@coroutineScope DriveSendOutcome.Failed("Connection dropped before completion confirmation")
+                }
+
+                val deadline = System.currentTimeMillis() + DriveConstants.PEER_SILENCE_TIMEOUT_MS
+                while (System.currentTimeMillis() < deadline) {
+                    if (isCancelled()) return@coroutineScope DriveSendOutcome.Cancelled
+                    val frame = withTimeoutOrNull(250L) { finalReply.await() } ?: continue
+                    when (frame) {
+                        is DriveFrame.Ack -> {
+                            if (fileSize > lastReportedBytes.get()) {
+                                lastReportedBytes.set(fileSize)
+                                onProgress(fileSize, fileSize)
+                            }
+                            return@coroutineScope DriveSendOutcome.Completed(
+                                path = channel.path,
+                                sha256Verified = frame.sha256Verified,
+                                bytesTransferred = fileSize,
+                            )
+                        }
+                        is DriveFrame.Cancel -> {
+                            return@coroutineScope DriveSendOutcome.Failed(
+                                frame.reason.ifBlank { "Transfer aborted by receiver" },
+                            )
+                        }
+                        else -> Unit
+                    }
+                }
+                DriveSendOutcome.Failed("Receiver did not confirm SHA-256 completion in time")
+            } finally {
+                readerJob.cancel()
             }
         }
-
-        if (streamError == "CANCELLED") {
-            channel.send(DriveFrame.Cancel(txId, "Cancelled by sender"))
-            return DriveSendOutcome.Cancelled
-        }
-        if (streamError != null) {
-            return DriveSendOutcome.Failed(streamError)
-        }
-
-        if (!channel.send(DriveFrame.Complete(txId))) {
-            return DriveSendOutcome.Failed("Connection dropped before completion confirmation")
-        }
-
-        val deadline = System.currentTimeMillis() + DriveConstants.PEER_SILENCE_TIMEOUT_MS
-        while (System.currentTimeMillis() < deadline) {
-            if (isCancelled()) return DriveSendOutcome.Cancelled
-            val frame = channel.receive(10_000L) ?: continue
-            if (frame.transferId != txId) continue
-            when (frame) {
-                is DriveFrame.Ack -> {
-                    return DriveSendOutcome.Completed(
-                        path = channel.path,
-                        sha256Verified = frame.sha256Verified,
-                        bytesTransferred = fileSize,
-                    )
-                }
-                is DriveFrame.Cancel -> {
-                    return DriveSendOutcome.Failed(frame.reason.ifBlank { "Transfer aborted by receiver" })
-                }
-                is DriveFrame.Pause -> onRemotePaused(frame.paused)
-                else -> Unit
-            }
-        }
-        return DriveSendOutcome.Failed("Receiver did not confirm SHA-256 completion in time")
     }
 
     private suspend fun waitForControlFrame(
@@ -218,19 +324,45 @@ object DriveSessionDriver {
         chunkSize: Int,
         missingIndices: IntArray,
         initialDoneBytes: Long,
+        peerSupportsFrameAck: AtomicBoolean,
+        sentBytes: AtomicLong,
+        ackedBytes: AtomicLong,
+        ackedMissingChunks: AtomicInteger,
+        lastReportedBytes: AtomicLong,
+        lastPeerActivityMs: AtomicLong,
+        remotePaused: AtomicBoolean,
+        remoteCancelReason: AtomicReference<String?>,
+        finalReply: CompletableDeferred<DriveFrame>,
+        armWakeup: (CompletableDeferred<Unit>) -> Unit,
+        clearWakeup: (CompletableDeferred<Unit>) -> Unit,
         isPaused: () -> Boolean,
         isCancelled: () -> Boolean,
-        onBytesSent: suspend (Long) -> Unit,
+        onProgress: suspend (Long, Long) -> Unit,
     ): String? {
         if (fileSize <= 0L || missingIndices.isEmpty()) return null
         if (!sourceFile.exists() || !sourceFile.canRead()) {
             return "Unable to read source file: ${sourceFile.absolutePath}"
         }
-        var sentSoFar = initialDoneBytes
-        var lastUiUpdateMs = 0L
+        var lastFallbackUiUpdateMs = 0L
         var pausedSent = false
+        var sentChunksStarted = 0
         val maxSlice = channel.maxSliceBytes
         val sliceBuffer = ByteArray(maxSlice)
+        val fallbackHighWater = minOf(channel.highWaterMarkBytes, DriveConstants.MAX_IN_FLIGHT_BYTES)
+
+        fun isWindowBlocked(subOffset: Int): Boolean {
+            if (!peerSupportsFrameAck.get()) return false
+            val inFlightBytes = (sentBytes.get() - ackedBytes.get()).coerceAtLeast(0L)
+            val inFlightChunks = (sentChunksStarted - ackedMissingChunks.get()).coerceAtLeast(0)
+            val chunkLimitReached = subOffset == 0 && inFlightChunks >= DriveConstants.MAX_IN_FLIGHT_CHUNKS
+            val byteLimitReached = if (chunkSize.toLong() <= DriveConstants.MAX_IN_FLIGHT_BYTES) {
+                inFlightBytes >= DriveConstants.MAX_IN_FLIGHT_BYTES
+            } else {
+                // For >= 10 GiB files (4 MiB chunks), gate on >= 1 whole chunk at chunk boundaries
+                subOffset == 0 && inFlightChunks >= 1
+            }
+            return chunkLimitReached || byteLimitReached
+        }
 
         FileInputStream(sourceFile).use { fis ->
             val fc = fis.channel
@@ -240,13 +372,27 @@ object DriveSessionDriver {
                 while (subOffset < range.length) {
                     while (true) {
                         if (isCancelled()) return "CANCELLED"
+                        remoteCancelReason.get()?.let { return it }
                         val paused = isPaused()
                         if (paused != pausedSent) {
                             pausedSent = paused
                             channel.send(DriveFrame.Pause(txId, paused))
                         }
-                        if (!paused) break
-                        delay(120L)
+                        if (paused || remotePaused.get()) {
+                            lastPeerActivityMs.set(System.currentTimeMillis())
+                            delay(120L)
+                            continue
+                        }
+                        if (!isWindowBlocked(subOffset)) break
+                        if (System.currentTimeMillis() - lastPeerActivityMs.get() >= DriveConstants.PEER_SILENCE_TIMEOUT_MS) {
+                            return "Receiver stopped acknowledging chunks in time"
+                        }
+                        val waiter = CompletableDeferred<Unit>()
+                        armWakeup(waiter)
+                        if (isWindowBlocked(subOffset) && !finalReply.isCompleted && !isCancelled()) {
+                            withTimeoutOrNull(120L) { waiter.await() }
+                        }
+                        clearWakeup(waiter)
                     }
 
                     val sliceLen = minOf(maxSlice, range.length - subOffset)
@@ -261,7 +407,10 @@ object DriveSessionDriver {
                         return "Unexpected EOF reading file chunk $chunkIdx"
                     }
 
-                    channel.awaitWritable(channel.highWaterMarkBytes)
+                    channel.awaitWritable(fallbackHighWater)
+                    if (subOffset == 0) {
+                        sentChunksStarted += 1
+                    }
                     val dataCopy = sliceBuffer.copyOf(sliceLen)
                     val ok = channel.send(
                         DriveFrame.Chunk(
@@ -275,11 +424,19 @@ object DriveSessionDriver {
                     if (!ok) return "P2P channel closed mid-transfer"
 
                     subOffset += sliceLen
-                    sentSoFar += sliceLen
-                    val now = System.currentTimeMillis()
-                    if (now - lastUiUpdateMs >= 80L || sentSoFar >= fileSize) {
-                        lastUiUpdateMs = now
-                        onBytesSent(sentSoFar)
+                    val sentNow = sentBytes.addAndGet(sliceLen.toLong())
+                    // Fallback progress only when legacy peer has not sent any FRAME_ACK past the initial 1 MiB window
+                    if (!peerSupportsFrameAck.get() && (sentNow - initialDoneBytes) > DriveConstants.MAX_IN_FLIGHT_BYTES) {
+                        val now = System.currentTimeMillis()
+                        if (now - lastFallbackUiUpdateMs >= 80L || sentNow >= fileSize) {
+                            lastFallbackUiUpdateMs = now
+                            val drained = (sentNow - channel.bufferedAmountBytes())
+                                .coerceIn(lastReportedBytes.get(), fileSize)
+                            if (drained > lastReportedBytes.get()) {
+                                lastReportedBytes.set(drained)
+                                onProgress(drained, fileSize)
+                            }
+                        }
                     }
                 }
             }
@@ -329,6 +486,9 @@ object DriveSessionDriver {
 
         var lastActivityMs = System.currentTimeMillis()
         var lastUiUpdateMs = 0L
+        var chunksSinceAck = 0
+        var bytesSinceAck = 0L
+        var lastAckedContiguousIdx = storage.bitmap.highestContiguousIndex()
 
         while (true) {
             if (isCancelled()) {
@@ -349,18 +509,32 @@ object DriveSessionDriver {
 
             when (frame) {
                 is DriveFrame.Chunk -> {
-                    val doneBytes = withContext(Dispatchers.IO) {
-                        storage.writeChunkSlice(
+                    val writeRes = withContext(Dispatchers.IO) {
+                        storage.writeChunkSliceWithStatus(
                             index = frame.index,
                             subOffset = frame.subOffset,
                             chunkTotalLen = frame.chunkTotalLength,
                             data = frame.data,
                         )
                     }
+                    if (writeRes.chunkCompleted) {
+                        chunksSinceAck += 1
+                        bytesSinceAck += frame.chunkTotalLength.toLong()
+                    }
+                    val doneBytes = writeRes.completedBytes
                     val now = System.currentTimeMillis()
                     if (now - lastUiUpdateMs >= 80L || doneBytes >= storage.totalBytes) {
                         lastUiUpdateMs = now
                         onProgress(doneBytes, storage.totalBytes)
+                    }
+                    val ackThresholdMet = chunksSinceAck >= DriveConstants.ACK_INTERVAL_CHUNKS ||
+                        bytesSinceAck >= DriveConstants.ACK_INTERVAL_BYTES ||
+                        writeRes.allCompleted
+                    if (ackThresholdMet && writeRes.highestContiguousChunk > lastAckedContiguousIdx) {
+                        lastAckedContiguousIdx = writeRes.highestContiguousChunk
+                        chunksSinceAck = 0
+                        bytesSinceAck = 0L
+                        channel.send(DriveFrame.FrameAck(txId, writeRes.highestContiguousChunk))
                     }
                 }
                 is DriveFrame.Pause -> onRemotePaused(frame.paused)

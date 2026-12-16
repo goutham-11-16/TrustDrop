@@ -18,6 +18,10 @@ import kotlin.math.min
 object DriveConstants {
     const val PEER_SILENCE_TIMEOUT_MS: Long = 60_000L
     const val DEFAULT_HIGH_WATER_BYTES: Long = 4L * 1024L * 1024L
+    const val MAX_IN_FLIGHT_BYTES: Long = 1024L * 1024L // 1 MiB end-to-end sliding window
+    const val MAX_IN_FLIGHT_CHUNKS: Int = 16 // Max 8-16 un-ACKed chunks in flight
+    const val ACK_INTERVAL_CHUNKS: Int = 4
+    const val ACK_INTERVAL_BYTES: Long = 256L * 1024L
     const val LAN_MAX_SLICE_BYTES: Int = 256 * 1024
     const val WEBRTC_MAX_SLICE_BYTES: Int = 32 * 1024
     const val MAX_WIRE_FRAME_BYTES: Int = 2 * 1024 * 1024
@@ -68,10 +72,19 @@ class ChunkBitmap private constructor(
     private val bits: ByteArray,
 ) {
     private var setBits: Int = 0
+    private var highestContiguous: Int = -1
 
     init {
+        var contiguousBroken = false
         for (i in 0 until size) {
-            if (getInternal(i)) setBits++
+            if (getInternal(i)) {
+                setBits++
+                if (!contiguousBroken) {
+                    highestContiguous = i
+                }
+            } else {
+                contiguousBroken = true
+            }
         }
     }
 
@@ -99,11 +112,21 @@ class ChunkBitmap private constructor(
         return if ((cur and mask) == 0) {
             bits[byteIdx] = (cur or mask).toByte()
             setBits++
+            if (index == highestContiguous + 1) {
+                var curIdx = index
+                while (curIdx < size && getInternal(curIdx)) {
+                    highestContiguous = curIdx
+                    curIdx++
+                }
+            }
             true
         } else {
             false
         }
     }
+
+    @Synchronized
+    fun highestContiguousIndex(): Int = highestContiguous
 
     @Synchronized
     fun count(): Int = setBits
@@ -193,6 +216,11 @@ sealed interface DriveFrame {
         override val transferId: String,
         val paused: Boolean,
     ) : DriveFrame
+
+    data class FrameAck(
+        override val transferId: String,
+        val highestChunkIndex: Int,
+    ) : DriveFrame
 }
 
 object DriveWireCodec {
@@ -203,6 +231,7 @@ object DriveWireCodec {
     private const val TYPE_ACK: Byte = 0x05
     private const val TYPE_CANCEL: Byte = 0x06
     private const val TYPE_PAUSE: Byte = 0x07
+    private const val TYPE_FRAME_ACK: Byte = 0x08
 
     fun encode(frame: DriveFrame): ByteArray {
         val baos = ByteArrayOutputStream(256)
@@ -250,6 +279,11 @@ object DriveWireCodec {
                 dos.writeByte(TYPE_PAUSE.toInt())
                 writeStr(dos, frame.transferId)
                 dos.writeBoolean(frame.paused)
+            }
+            is DriveFrame.FrameAck -> {
+                dos.writeByte(TYPE_FRAME_ACK.toInt())
+                writeStr(dos, frame.transferId)
+                dos.writeInt(frame.highestChunkIndex)
             }
         }
         dos.flush()
@@ -304,6 +338,11 @@ object DriveWireCodec {
                     val txId = readStr(dis)
                     val paused = dis.readBoolean()
                     DriveFrame.Pause(txId, paused)
+                }
+                TYPE_FRAME_ACK -> {
+                    val txId = readStr(dis)
+                    val highestChunk = dis.readInt()
+                    DriveFrame.FrameAck(txId, highestChunk)
                 }
                 else -> null
             }
@@ -464,8 +503,31 @@ class DriveResumeStorage(
         }
     }
 
+    data class SliceWriteResult(
+        val completedBytes: Long,
+        val chunkCompleted: Boolean,
+        val highestContiguousChunk: Int,
+        val allCompleted: Boolean,
+    )
+
     fun writeChunkSlice(index: Int, subOffset: Int, chunkTotalLen: Int, data: ByteArray): Long {
-        if (totalBytes == 0L) return 0L
+        return writeChunkSliceWithStatus(index, subOffset, chunkTotalLen, data).completedBytes
+    }
+
+    fun writeChunkSliceWithStatus(
+        index: Int,
+        subOffset: Int,
+        chunkTotalLen: Int,
+        data: ByteArray,
+    ): SliceWriteResult {
+        if (totalBytes == 0L) {
+            return SliceWriteResult(
+                completedBytes = 0L,
+                chunkCompleted = false,
+                highestContiguousChunk = -1,
+                allCompleted = true,
+            )
+        }
         require(index in 0 until totalChunks) { "Chunk $index out of range 0..<$totalChunks" }
         val expectedRange = DriveChunker.chunkRange(index, totalBytes, chunkSize)
         require(chunkTotalLen == expectedRange.length) {
@@ -476,7 +538,14 @@ class DriveResumeStorage(
         }
 
         synchronized(writeLock) {
-            if (bitmap.get(index)) return bitmap.completedBytes(totalBytes, chunkSize)
+            if (bitmap.get(index)) {
+                return SliceWriteResult(
+                    completedBytes = bitmap.completedBytes(totalBytes, chunkSize),
+                    chunkCompleted = false,
+                    highestContiguousChunk = bitmap.highestContiguousIndex(),
+                    allCompleted = bitmap.allSet(),
+                )
+            }
             val handle = raf ?: RandomAccessFile(partFile, "rw").also {
                 if (totalBytes > 0L && it.length() == 0L) {
                     runCatching { it.setLength(totalBytes) }
@@ -486,15 +555,21 @@ class DriveResumeStorage(
             handle.seek(expectedRange.offset + subOffset.toLong())
             handle.write(data)
             sliceCounters[index] += data.size
+            var newlyCompleted = false
             if (sliceCounters[index] >= expectedRange.length) {
-                bitmap.set(index)
+                newlyCompleted = bitmap.set(index)
                 writesSinceFlush += 1
-                if (writesSinceFlush >= 8 || bitmap.allSet()) {
+                if (writesSinceFlush >= 4 || bitmap.allSet()) {
                     persistBitmapLocked()
                     writesSinceFlush = 0
                 }
             }
-            return bitmap.completedBytes(totalBytes, chunkSize)
+            return SliceWriteResult(
+                completedBytes = bitmap.completedBytes(totalBytes, chunkSize),
+                chunkCompleted = newlyCompleted,
+                highestContiguousChunk = bitmap.highestContiguousIndex(),
+                allCompleted = bitmap.allSet(),
+            )
         }
     }
 

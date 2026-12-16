@@ -160,7 +160,14 @@ fun main(args: Array<String>) {
     application {
         val startMinimized = args.any { it == "--minimized" }
         val cliFiles = args.filter { !it.startsWith("--") }.map { File(it) }.filter { it.exists() }
-        val traySupported = remember { runCatching { SystemTray.isSupported() }.getOrDefault(false) }
+        val traySupported = remember {
+            runCatching {
+                SystemTray.isSupported() && run {
+                    SystemTray.getSystemTray()
+                    true
+                }
+            }.getOrDefault(false)
+        }
 
         val appScope = remember { CoroutineScope(SupervisorJob() + Dispatchers.Main) }
         val store = remember { TrustDropStore(scope = appScope) }
