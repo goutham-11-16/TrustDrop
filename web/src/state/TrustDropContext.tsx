@@ -21,6 +21,7 @@ import {
   UserProfile,
 } from '../types/trustdrop';
 import {
+  ApiError,
   DEFAULT_BACKEND_URL,
   DEFAULT_BACKUP_BACKEND_URL,
   TrustDropApi,
@@ -36,7 +37,7 @@ import {
   formatSpeed,
   getOrCreateDeviceKeyPair,
 } from '../lib/crypto';
-import { signInWithGoogleWeb } from '../lib/firebase';
+import { consumeGoogleRedirectResult, signInWithGoogleWeb } from '../lib/firebase';
 import {
   WebRtcSession,
   receiveFileOverWebRtc,
@@ -142,6 +143,26 @@ function b64UrlToArrayBuffer(b64u: string): ArrayBuffer {
   return copy;
 }
 
+function formatWebAuthnError(err: unknown, fallback: string): Error {
+  if (err instanceof Error) {
+    const name = err.name;
+    if (name === 'NotAllowedError') {
+      return new Error('Passkey prompt was cancelled or timed out');
+    }
+    if (name === 'SecurityError') {
+      return new Error('Passkeys require HTTPS or http://localhost (WebAuthn is blocked on plain HTTP IP addresses)');
+    }
+    if (name === 'InvalidStateError') {
+      return new Error('A passkey for this account is already registered on this authenticator');
+    }
+    if (name === 'AbortError') {
+      return new Error('Passkey request was aborted');
+    }
+    return err;
+  }
+  return new Error(String(err || fallback));
+}
+
 function arrayBufferToB64Url(buf: ArrayBuffer | null): string {
   if (!buf) return '';
   return bytesToBase64Export(new Uint8Array(buf))
@@ -177,6 +198,7 @@ interface ContextValue {
   recoveryStatus: RecoveryStatusInfo;
   quickSession: QuickDropSession | null;
   deviceLinkInfo: DeviceLinkStartInfo | null;
+  deviceLinkError: string | null;
   transferViewTrigger: number;
 
   showToast: (msg: string) => void;
@@ -269,6 +291,7 @@ export const TrustDropProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   });
   const [quickSession, setQuickSession] = useState<QuickDropSession | null>(null);
   const [deviceLinkInfo, setDeviceLinkInfo] = useState<DeviceLinkStartInfo | null>(null);
+  const [deviceLinkError, setDeviceLinkError] = useState<string | null>(null);
   const [transferViewTrigger, setTransferViewTrigger] = useState(0);
 
   const [systemDark, setSystemDark] = useState(
@@ -986,7 +1009,7 @@ export const TrustDropProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     async (deviceName?: string) => {
       setBusyAuth(true);
       try {
-        const g = await signInWithGoogleWeb();
+        const g = await signInWithGoogleWeb('signin');
         const idToken = g.idToken;
         const googleName = g.displayName || undefined;
         const key = await getOrCreateDeviceKeyPair();
@@ -1019,7 +1042,7 @@ export const TrustDropProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     async (mergeExisting = false) => {
       setBusyAuth(true);
       try {
-        const g = await signInWithGoogleWeb();
+        const g = await signInWithGoogleWeb('link');
         const idToken = g.idToken;
         const res = await withValidToken((s) =>
           TrustDropApi.linkGoogleAccount(s.serverUrl, s.token, { idToken, mergeExisting }, s.backupServerUrl),
@@ -1045,8 +1068,80 @@ export const TrustDropProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     [withValidToken, persistPrimaryAuth, showToast, refreshAll],
   );
 
+  // Complete any Google redirect sign-in/link that resumed onto this page
+  useEffect(() => {
+    let alive = true;
+    consumeGoogleRedirectResult()
+      .then(async (redirected) => {
+        if (!alive || !redirected) return;
+        setBusyAuth(true);
+        try {
+          if (redirected.intent === 'link' && activeSessionRef.current) {
+            const res = await withValidToken((s) =>
+              TrustDropApi.linkGoogleAccount(
+                s.serverUrl,
+                s.token,
+                { idToken: redirected.result.idToken, mergeExisting: false },
+                s.backupServerUrl,
+              ),
+            );
+            if (res.authResult) persistPrimaryAuth(res.authResult);
+            showToast(`Linked Google account ${res.googleEmail}`);
+            refreshAllRef.current();
+          } else {
+            const key = await getOrCreateDeviceKeyPair();
+            const meta = defaultDeviceMeta();
+            const res = await TrustDropApi.signInWithGoogle(
+              DEFAULT_BACKEND_URL,
+              {
+                idToken: redirected.result.idToken,
+                deviceName: meta.deviceName,
+                deviceType: meta.deviceType,
+                publicKey: key.publicKeySpkiB64,
+                displayName: redirected.result.displayName || undefined,
+              },
+              DEFAULT_BACKUP_BACKEND_URL,
+            );
+            persistPrimaryAuth(res);
+            showToast(
+              res.isNewAccount
+                ? `Created ${res.user.username} via Google`
+                : `Signed in as ${res.user.username} — device added to your trusted devices`,
+            );
+          }
+        } finally {
+          if (alive) setBusyAuth(false);
+        }
+      })
+      .catch((err) => {
+        if (alive) showToast((err as Error).message || 'Google Sign-In failed');
+      });
+    return () => {
+      alive = false;
+    };
+  }, [persistPrimaryAuth, withValidToken, showToast]);
+
   const recoverWithKey = useCallback(
     async (usernameOrHandle: string, recoveryKey: string, deviceName?: string) => {
+      let cleanHandle = usernameOrHandle.trim();
+      let cleanKey = recoveryKey.trim();
+      if (cleanKey.startsWith('trustdrop://recover?')) {
+        try {
+          const parsed = new URL(cleanKey);
+          const qrUser = parsed.searchParams.get('username')?.trim();
+          const qrKey = parsed.searchParams.get('key')?.trim();
+          if (qrUser && !cleanHandle) cleanHandle = qrUser;
+          if (qrKey) cleanKey = qrKey;
+        } catch {
+          // ignore malformed URI; backend validator will report clearly
+        }
+      }
+      if (cleanHandle.length < 3) {
+        throw new Error('Enter your @username, invite code, or user ID (at least 3 characters)');
+      }
+      if (cleanKey.length < 16) {
+        throw new Error('Enter a valid recovery key (TD-REC-...)');
+      }
       setBusyAuth(true);
       try {
         const key = await getOrCreateDeviceKeyPair();
@@ -1054,8 +1149,8 @@ export const TrustDropProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         const res = await TrustDropApi.recoverWithKey(
           DEFAULT_BACKEND_URL,
           {
-            usernameOrHandle,
-            recoveryKey,
+            usernameOrHandle: cleanHandle,
+            recoveryKey: cleanKey,
             deviceName: deviceName?.trim() || meta.deviceName,
             deviceType: meta.deviceType,
             publicKey: key.publicKeySpkiB64,
@@ -1082,6 +1177,7 @@ export const TrustDropProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const startDeviceLink = useCallback(
     async (deviceName?: string) => {
       cancelDeviceLink();
+      setDeviceLinkError(null);
       const key = await getOrCreateDeviceKeyPair();
       const meta = defaultDeviceMeta();
       const info = await TrustDropApi.startDeviceLink(
@@ -1104,14 +1200,22 @@ export const TrustDropProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           );
           if (poll.status === 'APPROVED' && poll.authResult) {
             cancelDeviceLink();
+            setDeviceLinkError(null);
             persistPrimaryAuth(poll.authResult);
             showToast(`Device approved & signed in as ${poll.authResult.user.username}`);
           } else if (poll.status === 'EXPIRED') {
             cancelDeviceLink();
-            showToast('Device link code expired — generate a new one');
+            const msg = 'Device link code expired — generate a new one';
+            setDeviceLinkError(msg);
+            showToast(msg);
           }
-        } catch {
-          // keep polling
+        } catch (err) {
+          if (err instanceof ApiError && (err.statusCode === 410 || err.statusCode === 404 || err.statusCode === 403)) {
+            cancelDeviceLink();
+            const msg = err.message || 'Device link code expired — generate a new one';
+            setDeviceLinkError(msg);
+            showToast(msg);
+          }
         }
       }, 2500);
     },
@@ -1137,17 +1241,22 @@ export const TrustDropProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       TrustDropApi.getPasskeyRegisterOptions(s.serverUrl, s.token, s.backupServerUrl),
     );
     const oj = opts.optionsJson;
-    const cred = (await navigator.credentials.create({
-      publicKey: {
-        ...oj,
-        challenge: b64UrlToArrayBuffer(oj.challenge),
-        user: { ...oj.user, id: b64UrlToArrayBuffer(oj.user.id) },
-        excludeCredentials: oj.excludeCredentials?.map((c) => ({
-          ...c,
-          id: b64UrlToArrayBuffer(c.id),
-        })),
-      },
-    })) as PublicKeyCredential | null;
+    let cred: PublicKeyCredential | null;
+    try {
+      cred = (await navigator.credentials.create({
+        publicKey: {
+          ...oj,
+          challenge: b64UrlToArrayBuffer(oj.challenge),
+          user: { ...oj.user, id: b64UrlToArrayBuffer(oj.user.id) },
+          excludeCredentials: oj.excludeCredentials?.map((c) => ({
+            ...c,
+            id: b64UrlToArrayBuffer(c.id),
+          })),
+        },
+      })) as PublicKeyCredential | null;
+    } catch (err) {
+      throw formatWebAuthnError(err, 'Passkey creation failed');
+    }
     if (!cred) throw new Error('Passkey creation cancelled');
     const resp = cred.response as AuthenticatorAttestationResponse;
     const registrationJson = {
@@ -1167,9 +1276,13 @@ export const TrustDropProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         s.backupServerUrl,
       ),
     );
-    setRecoveryStatus((prev) => ({ ...prev, passkeyCount: res.passkeyCount }));
+    setRecoveryStatus((prev) => ({
+      ...prev,
+      passkeyCount: res.passkeyCount ?? (prev.passkeyCount || 0) + 1,
+    }));
     showToast('Passkey saved for 1-tap restore');
-  }, [withValidToken, showToast]);
+    refreshAll();
+  }, [withValidToken, showToast, refreshAll]);
 
   const signInWithPasskey = useCallback(
     async (usernameOrHandle?: string, deviceName?: string) => {
@@ -1178,22 +1291,28 @@ export const TrustDropProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       }
       setBusyAuth(true);
       try {
+        const cleanHandle = usernameOrHandle?.trim() || undefined;
         const opts = await TrustDropApi.getPasskeyLoginOptions(
           DEFAULT_BACKEND_URL,
-          usernameOrHandle,
+          cleanHandle,
           DEFAULT_BACKUP_BACKEND_URL,
         );
         const oj = opts.optionsJson;
-        const cred = (await navigator.credentials.get({
-          publicKey: {
-            ...oj,
-            challenge: b64UrlToArrayBuffer(oj.challenge),
-            allowCredentials: oj.allowCredentials?.map((c) => ({
-              ...c,
-              id: b64UrlToArrayBuffer(c.id),
-            })),
-          },
-        })) as PublicKeyCredential | null;
+        let cred: PublicKeyCredential | null;
+        try {
+          cred = (await navigator.credentials.get({
+            publicKey: {
+              ...oj,
+              challenge: b64UrlToArrayBuffer(oj.challenge),
+              allowCredentials: oj.allowCredentials?.map((c) => ({
+                ...c,
+                id: b64UrlToArrayBuffer(c.id),
+              })),
+            },
+          })) as PublicKeyCredential | null;
+        } catch (err) {
+          throw formatWebAuthnError(err, 'Passkey verification failed');
+        }
         if (!cred) throw new Error('Passkey cancelled');
         const resp = cred.response as AuthenticatorAssertionResponse;
         const assertionJson = {
@@ -1204,7 +1323,7 @@ export const TrustDropProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             clientDataJSON: arrayBufferToB64Url(resp.clientDataJSON),
             authenticatorData: arrayBufferToB64Url(resp.authenticatorData),
             signature: arrayBufferToB64Url(resp.signature),
-            userHandle: arrayBufferToB64Url(resp.userHandle),
+            ...(resp.userHandle ? { userHandle: arrayBufferToB64Url(resp.userHandle) } : {}),
           },
         };
         const key = await getOrCreateDeviceKeyPair();
@@ -1701,6 +1820,7 @@ export const TrustDropProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     recoveryStatus,
     quickSession,
     deviceLinkInfo,
+    deviceLinkError,
     transferViewTrigger,
     showToast,
     updateSettings,

@@ -366,7 +366,10 @@ export const ProfileSettingsScreen: React.FC = () => {
         <ModalShell title="Recovery Key & Backup QR" onClose={() => setShowRecoveryModal(false)}>
           {auth?.savedRecoveryKey ? (
             <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 12 }}>
-              <QrCodeBox value={`trustdrop://recover?key=${encodeURIComponent(auth.savedRecoveryKey)}`} size={180} />
+              <QrCodeBox
+                value={`trustdrop://recover?username=${encodeURIComponent(userProfile.username)}&key=${encodeURIComponent(auth.savedRecoveryKey)}`}
+                size={180}
+              />
               <div className="mono" style={{ fontSize: 12, wordBreak: 'break-all', textAlign: 'center' }}>
                 {auth.savedRecoveryKey}
               </div>

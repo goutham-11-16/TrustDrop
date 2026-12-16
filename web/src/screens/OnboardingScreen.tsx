@@ -31,6 +31,7 @@ export const OnboardingScreen: React.FC<OnboardingProps> = ({ onOpenGuestQuickTr
     startDeviceLink,
     cancelDeviceLink,
     deviceLinkInfo,
+    deviceLinkError,
     signInWithPasskey,
     registerPasskey,
     showToast,
@@ -101,6 +102,25 @@ export const OnboardingScreen: React.FC<OnboardingProps> = ({ onOpenGuestQuickTr
     } catch (err) {
       setErrorMsg((err as Error).message || 'Recovery failed');
     }
+  };
+
+  const handleRecKeyInput = (raw: string) => {
+    const trimmed = raw.trim();
+    if (trimmed.startsWith('trustdrop://recover?')) {
+      try {
+        const parsed = new URL(trimmed);
+        const qrUser = parsed.searchParams.get('username')?.trim();
+        const qrKey = parsed.searchParams.get('key')?.trim();
+        if (qrUser && !recHandle.trim()) setRecHandle(qrUser);
+        if (qrKey) {
+          setRecKey(qrKey);
+          return;
+        }
+      } catch {
+        // fallback to raw input
+      }
+    }
+    setRecKey(raw);
   };
 
   const handlePasskeySignIn = async () => {
@@ -390,13 +410,21 @@ export const OnboardingScreen: React.FC<OnboardingProps> = ({ onOpenGuestQuickTr
 
             {restoreTab === 0 && (
               <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 12, textAlign: 'center' }}>
+                {deviceLinkError && (
+                  <div style={{ fontSize: 12.5, color: 'var(--td-error)', fontWeight: 600 }}>
+                    {deviceLinkError}
+                  </div>
+                )}
                 {!deviceLinkInfo ? (
                   <button
                     type="button"
                     className="td-btn-primary"
-                    onClick={() => startDeviceLink(deviceName).catch((e) => setErrorMsg((e as Error).message))}
+                    onClick={() => {
+                      setErrorMsg(null);
+                      startDeviceLink(deviceName).catch((e) => setErrorMsg((e as Error).message));
+                    }}
                   >
-                    Generate Link Code & QR
+                    {deviceLinkError ? 'Generate New Code & QR' : 'Generate Link Code & QR'}
                   </button>
                 ) : (
                   <>
@@ -416,15 +444,15 @@ export const OnboardingScreen: React.FC<OnboardingProps> = ({ onOpenGuestQuickTr
               <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
                 <input
                   className="td-input"
-                  placeholder="Username (@handle) or User ID"
+                  placeholder="Username (@handle), Invite Code, or User ID"
                   value={recHandle}
                   onChange={(e) => setRecHandle(e.target.value)}
                 />
                 <input
                   className="td-input mono"
-                  placeholder="TD-REC-XXXX-XXXX-XXXX-..."
+                  placeholder="TD-REC-XXXX-XXXX-XXXX-... (or trustdrop://recover link)"
                   value={recKey}
-                  onChange={(e) => setRecKey(e.target.value)}
+                  onChange={(e) => handleRecKeyInput(e.target.value)}
                 />
                 <button
                   type="button"
