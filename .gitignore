@@ -5,6 +5,7 @@ build/
 app/build/
 */build/
 local.properties
+keystore.properties
 *.apk
 *.ap_
 *.aab
