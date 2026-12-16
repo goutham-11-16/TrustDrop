@@ -6,6 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import WebSocket from 'ws';
 import { createTrustDropBackend } from '../src/app.js';
+import { loadConfig } from '../src/config.js';
 import { purgeExpiredScheduledDeletions } from '../src/routes/deletionHelper.js';
 import { verifyDeviceSignature } from '../src/security/crypto.js';
 import { clearGoogleJwksCache, verifyGoogleOrFirebaseToken } from '../src/security/googleAuth.js';
@@ -1360,6 +1361,212 @@ test('Regression: no untyped PostgreSQL $n IS (NOT) NULL parameters (42P08) and 
     assert.equal(merged.status, 200);
     assert.equal(merged.data.merged, true);
     assert.equal(merged.data.user.userId, first.data.user.userId);
+  } finally {
+    await backend.close();
+  }
+});
+
+test('Regression: Restore Account Web device-link aliases, Passkey optionsJson/passkeyCount, malformed payloads return 4xx (not 500), and serverless PG pool cap', async () => {
+  const prevVercel = process.env.VERCEL;
+  const prevPoolMax = process.env.PG_POOL_MAX;
+  try {
+    delete process.env.PG_POOL_MAX;
+    process.env.VERCEL = '1';
+    assert.equal(loadConfig().pgPoolMax, 1);
+    delete process.env.VERCEL;
+    assert.equal(loadConfig().pgPoolMax, 4);
+  } finally {
+    if (prevVercel === undefined) delete process.env.VERCEL;
+    else process.env.VERCEL = prevVercel;
+    if (prevPoolMax === undefined) delete process.env.PG_POOL_MAX;
+    else process.env.PG_POOL_MAX = prevPoolMax;
+  }
+
+  const backend = await createTrustDropBackend({
+    sqlitePath: ':memory:',
+    disableRateLimit: true,
+  });
+  const port = await backend.listen(0);
+  const baseUrl = `http://127.0.0.1:${port}/api/v1`;
+
+  try {
+    const reg = await api(baseUrl, '/auth/register', {
+      method: 'POST',
+      body: {
+        username: 'restore_web_compat',
+        displayName: 'Restore Web',
+        deviceName: 'Primary Device',
+        deviceType: 'PHONE',
+        publicKey: genEdKey(),
+      },
+    });
+    assert.equal(reg.status, 201);
+
+    // 1. Recovery Key with blank deviceName falls back cleanly to deviceType default
+    const recBlankName = await api(baseUrl, '/auth/recover', {
+      method: 'POST',
+      body: {
+        usernameOrHandle: '@restore_web_compat',
+        recoveryKey: reg.data.recoveryKey,
+        deviceName: '   ',
+        deviceType: 'WEB',
+        publicKey: genEdKey(),
+      },
+    });
+    assert.equal(recBlankName.status, 200);
+    assert.equal(recBlankName.data.device.name, 'Web Browser');
+
+    // 2. Web /auth/device-link/* aliases work identically to /auth/link/*
+    const dlStart = await api(baseUrl, '/auth/device-link/start', {
+      method: 'POST',
+      body: {
+        deviceName: null,
+        deviceType: 'DESKTOP',
+        publicKey: genEdKey(),
+      },
+    });
+    assert.equal(dlStart.status, 201);
+
+    const dlApprove = await api(baseUrl, '/auth/device-link/approve', {
+      method: 'POST',
+      token: reg.data.token,
+      body: { linkTokenOrCode: dlStart.data.qrPayload },
+    });
+    assert.equal(dlApprove.status, 200);
+    assert.equal(dlApprove.data.approved, true);
+    assert.equal(dlApprove.data.device.name, 'Desktop');
+
+    const dlPoll = await api(
+      baseUrl,
+      `/auth/device-link/${dlStart.data.linkId}?linkToken=${encodeURIComponent(dlStart.data.linkToken)}`,
+    );
+    assert.equal(dlPoll.status, 200);
+    assert.equal(dlPoll.data.status, 'APPROVED');
+    assert.equal(dlPoll.data.user.userId, reg.data.user.userId);
+
+    // 3. Passkey options expose both `options` (Android/Desktop) and `optionsJson` (Web)
+    const pkRegOpts = await api(baseUrl, '/auth/passkey/register/options', {
+      method: 'POST',
+      token: reg.data.token,
+    });
+    assert.equal(pkRegOpts.status, 200);
+    assert.deepEqual(pkRegOpts.data.optionsJson, pkRegOpts.data.options);
+
+    // Malformed / unsupported registration returns 400 (never 500)
+    const badRegJson = await api(baseUrl, '/auth/passkey/register/verify', {
+      method: 'POST',
+      token: reg.data.token,
+      body: {
+        challengeId: pkRegOpts.data.challengeId,
+        registrationJson: '{not-valid-json',
+      },
+    });
+    assert.equal(badRegJson.status, 400);
+
+    // Ed25519 WebAuthn passkey registration + login returns passkeyCount and verifies cleanly
+    const rpId = pkRegOpts.data.options.rp.id;
+    const regChallenge = pkRegOpts.data.options.challenge;
+    const edPair = crypto.generateKeyPairSync('ed25519');
+    const edSpki = edPair.publicKey.export({ type: 'spki', format: 'der' });
+    const edRawX = edSpki.subarray(edSpki.length - 32);
+    const coseEd = encodeCborSimple(
+      new Map([
+        [1, 1],
+        [3, -8],
+        [-1, 6],
+        [-2, edRawX],
+      ]),
+    );
+    const credIdBytes = crypto.randomBytes(24);
+    const rpHash = crypto.createHash('sha256').update(rpId).digest();
+    const credLenBuf = Buffer.alloc(2);
+    credLenBuf.writeUInt16BE(credIdBytes.length, 0);
+    const authDataReg = Buffer.concat([
+      rpHash,
+      Buffer.from([0x41]),
+      Buffer.alloc(4),
+      Buffer.alloc(16),
+      credLenBuf,
+      credIdBytes,
+      coseEd,
+    ]);
+    const attObj = encodeCborSimple(new Map([['fmt', 'none'], ['authData', authDataReg]]));
+    const regClientData = b64url(Buffer.from(JSON.stringify({ type: 'webauthn.create', challenge: regChallenge })));
+    const pkRegVer = await api(baseUrl, '/auth/passkey/register/verify', {
+      method: 'POST',
+      token: reg.data.token,
+      body: {
+        challengeId: pkRegOpts.data.challengeId,
+        registrationJson: {
+          id: b64url(credIdBytes),
+          type: 'public-key',
+          response: { clientDataJSON: regClientData, attestationObject: b64url(attObj) },
+        },
+      },
+    });
+    assert.equal(pkRegVer.status, 201);
+    assert.equal(pkRegVer.data.registered, true);
+    assert.equal(pkRegVer.data.passkeyCount, 1);
+
+    const pkLoginOpts = await api(baseUrl, '/auth/passkey/login/options', {
+      method: 'POST',
+      body: { usernameOrHandle: '@restore_web_compat' },
+    });
+    assert.equal(pkLoginOpts.status, 200);
+    assert.deepEqual(pkLoginOpts.data.optionsJson, pkLoginOpts.data.options);
+
+    // Malformed assertionJson returns 400/401 instead of 500
+    const badAssertJson = await api(baseUrl, '/auth/passkey/login/verify', {
+      method: 'POST',
+      body: {
+        challengeId: pkLoginOpts.data.challengeId,
+        assertionJson: '{malformed-json',
+        deviceName: 'Web',
+        deviceType: 'WEB',
+        publicKey: genEdKey(),
+      },
+    });
+    assert.equal(badAssertJson.status, 400);
+
+    const badAssertFields = await api(baseUrl, '/auth/passkey/login/verify', {
+      method: 'POST',
+      body: {
+        challengeId: pkLoginOpts.data.challengeId,
+        assertionJson: { id: b64url(credIdBytes), response: { clientDataJSON: 'invalid' } },
+        deviceName: 'Web',
+        deviceType: 'WEB',
+        publicKey: genEdKey(),
+      },
+    });
+    assert.equal(badAssertFields.status, 401);
+
+    // Valid Ed25519 assertion succeeds
+    const authDataLogin = Buffer.concat([rpHash, Buffer.from([0x05]), Buffer.from([0, 0, 0, 1])]);
+    const loginClientData = b64url(
+      Buffer.from(JSON.stringify({ type: 'webauthn.get', challenge: pkLoginOpts.data.options.challenge })),
+    );
+    const clientDataHash = crypto.createHash('sha256').update(Buffer.from(loginClientData, 'base64url')).digest();
+    const sig = crypto.sign(null, Buffer.concat([authDataLogin, clientDataHash]), edPair.privateKey);
+    const pkLoginOk = await api(baseUrl, '/auth/passkey/login/verify', {
+      method: 'POST',
+      body: {
+        challengeId: pkLoginOpts.data.challengeId,
+        assertionJson: {
+          id: b64url(credIdBytes),
+          response: {
+            clientDataJSON: loginClientData,
+            authenticatorData: b64url(authDataLogin),
+            signature: b64url(sig),
+          },
+        },
+        deviceName: '   ',
+        deviceType: 'DESKTOP',
+        publicKey: genEdKey(),
+      },
+    });
+    assert.equal(pkLoginOk.status, 200);
+    assert.equal(pkLoginOk.data.user.userId, reg.data.user.userId);
+    assert.equal(pkLoginOk.data.device.name, 'Desktop');
   } finally {
     await backend.close();
   }

@@ -57,17 +57,17 @@ const profilePatchSchema = z.object({
 });
 
 const recoverSchema = z.object({
-  usernameOrHandle: z.string().min(3).max(80),
-  recoveryKey: z.string().min(16).max(200),
-  deviceName: z.string().min(1).max(80).default('Android Phone'),
+  usernameOrHandle: z.string().trim().min(3).max(80),
+  recoveryKey: z.string().trim().min(16).max(200),
+  deviceName: z.string().trim().max(120).nullish(),
   deviceType: z.enum(DEVICE_TYPES).default('PHONE'),
-  publicKey: z.string().min(16),
+  publicKey: z.string().trim().min(16).max(4096),
 });
 
 const linkStartSchema = z.object({
-  deviceName: z.string().min(1).max(80).default('Android Phone'),
+  deviceName: z.string().trim().max(120).nullish(),
   deviceType: z.enum(DEVICE_TYPES).default('PHONE'),
-  publicKey: z.string().min(16),
+  publicKey: z.string().trim().min(16).max(4096),
 });
 
 const linkApproveSchema = z.object({
@@ -87,9 +87,9 @@ const passkeyLoginOptsSchema = z.object({
 const passkeyLoginVerifySchema = z.object({
   challengeId: z.string().min(4),
   assertionJson: z.union([z.string().min(10), z.record(z.string(), z.any())]),
-  deviceName: z.string().min(1).max(80).default('Android Phone'),
+  deviceName: z.string().trim().max(120).nullish(),
   deviceType: z.enum(DEVICE_TYPES).default('PHONE'),
-  publicKey: z.string().min(16),
+  publicKey: z.string().trim().min(16).max(4096),
 });
 
 const deleteRequestSchema = z.object({
@@ -593,7 +593,9 @@ export function createAuthRouter({ config, configOverrides = {}, db, requireAuth
 
     const now = new Date().toISOString();
     const deviceId = newId('dev');
-    const fingerprint = formatPublicKeyFingerprint(publicKey);
+    const cleanDeviceName = normalizeDeviceName(deviceName, deviceType);
+    const cleanPublicKey = String(publicKey || '').trim();
+    const fingerprint = formatPublicKeyFingerprint(cleanPublicKey);
 
     const { session, user } = await db.transaction(async (tx) => {
       const userRow = await tx.get(
@@ -604,7 +606,7 @@ export function createAuthRouter({ config, configOverrides = {}, db, requireAuth
       await tx.run(
         `INSERT INTO devices (device_id, user_id, device_name, device_type, public_key, public_key_fingerprint, last_seen, created_at)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
-        [deviceId, userId, deviceName.trim(), deviceType, publicKey.trim(), fingerprint, now, now],
+        [deviceId, userId, cleanDeviceName, deviceType, cleanPublicKey, fingerprint, now, now],
       );
       await tx.run(
         `INSERT INTO notifications (notification_id, user_id, kind, title, body, unread, created_at)
@@ -612,7 +614,7 @@ export function createAuthRouter({ config, configOverrides = {}, db, requireAuth
         [
           newId('notif'),
           userId,
-          `Account restored on ${deviceName.trim()}`,
+          `Account restored on ${cleanDeviceName}`,
           `Recovered via ${methodLabel}. Revoke unused old devices in Manage Devices anytime.`,
           now,
         ],
@@ -636,7 +638,7 @@ export function createAuthRouter({ config, configOverrides = {}, db, requireAuth
       },
       device: {
         deviceId,
-        name: deviceName.trim(),
+        name: cleanDeviceName,
         type: deviceType,
         isOnline: false,
         lastSeen: now,
@@ -738,7 +740,7 @@ export function createAuthRouter({ config, configOverrides = {}, db, requireAuth
 
   // --- Approve from Another Signed-In Device (QR / 6-digit code) ---
 
-  router.post('/auth/link/start', async (req, res, next) => {
+  router.post(['/auth/link/start', '/auth/device-link/start'], async (req, res, next) => {
     try {
       const parsed = linkStartSchema.safeParse(req.body);
       if (!parsed.success) {
@@ -754,7 +756,9 @@ export function createAuthRouter({ config, configOverrides = {}, db, requireAuth
       }
       const now = new Date().toISOString();
       const expiresAt = new Date(Date.now() + 5 * 60 * 1000).toISOString();
-      const fingerprint = formatPublicKeyFingerprint(parsed.data.publicKey);
+      const cleanDeviceName = normalizeDeviceName(parsed.data.deviceName, parsed.data.deviceType);
+      const cleanPublicKey = parsed.data.publicKey.trim();
+      const fingerprint = formatPublicKeyFingerprint(cleanPublicKey);
 
       await db.run(
         `INSERT INTO device_link_sessions
@@ -764,9 +768,9 @@ export function createAuthRouter({ config, configOverrides = {}, db, requireAuth
           linkId,
           linkToken,
           linkCode,
-          parsed.data.deviceName.trim(),
+          cleanDeviceName,
           parsed.data.deviceType,
-          parsed.data.publicKey.trim(),
+          cleanPublicKey,
           fingerprint,
           expiresAt,
           now,
@@ -785,7 +789,7 @@ export function createAuthRouter({ config, configOverrides = {}, db, requireAuth
     }
   });
 
-  router.get('/auth/link/:linkId', async (req, res, next) => {
+  router.get(['/auth/link/:linkId', '/auth/device-link/:linkId'], async (req, res, next) => {
     try {
       const providedToken = String(req.query.linkToken || '').trim();
       const session = await db.get(
@@ -870,7 +874,7 @@ export function createAuthRouter({ config, configOverrides = {}, db, requireAuth
     }
   });
 
-  router.post('/auth/link/approve', requireAuth, async (req, res, next) => {
+  router.post(['/auth/link/approve', '/auth/device-link/approve'], requireAuth, async (req, res, next) => {
     try {
       const parsed = linkApproveSchema.safeParse(req.body);
       if (!parsed.success) {
@@ -878,7 +882,9 @@ export function createAuthRouter({ config, configOverrides = {}, db, requireAuth
       }
       let raw = parsed.data.linkTokenOrCode.trim();
       if (raw.startsWith('trustdrop://link/')) {
-        raw = raw.removePrefix ? raw : raw.slice('trustdrop://link/'.length).split('?')[0].trim();
+        raw = raw.slice('trustdrop://link/'.length).split('?')[0].trim();
+      } else if (raw.startsWith('trustdrop://device-link/')) {
+        raw = raw.slice('trustdrop://device-link/'.length).split('?')[0].trim();
       }
       const digits = normalizeLinkCode(raw);
 
@@ -983,32 +989,35 @@ export function createAuthRouter({ config, configOverrides = {}, db, requireAuth
         [req.auth.userId],
       );
 
+      const options = {
+        challenge,
+        rp: { name: 'TrustDrop', id: rpId },
+        user: {
+          id: toBase64Url(Buffer.from(req.auth.userId, 'utf8')),
+          name: req.auth.user.username,
+          displayName: req.auth.user.displayName,
+        },
+        pubKeyCredParams: [
+          { type: 'public-key', alg: -7 },
+          { type: 'public-key', alg: -257 },
+        ],
+        timeout: 120000,
+        attestation: 'none',
+        excludeCredentials: existingCreds.map((c) => ({
+          type: 'public-key',
+          id: c.credential_id,
+        })),
+        authenticatorSelection: {
+          residentKey: 'required',
+          requireResidentKey: true,
+          userVerification: 'required',
+        },
+      };
+
       return res.json({
         challengeId,
-        options: {
-          challenge,
-          rp: { name: 'TrustDrop', id: rpId },
-          user: {
-            id: toBase64Url(Buffer.from(req.auth.userId, 'utf8')),
-            name: req.auth.user.username,
-            displayName: req.auth.user.displayName,
-          },
-          pubKeyCredParams: [
-            { type: 'public-key', alg: -7 },
-            { type: 'public-key', alg: -257 },
-          ],
-          timeout: 120000,
-          attestation: 'none',
-          excludeCredentials: existingCreds.map((c) => ({
-            type: 'public-key',
-            id: c.credential_id,
-          })),
-          authenticatorSelection: {
-            residentKey: 'required',
-            requireResidentKey: true,
-            userVerification: 'required',
-          },
-        },
+        options,
+        optionsJson: options,
       });
     } catch (err) {
       next(err);
@@ -1063,12 +1072,21 @@ export function createAuthRouter({ config, configOverrides = {}, db, requireAuth
         return res.status(409).json({ error: 'Passkey registration challenge already consumed' });
       }
 
+      const cntRow = await db.get(
+        'SELECT COUNT(*) AS cnt FROM passkey_credentials WHERE user_id = $1',
+        [req.auth.userId],
+      );
+
       return res.status(201).json({
         registered: true,
         credentialId: verified.credentialId,
+        passkeyCount: Number(cntRow?.cnt || 0),
       });
     } catch (err) {
-      if (err?.message && /passkey|cbor|cose|clientData|authenticatorData|rp id/i.test(err.message)) {
+      if (
+        err?.statusCode === 400 ||
+        (err?.message && /passkey|cbor|cose|clientData|authenticatorData|rp id/i.test(err.message))
+      ) {
         return res.status(400).json({ error: err.message });
       }
       next(err);
@@ -1106,15 +1124,18 @@ export function createAuthRouter({ config, configOverrides = {}, db, requireAuth
         [challengeId, userId, challenge, rpId, expiresAt, now],
       );
 
+      const options = {
+        challenge,
+        rpId,
+        timeout: 120000,
+        userVerification: 'required',
+        ...(allowCredentials.length > 0 ? { allowCredentials } : {}),
+      };
+
       return res.json({
         challengeId,
-        options: {
-          challenge,
-          rpId,
-          timeout: 120000,
-          userVerification: 'required',
-          ...(allowCredentials.length > 0 ? { allowCredentials } : {}),
-        },
+        options,
+        optionsJson: options,
       });
     } catch (err) {
       next(err);
@@ -1127,10 +1148,15 @@ export function createAuthRouter({ config, configOverrides = {}, db, requireAuth
       if (!parsed.success) {
         return res.status(400).json({ error: 'Invalid passkey assertion payload' });
       }
-      const assertionObj =
-        typeof parsed.data.assertionJson === 'string'
-          ? JSON.parse(parsed.data.assertionJson)
-          : parsed.data.assertionJson;
+      let assertionObj;
+      try {
+        assertionObj =
+          typeof parsed.data.assertionJson === 'string'
+            ? JSON.parse(parsed.data.assertionJson)
+            : parsed.data.assertionJson;
+      } catch {
+        return res.status(400).json({ error: 'Invalid passkey assertion JSON' });
+      }
       const credId = String(assertionObj?.id || '').trim();
       if (!credId) {
         return res.status(400).json({ error: 'Missing passkey credential id' });
@@ -1179,11 +1205,17 @@ export function createAuthRouter({ config, configOverrides = {}, db, requireAuth
         deviceName: parsed.data.deviceName,
         deviceType: parsed.data.deviceType,
         publicKey: parsed.data.publicKey,
-        methodLabel: 'Android Passkey',
+        methodLabel: 'Passkey',
       });
       return res.json(payload);
     } catch (err) {
-      if (err?.statusCode === 401 || (err?.message && /passkey|signature|clientData|authenticatorData|rp id/i.test(err.message))) {
+      if (err?.statusCode === 400) {
+        return res.status(400).json({ error: err.message });
+      }
+      if (
+        err?.statusCode === 401 ||
+        (err?.message && /passkey|signature|clientData|authenticatorData|rp id/i.test(err.message))
+      ) {
         return res.status(401).json({ error: err.message });
       }
       next(err);

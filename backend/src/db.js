@@ -111,16 +111,17 @@ export async function createDatabase(config) {
   if (usePostgres) {
     const { connectionString, sslConfig } = buildPgConnectionOptions(config);
 
-    const poolMax = config.pgPoolMax ?? 6;
+    const isServerless = Boolean(process.env.VERCEL);
+    const poolMax = config.pgPoolMax ?? (isServerless ? 1 : 4);
     const pool = new pg.Pool({
       connectionString,
       ssl: sslConfig,
       max: poolMax,
-      idleTimeoutMillis: poolMax <= 4 ? 8_000 : 30_000,
+      idleTimeoutMillis: isServerless ? 3_000 : poolMax <= 4 ? 10_000 : 30_000,
       connectionTimeoutMillis: 10_000,
       keepAlive: true,
       keepAliveInitialDelayMillis: 10_000,
-      allowExitOnIdle: Boolean(process.env.VERCEL),
+      allowExitOnIdle: isServerless,
     });
     pool.on('error', (err) => {
       console.error('[trustdrop-db] Unexpected PostgreSQL pool error:', err);
@@ -130,15 +131,27 @@ export async function createDatabase(config) {
       if (err?.code !== '23505') throw err;
     });
 
+    async function queryWithSlotRetry(sql, params = []) {
+      try {
+        return await pool.query(sql, params);
+      } catch (err) {
+        if (err?.code === '53300') {
+          await new Promise((resolve) => setTimeout(resolve, 120));
+          return pool.query(sql, params);
+        }
+        throw err;
+      }
+    }
+
     let poolClosed = false;
     const runner = {
       dialect: 'postgres',
       async all(sql, params = []) {
-        const res = await pool.query(sql, params);
+        const res = await queryWithSlotRetry(sql, params);
         return res.rows;
       },
       async get(sql, params = []) {
-        const res = await pool.query(sql, params);
+        const res = await queryWithSlotRetry(sql, params);
         return res.rows[0] || null;
       },
       async run(sql, params = []) {
@@ -146,11 +159,20 @@ export async function createDatabase(config) {
         return { changes: res.rowCount ?? 0 };
       },
       async ping() {
-        await pool.query('SELECT 1 AS ok');
+        await queryWithSlotRetry('SELECT 1 AS ok');
         return true;
       },
       async createPubSub(channel, onMessage) {
         const safeChannel = String(channel).replace(/[^a-zA-Z0-9_]/g, '');
+        if (isServerless) {
+          // Serverless lambdas do not hold persistent WebSockets; publish via pool without reserving a LISTEN socket.
+          return {
+            async publish(payloadObj) {
+              await pool.query('SELECT pg_notify($1, $2)', [safeChannel, JSON.stringify(payloadObj)]);
+            },
+            async close() {},
+          };
+        }
         let subClient = null;
         let closed = false;
 

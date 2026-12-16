@@ -100,6 +100,13 @@ export function decodeCbor(buf) {
 }
 
 const EC_P256_SPKI_PREFIX = Buffer.from('3059301306072a8648ce3d020106082a8648ce3d03010703420004', 'hex');
+const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
+
+function httpError(statusCode, message) {
+  const err = new Error(message);
+  err.statusCode = statusCode;
+  return err;
+}
 
 function encodeDerLength(len) {
   if (len < 0x80) return Buffer.from([len]);
@@ -127,17 +134,34 @@ function encodeRsaSpkiFromNAndE(nBuf, eBuf) {
 
 export function coseKeyToSpkiBase64(coseMap) {
   if (!(coseMap instanceof Map)) {
-    throw new Error('Invalid COSE public key');
+    throw httpError(400, 'Invalid COSE public key');
   }
   const kty = coseMap.get(1);
   const alg = coseMap.get(3);
 
+  // OKP Ed25519 (EdDSA, alg = -8, crv = 6)
+  if (kty === 1 && alg === -8 && coseMap.get(-1) === 6) {
+    const rawX = coseMap.get(-2);
+    if (!rawX) throw httpError(400, 'Missing Ed25519 coordinate');
+    const x = Buffer.from(rawX);
+    if (x.length !== 32) {
+      throw httpError(400, 'Invalid Ed25519 public key length');
+    }
+    return {
+      alg: -8,
+      publicKeySpki: Buffer.concat([ED25519_SPKI_PREFIX, x]).toString('base64'),
+    };
+  }
+
   // EC2 P-256 (ES256, alg = -7)
   if (kty === 2 && alg === -7 && coseMap.get(-1) === 1) {
-    const x = Buffer.from(coseMap.get(-2));
-    const y = Buffer.from(coseMap.get(-3));
+    const rawX = coseMap.get(-2);
+    const rawY = coseMap.get(-3);
+    if (!rawX || !rawY) throw httpError(400, 'Missing P-256 coordinates');
+    const x = Buffer.from(rawX);
+    const y = Buffer.from(rawY);
     if (x.length !== 32 || y.length !== 32) {
-      throw new Error('Invalid P-256 coordinate length');
+      throw httpError(400, 'Invalid P-256 coordinate length');
     }
     return {
       alg: -7,
@@ -147,67 +171,108 @@ export function coseKeyToSpkiBase64(coseMap) {
 
   // RSA RS256 (alg = -257)
   if (kty === 3 && alg === -257) {
-    const n = Buffer.from(coseMap.get(-1));
-    const e = Buffer.from(coseMap.get(-2));
+    const rawN = coseMap.get(-1);
+    const rawE = coseMap.get(-2);
+    if (!rawN || !rawE) throw httpError(400, 'Missing RSA key components');
+    const n = Buffer.from(rawN);
+    const e = Buffer.from(rawE);
     return {
       alg: -257,
       publicKeySpki: encodeRsaSpkiFromNAndE(n, e).toString('base64'),
     };
   }
 
-  throw new Error(`Unsupported WebAuthn key algorithm kty=${kty}, alg=${alg}`);
+  throw httpError(400, `Unsupported WebAuthn key algorithm kty=${kty}, alg=${alg}`);
 }
 
 /**
  * Extracts verified credentialId, SPKI public key, and signCount from WebAuthn registration response.
  */
 export function verifyPasskeyRegistration({ registrationJson, expectedChallenge, expectedRpId }) {
-  const payload = typeof registrationJson === 'string' ? JSON.parse(registrationJson) : registrationJson;
-  const response = payload?.response || {};
+  let payload;
+  try {
+    payload = typeof registrationJson === 'string' ? JSON.parse(registrationJson) : registrationJson;
+  } catch {
+    throw httpError(400, 'Invalid passkey registration JSON');
+  }
+  const response = payload?.response;
+  if (!response || typeof response !== 'object') {
+    throw httpError(400, 'Missing passkey registration response');
+  }
+  if (!response.clientDataJSON || !response.attestationObject) {
+    throw httpError(400, 'Passkey registration missing clientDataJSON or attestationObject');
+  }
 
-  const clientDataBuf = fromBase64Url(response.clientDataJSON);
-  const clientData = JSON.parse(clientDataBuf.toString('utf8'));
-  if (clientData.type !== 'webauthn.create') {
-    throw new Error('Invalid clientData type for registration');
+  let clientData;
+  try {
+    const clientDataBuf = fromBase64Url(response.clientDataJSON);
+    clientData = JSON.parse(clientDataBuf.toString('utf8'));
+  } catch {
+    throw httpError(400, 'Invalid passkey clientDataJSON');
+  }
+  if (clientData?.type !== 'webauthn.create') {
+    throw httpError(400, 'Invalid clientData type for registration');
   }
   if (clientData.challenge !== expectedChallenge) {
-    throw new Error('Passkey registration challenge mismatch');
+    throw httpError(400, 'Passkey registration challenge mismatch');
   }
 
-  const attObjBuf = fromBase64Url(response.attestationObject);
-  const attObj = decodeCbor(attObjBuf);
-  const authData = Buffer.from(attObj.get('authData'));
+  let authData;
+  try {
+    const attObjBuf = fromBase64Url(response.attestationObject);
+    const attObj = decodeCbor(attObjBuf);
+    const rawAuthData = attObj instanceof Map ? attObj.get('authData') : null;
+    if (!rawAuthData) throw httpError(400, 'Missing authenticatorData in attestationObject');
+    authData = Buffer.from(rawAuthData);
+  } catch (err) {
+    if (err?.statusCode) throw err;
+    throw httpError(400, `Invalid passkey CBOR attestation: ${err.message}`);
+  }
   if (authData.length < 55) {
-    throw new Error('Malformed authenticatorData');
+    throw httpError(400, 'Malformed authenticatorData');
   }
 
   const rpIdHash = authData.subarray(0, 32);
   const expectedRpHash = crypto.createHash('sha256').update(expectedRpId).digest();
   if (!crypto.timingSafeEqual(rpIdHash, expectedRpHash)) {
-    throw new Error('Passkey RP ID mismatch');
+    throw httpError(400, 'Passkey RP ID mismatch');
   }
 
   const flags = authData[32];
   const hasUserPresent = (flags & 0x01) !== 0;
   const hasAttestedCred = (flags & 0x40) !== 0;
   if (!hasUserPresent || !hasAttestedCred) {
-    throw new Error('Passkey credential attestation missing UP/AT flags');
+    throw httpError(400, 'Passkey credential attestation missing UP/AT flags');
   }
 
   const signCount = authData.readUInt32BE(33);
   const credIdLen = authData.readUInt16BE(53);
+  if (55 + credIdLen > authData.length) {
+    throw httpError(400, 'Malformed passkey credential length');
+  }
   const credIdBuf = authData.subarray(55, 55 + credIdLen);
   const credentialId = toBase64Url(credIdBuf);
 
   const coseKeyBytes = authData.subarray(55 + credIdLen);
   let extracted;
   if (response.publicKey && typeof response.publicKey === 'string') {
+    const spkiBuf = fromBase64Url(response.publicKey);
+    try {
+      crypto.createPublicKey({ key: spkiBuf, format: 'der', type: 'spki' });
+    } catch {
+      throw httpError(400, 'Invalid passkey SPKI public key');
+    }
     extracted = {
       alg: Number(response.publicKeyAlgorithm || -7),
-      publicKeySpki: fromBase64Url(response.publicKey).toString('base64'),
+      publicKeySpki: spkiBuf.toString('base64'),
     };
   } else {
-    const coseMap = decodeCbor(coseKeyBytes);
+    let coseMap;
+    try {
+      coseMap = decodeCbor(coseKeyBytes);
+    } catch (err) {
+      throw httpError(400, `Invalid passkey COSE public key CBOR: ${err.message}`);
+    }
     extracted = coseKeyToSpkiBase64(coseMap);
   }
 
@@ -228,30 +293,47 @@ export function verifyPasskeyAssertion({
   expectedRpId,
   publicKeySpki,
 }) {
-  const payload = typeof assertionJson === 'string' ? JSON.parse(assertionJson) : assertionJson;
-  const response = payload?.response || {};
+  let payload;
+  try {
+    payload = typeof assertionJson === 'string' ? JSON.parse(assertionJson) : assertionJson;
+  } catch {
+    throw httpError(401, 'Invalid passkey assertion JSON');
+  }
+  const response = payload?.response;
+  if (!response || typeof response !== 'object') {
+    throw httpError(401, 'Missing passkey assertion response');
+  }
+  if (!response.clientDataJSON || !response.authenticatorData || !response.signature) {
+    throw httpError(401, 'Passkey assertion missing required signature fields');
+  }
 
-  const clientDataBuf = fromBase64Url(response.clientDataJSON);
-  const clientData = JSON.parse(clientDataBuf.toString('utf8'));
-  if (clientData.type !== 'webauthn.get') {
-    throw new Error('Invalid clientData type for passkey login');
+  let clientDataBuf;
+  let clientData;
+  try {
+    clientDataBuf = fromBase64Url(response.clientDataJSON);
+    clientData = JSON.parse(clientDataBuf.toString('utf8'));
+  } catch {
+    throw httpError(401, 'Invalid passkey clientDataJSON');
+  }
+  if (clientData?.type !== 'webauthn.get') {
+    throw httpError(401, 'Invalid clientData type for passkey login');
   }
   if (clientData.challenge !== expectedChallenge) {
-    throw new Error('Passkey login challenge mismatch');
+    throw httpError(401, 'Passkey login challenge mismatch');
   }
 
   const authData = fromBase64Url(response.authenticatorData);
   if (authData.length < 37) {
-    throw new Error('Malformed assertion authenticatorData');
+    throw httpError(401, 'Malformed assertion authenticatorData');
   }
   const rpIdHash = authData.subarray(0, 32);
   const expectedRpHash = crypto.createHash('sha256').update(expectedRpId).digest();
   if (!crypto.timingSafeEqual(rpIdHash, expectedRpHash)) {
-    throw new Error('Passkey RP ID mismatch');
+    throw httpError(401, 'Passkey RP ID mismatch');
   }
   const flags = authData[32];
   if ((flags & 0x01) === 0) {
-    throw new Error('Passkey user-presence check failed');
+    throw httpError(401, 'Passkey user-presence check failed');
   }
   const signCount = authData.readUInt32BE(33);
 
@@ -259,15 +341,26 @@ export function verifyPasskeyAssertion({
   const signedData = Buffer.concat([authData, clientDataHash]);
   const sigBuf = fromBase64Url(response.signature);
 
-  const keyObj = crypto.createPublicKey({
-    key: Buffer.from(publicKeySpki, 'base64'),
-    format: 'der',
-    type: 'spki',
-  });
+  let keyObj;
+  try {
+    keyObj = crypto.createPublicKey({
+      key: Buffer.from(publicKeySpki, 'base64'),
+      format: 'der',
+      type: 'spki',
+    });
+  } catch {
+    throw httpError(401, 'Stored passkey public key is invalid');
+  }
 
-  const valid = crypto.verify('sha256', signedData, keyObj, sigBuf);
+  const digestAlg = keyObj.asymmetricKeyType === 'ed25519' ? null : 'sha256';
+  let valid = false;
+  try {
+    valid = crypto.verify(digestAlg, signedData, keyObj, sigBuf);
+  } catch {
+    valid = false;
+  }
   if (!valid) {
-    throw new Error('Passkey cryptographic signature invalid');
+    throw httpError(401, 'Passkey cryptographic signature invalid');
   }
   return { signCount };
 }
