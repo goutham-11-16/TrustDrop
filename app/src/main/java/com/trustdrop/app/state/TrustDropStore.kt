@@ -30,6 +30,7 @@ import com.trustdrop.app.notifications.TransferForegroundService
 import com.trustdrop.app.notifications.TransferNotificationBridge
 import com.trustdrop.app.notifications.TrustDropNotifications
 import com.trustdrop.app.transfer.DriveChunker
+import com.trustdrop.app.transfer.DriveConstants
 import com.trustdrop.app.transfer.DriveFinalizationResult
 import com.trustdrop.app.transfer.DriveResumeStorage
 import com.trustdrop.app.transfer.DriveSendOutcome
@@ -313,6 +314,7 @@ class TrustDropStore(
     private val outgoingAcceptWaiters = ConcurrentHashMap<String, CompletableDeferred<AcceptSignal>>()
     private val outgoingFailReasons = ConcurrentHashMap<String, String>()
     private val outgoingWebRtc = ConcurrentHashMap<String, WebRtcP2PTransport>()
+    private val outgoingWsFlow = ConcurrentHashMap<String, OutgoingWsFlowState>()
     private val incomingStates = ConcurrentHashMap<String, IncomingSessionState>()
     private val seenOfferIds: MutableSet<String> = java.util.Collections.synchronizedSet(HashSet())
     private val sendJobs = ConcurrentHashMap<String, Job>()
@@ -335,6 +337,66 @@ class TrustDropStore(
     @Volatile
     private var cachedIceFetchedAtMs: Long = 0L
 
+    private class OutgoingWsFlowState(
+        val totalBytes: Long,
+        val chunkBytes: Int,
+        val startedAtMs: Long,
+    ) {
+        val lock = Any()
+        @Volatile var receiverAcked: Boolean = false
+        var highestAckedChunk: Int = -1
+        var ackedBytes: Long = 0L
+        var sentBytes: Long = 0L
+        var lastSentChunk: Int = -1
+        var lastUiBytes: Long = 0L
+        @Volatile var lastAckAtMs: Long = System.currentTimeMillis()
+        @Volatile var ackWakeup: CompletableDeferred<Unit>? = null
+
+        fun onAck(chunkIndex: Int, totalBytesAcked: Long): Long? {
+            synchronized(lock) {
+                receiverAcked = true
+                lastAckAtMs = System.currentTimeMillis()
+                if (chunkIndex > highestAckedChunk) {
+                    highestAckedChunk = chunkIndex
+                }
+                val fromIdx = if (highestAckedChunk >= 0) {
+                    ((highestAckedChunk + 1).toLong() * chunkBytes.toLong()).coerceAtMost(totalBytes)
+                } else 0L
+                val candidate = if (totalBytesAcked > 0L) maxOf(totalBytesAcked, fromIdx) else fromIdx
+                ackedBytes = maxOf(ackedBytes, candidate).coerceAtMost(totalBytes)
+                ackWakeup?.complete(Unit)
+                if (ackedBytes > lastUiBytes) {
+                    lastUiBytes = ackedBytes
+                    return ackedBytes
+                }
+                return null
+            }
+        }
+
+        fun onSent(chunkIndex: Int, newDoneBytes: Long): Long? {
+            synchronized(lock) {
+                sentBytes = newDoneBytes.coerceAtMost(totalBytes)
+                lastSentChunk = maxOf(lastSentChunk, chunkIndex)
+                if (!receiverAcked && sentBytes > lastUiBytes) {
+                    lastUiBytes = sentBytes
+                    return sentBytes
+                }
+                return null
+            }
+        }
+
+        fun windowFull(nextChunkIndex: Int, nextChunkOffset: Long): Boolean {
+            synchronized(lock) {
+                if (!receiverAcked) return false
+                val inFlightBytes = (sentBytes - ackedBytes).coerceAtLeast(0L)
+                val inFlightChunks = ((lastSentChunk - highestAckedChunk).coerceAtLeast(0))
+                return inFlightBytes >= DriveConstants.FLOW_CONTROL_MAX_IN_FLIGHT_BYTES ||
+                    inFlightChunks >= DriveConstants.FLOW_CONTROL_MAX_IN_FLIGHT_CHUNKS ||
+                    (nextChunkIndex >= 0 && nextChunkOffset < 0L)
+            }
+        }
+    }
+
     private data class IncomingSessionState(
         val transferId: String,
         val senderDeviceId: String,
@@ -349,9 +411,14 @@ class TrustDropStore(
         val tempFile: File? = null,
         val driveStorage: DriveResumeStorage? = null,
         val receivedChunkIndices: MutableSet<Int> = java.util.Collections.synchronizedSet(HashSet()),
+        val receivedChunkSizes: MutableMap<Int, Int> = java.util.Collections.synchronizedMap(HashMap()),
         val chunkWriteLock: Any = Any(),
+        val wsWriteMutex: Mutex = Mutex(),
         var receivedBytes: Long = 0L,
         var totalChunks: Int = 0,
+        var lastWsContiguousChunk: Int = -1,
+        var lastWsAckedChunk: Int = -1,
+        var lastWsAckedBytes: Long = 0L,
         @Volatile var lanToken: String = "",
         @Volatile var webRtcTransport: WebRtcP2PTransport? = null,
         @Volatile var effectivePath: TransferPath = path,
@@ -1611,68 +1678,120 @@ class TrustDropStore(
                 val chunkOffset = payload.optLong("offset", index.toLong() * 32L * 1024L)
                 val isNewChunk = state.receivedChunkIndices.add(index)
                 if (isNewChunk) {
+                    state.receivedChunkSizes[index] = bytes.size
                     state.receivedBytes += bytes.size
-                    val storage = state.driveStorage
-                    val partFile = state.tempFile
-                    if (storage != null && (bytes.isNotEmpty() || state.totalBytes == 0L)) {
-                        scope.launch(Dispatchers.IO) {
-                            runCatching { storage.writeWholeWsChunk(index, chunkOffset, bytes) }
-                                .onFailure { err -> Log.e("TrustDropTx", "Failed writing chunk $index for $txId", err) }
-                        }
-                    } else if (partFile != null && bytes.isNotEmpty()) {
-                        scope.launch(Dispatchers.IO) {
-                            synchronized(state.chunkWriteLock) {
-                                runCatching {
-                                    RandomAccessFile(partFile, "rw").use { raf ->
-                                        raf.seek(chunkOffset)
-                                        raf.write(bytes)
-                                    }
-                                }.onFailure { err ->
-                                    Log.e("TrustDropTx", "Failed writing chunk $index for $txId", err)
-                                }
-                            }
-                        }
-                    }
                 }
+                val totalReceivedSnapshot = state.receivedBytes
+                val chunkCountSnapshot = state.receivedChunkIndices.size
                 val progress = if (state.totalBytes > 0) {
-                    (state.receivedBytes.toFloat() / state.totalBytes).coerceIn(0f, 1f)
+                    (totalReceivedSnapshot.toFloat() / state.totalBytes).coerceIn(0f, 1f)
                 } else {
-                    (state.receivedChunkIndices.size.toFloat() / totalChunks.coerceAtLeast(1)).coerceIn(0f, 1f)
+                    (chunkCountSnapshot.toFloat() / totalChunks.coerceAtLeast(1)).coerceIn(0f, 1f)
                 }
                 val elapsedSec = ((System.currentTimeMillis() - state.startedAtMs) / 1000.0).coerceAtLeast(0.05)
-                val bps = state.receivedBytes / elapsedSec
-                val remBytes = (state.totalBytes - state.receivedBytes).coerceAtLeast(0L)
+                val bps = totalReceivedSnapshot / elapsedSec
+                val remBytes = (state.totalBytes - totalReceivedSnapshot).coerceAtLeast(0L)
 
                 activeTransfers = activeTransfers.map { tx ->
                     if (tx.transferId != txId) tx
                     else tx.copy(
                         progress = progress,
-                        transferredBytes = state.receivedBytes.coerceAtMost(state.totalBytes),
+                        transferredBytes = totalReceivedSnapshot.coerceAtMost(state.totalBytes),
                         speedLabel = formatSpeed(bps),
                         etaLabel = formatEta(remBytes, bps),
                     )
                 }
                 syncTransferNotification()
-                if (index % 8 == 0 || index >= totalChunks - 1) {
-                    sendWsRelay(
-                        type = "transfer:chunk-ack",
-                        targetDeviceId = state.senderDeviceId,
-                        transferId = txId,
-                        payload = JSONObject()
-                            .put("index", index)
-                            .put("totalBytesAcked", state.receivedBytes),
-                    )
+
+                scope.launch(Dispatchers.IO) {
+                    state.wsWriteMutex.withLock {
+                        if (isNewChunk) {
+                            val storage = state.driveStorage
+                            val partFile = state.tempFile
+                            if (storage != null && (bytes.isNotEmpty() || state.totalBytes == 0L)) {
+                                runCatching { storage.writeWholeWsChunk(index, chunkOffset, bytes) }
+                                    .onFailure { err -> Log.e("TrustDropTx", "Failed writing chunk $index for $txId", err) }
+                            } else if (partFile != null && bytes.isNotEmpty()) {
+                                synchronized(state.chunkWriteLock) {
+                                    runCatching {
+                                        RandomAccessFile(partFile, "rw").use { raf ->
+                                            raf.seek(chunkOffset)
+                                            raf.write(bytes)
+                                        }
+                                    }.onFailure { err ->
+                                        Log.e("TrustDropTx", "Failed writing chunk $index for $txId", err)
+                                    }
+                                }
+                            }
+                        }
+
+                        var nextContig = state.lastWsContiguousChunk
+                        while (nextContig + 1 < totalChunks && state.receivedChunkIndices.contains(nextContig + 1)) {
+                            nextContig += 1
+                            state.lastWsContiguousChunk = nextContig
+                            val nextSize = state.receivedChunkSizes[nextContig] ?: 0
+                            state.lastWsAckedBytes = (state.lastWsAckedBytes + nextSize.toLong()).coerceAtMost(state.totalBytes)
+                        }
+                        if (nextContig > state.lastWsAckedChunk) {
+                            val chunksDelta = nextContig - state.lastWsAckedChunk
+                            val storageContigBytes = state.driveStorage?.contiguousCompletedOffset()?.takeIf { it > 0L }
+                            val ackedTotalBytes = storageContigBytes ?: state.lastWsAckedBytes
+                            val isFinalChunk = totalChunks > 0 && nextContig >= totalChunks - 1
+                            val approxBytesDelta = chunksDelta.toLong() * (bytes.size.coerceAtLeast(1).toLong())
+                            if (chunksDelta >= DriveConstants.FLOW_CONTROL_ACK_EVERY_CHUNKS ||
+                                approxBytesDelta >= DriveConstants.FLOW_CONTROL_ACK_EVERY_BYTES ||
+                                isFinalChunk
+                            ) {
+                                state.driveStorage?.flushForAck()
+                                state.lastWsAckedChunk = nextContig
+                                sendWsRelay(
+                                    type = "transfer:chunk-ack",
+                                    targetDeviceId = state.senderDeviceId,
+                                    transferId = txId,
+                                    payload = JSONObject()
+                                        .put("index", nextContig)
+                                        .put("chunkIndex", nextContig)
+                                        .put("totalBytesAcked", ackedTotalBytes),
+                                )
+                            }
+                        }
+                    }
                 }
             }
-            "transfer:chunk-ack" -> {
+            "transfer:chunk-ack", "transfer:ack" -> {
                 val txId = frame.optString("transferId")
                 val payload = frame.optJSONObject("payload") ?: return
+                val chunkIdx = maxOf(payload.optInt("chunkIndex", -1), payload.optInt("index", -1))
                 val totalAckedBytes = payload.optLong("totalBytesAcked", -1L)
-                if (totalAckedBytes > 0) {
+                val wsFlow = outgoingWsFlow[txId]
+                val displayBytes = if (wsFlow != null) {
+                    wsFlow.onAck(chunkIdx, totalAckedBytes)
+                } else if (totalAckedBytes > 0L) {
+                    totalAckedBytes
+                } else null
+                if (displayBytes != null && displayBytes >= 0L) {
+                    val now = System.currentTimeMillis()
                     activeTransfers = activeTransfers.map { tx ->
                         if (tx.transferId != txId) tx
-                        else tx.copy(transferredBytes = totalAckedBytes.coerceAtMost(tx.totalBytes))
+                        else {
+                            val bounded = displayBytes.coerceAtMost(tx.totalBytes)
+                            val prog = if (tx.totalBytes > 0L) (bounded.toFloat() / tx.totalBytes.toFloat()).coerceIn(0f, 1f) else 1f
+                            val elapsedSec = if (wsFlow != null) ((now - wsFlow.startedAtMs) / 1000.0).coerceAtLeast(0.05) else 0.05
+                            val bps = if (wsFlow != null) bounded / elapsedSec else 0.0
+                            val remBytes = (tx.totalBytes - bounded).coerceAtLeast(0L)
+                            if (wsFlow != null) {
+                                tx.copy(
+                                    progress = prog,
+                                    transferredBytes = bounded,
+                                    speedLabel = formatSpeed(bps),
+                                    etaLabel = formatEta(remBytes, bps),
+                                )
+                            } else {
+                                tx.copy(progress = prog, transferredBytes = bounded)
+                            }
+                        }
                     }
+                    syncTransferNotification()
                 }
             }
             "transfer:pause" -> {
@@ -2071,7 +2190,9 @@ class TrustDropStore(
         if (!state.finalized.compareAndSet(false, true)) {
             return DriveFinalizationResult(sha256Verified = true, savedToLabel = "Downloads/TrustDrop/${state.fileName}")
         }
-        state.driveStorage?.flushAndClose()
+        state.wsWriteMutex.withLock {
+            state.driveStorage?.flushAndClose()
+        }
         activeTransfers = activeTransfers.map { tx ->
             if (tx.transferId != state.transferId) tx
             else tx.copy(
@@ -3729,6 +3850,13 @@ class TrustDropStore(
                         }
                         val chunkSize = 32 * 1024 // <= 44 KiB base64 JSON frame for proxy stability
                         val totalChunks = ((fileSizeBytes + chunkSize - 1) / chunkSize).toInt().coerceAtLeast(1)
+                        val wsFlow = OutgoingWsFlowState(
+                            totalBytes = fileSizeBytes,
+                            chunkBytes = chunkSize,
+                            startedAtMs = startedMs,
+                        )
+                        outgoingWsFlow[txId] = wsFlow
+                        try {
                         withContext(Dispatchers.IO) {
                             runCatching {
                                 ctx.contentResolver.openInputStream(Uri.parse(uriStr))?.use { input ->
@@ -3754,8 +3882,20 @@ class TrustDropStore(
                                                     sendWsRelay("transfer:cancel", targetDevice.deviceId, txId)
                                                     return@use "CANCELLED"
                                                 }
-                                                if (cur.state != TransferState.PAUSED) break
-                                                delay(120L)
+                                                if (cur.state == TransferState.PAUSED) {
+                                                    wsFlow.lastAckAtMs = System.currentTimeMillis()
+                                                    delay(120L)
+                                                    continue
+                                                }
+                                                if (!wsFlow.windowFull(idx, doneBytes)) break
+                                                if (System.currentTimeMillis() - wsFlow.lastAckAtMs >= DriveConstants.PEER_SILENCE_TIMEOUT_MS) {
+                                                    return@use "Receiver stopped acknowledging relayed chunks"
+                                                }
+                                                val waiter = CompletableDeferred<Unit>()
+                                                wsFlow.ackWakeup = waiter
+                                                if (!wsFlow.windowFull(idx, doneBytes)) break
+                                                withTimeoutOrNull(120L) { waiter.await() }
+                                                if (wsFlow.ackWakeup === waiter) wsFlow.ackWakeup = null
                                             }
                                             var offset = 0
                                             while (offset < chunkSize) {
@@ -3785,20 +3925,21 @@ class TrustDropStore(
                                             if (!sentChunk) return@use "Connection lost mid-transfer"
 
                                             doneBytes += offset.toLong()
+                                            val displayBytes = wsFlow.onSent(idx, doneBytes)
                                             val now = System.currentTimeMillis()
-                                            if (now - lastUiUpdateMs >= 80L || doneBytes >= fileSizeBytes) {
+                                            if (displayBytes != null && (now - lastUiUpdateMs >= 80L || displayBytes >= fileSizeBytes)) {
                                                 lastUiUpdateMs = now
-                                                val progress = (doneBytes.toFloat() / fileSizeBytes.toFloat()).coerceIn(0f, 1f)
+                                                val progress = (displayBytes.toFloat() / fileSizeBytes.toFloat()).coerceIn(0f, 1f)
                                                 val elapsedSec = ((now - startedMs) / 1000.0).coerceAtLeast(0.05)
-                                                val bps = doneBytes / elapsedSec
-                                                val remBytes = (fileSizeBytes - doneBytes).coerceAtLeast(0L)
+                                                val bps = displayBytes / elapsedSec
+                                                val remBytes = (fileSizeBytes - displayBytes).coerceAtLeast(0L)
 
                                                 withContext(Dispatchers.Main) {
                                                     activeTransfers = activeTransfers.map { tx ->
                                                         if (tx.transferId != txId) tx
                                                         else tx.copy(
                                                             progress = progress,
-                                                            transferredBytes = doneBytes,
+                                                            transferredBytes = displayBytes,
                                                             speedLabel = formatSpeed(bps),
                                                             etaLabel = formatEta(remBytes, bps),
                                                         )
@@ -3807,12 +3948,33 @@ class TrustDropStore(
                                                 syncTransferNotification()
                                             }
                                             idx += 1
-                                            delay(25L)
+                                            if (!wsFlow.receiverAcked) delay(15L)
+                                        }
+                                        // If receiver uses ACKs, wait briefly for final contiguous chunk ACK so Sender A & Receiver B finish in lockstep
+                                        if (wsFlow.receiverAcked) {
+                                            val finalAckDeadline = System.currentTimeMillis() + 8_000L
+                                            while (wsFlow.highestAckedChunk < totalChunks - 1 &&
+                                                System.currentTimeMillis() < finalAckDeadline
+                                            ) {
+                                                val cur = activeTransfers.firstOrNull { it.transferId == txId }
+                                                if (cur == null || cur.state == TransferState.CANCELLED) {
+                                                    sendWsRelay("transfer:cancel", targetDevice.deviceId, txId)
+                                                    return@use "CANCELLED"
+                                                }
+                                                val waiter = CompletableDeferred<Unit>()
+                                                wsFlow.ackWakeup = waiter
+                                                if (wsFlow.highestAckedChunk >= totalChunks - 1) break
+                                                withTimeoutOrNull(120L) { waiter.await() }
+                                                if (wsFlow.ackWakeup === waiter) wsFlow.ackWakeup = null
+                                            }
                                         }
                                     }
                                     null
                                 } ?: "Unable to read ${file.name} from device storage"
                             }.getOrElse { friendlyThrowable(it, "Failed reading ${file.name}") }
+                        }
+                        } finally {
+                            outgoingWsFlow.remove(txId)
                         }
                     }
                 }
