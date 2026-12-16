@@ -336,7 +336,7 @@ object DriveWireCodec {
                 TYPE_FRAME_ACK -> {
                     val txId = readStr(dis)
                     val highestContiguous = dis.readInt()
-                    val ackedBytes = dis.readLong()
+                    val ackedBytes = if (dis.available() >= 8) dis.readLong() else 0L
                     DriveFrame.FrameAck(txId, highestContiguous, ackedBytes)
                 }
                 else -> null
