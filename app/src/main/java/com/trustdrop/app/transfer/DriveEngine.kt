@@ -21,6 +21,10 @@ object DriveConstants {
     const val LAN_MAX_SLICE_BYTES: Int = 256 * 1024
     const val WEBRTC_MAX_SLICE_BYTES: Int = 32 * 1024
     const val MAX_WIRE_FRAME_BYTES: Int = 2 * 1024 * 1024
+    const val FLOW_CONTROL_MAX_IN_FLIGHT_BYTES: Long = 1024L * 1024L
+    const val FLOW_CONTROL_MAX_IN_FLIGHT_CHUNKS: Int = 12
+    const val FLOW_CONTROL_ACK_EVERY_CHUNKS: Int = 4
+    const val FLOW_CONTROL_ACK_EVERY_BYTES: Long = 256L * 1024L
 }
 
 data class ChunkRange(
@@ -137,6 +141,17 @@ class ChunkBitmap private constructor(
     }
 
     @Synchronized
+    fun highestContiguousChunkIndex(): Int {
+        if (size <= 0) return -1
+        var highest = -1
+        for (i in 0 until size) {
+            if (!getInternal(i)) break
+            highest = i
+        }
+        return highest
+    }
+
+    @Synchronized
     fun serialize(): ByteArray = bits.copyOf()
 
     companion object {
@@ -193,6 +208,12 @@ sealed interface DriveFrame {
         override val transferId: String,
         val paused: Boolean,
     ) : DriveFrame
+
+    data class FrameAck(
+        override val transferId: String,
+        val highestContiguousChunk: Int,
+        val ackedBytes: Long = 0L,
+    ) : DriveFrame
 }
 
 object DriveWireCodec {
@@ -203,6 +224,7 @@ object DriveWireCodec {
     private const val TYPE_ACK: Byte = 0x05
     private const val TYPE_CANCEL: Byte = 0x06
     private const val TYPE_PAUSE: Byte = 0x07
+    private const val TYPE_FRAME_ACK: Byte = 0x08
 
     fun encode(frame: DriveFrame): ByteArray {
         val baos = ByteArrayOutputStream(256)
@@ -250,6 +272,12 @@ object DriveWireCodec {
                 dos.writeByte(TYPE_PAUSE.toInt())
                 writeStr(dos, frame.transferId)
                 dos.writeBoolean(frame.paused)
+            }
+            is DriveFrame.FrameAck -> {
+                dos.writeByte(TYPE_FRAME_ACK.toInt())
+                writeStr(dos, frame.transferId)
+                dos.writeInt(frame.highestContiguousChunk)
+                dos.writeLong(frame.ackedBytes)
             }
         }
         dos.flush()
@@ -304,6 +332,12 @@ object DriveWireCodec {
                     val txId = readStr(dis)
                     val paused = dis.readBoolean()
                     DriveFrame.Pause(txId, paused)
+                }
+                TYPE_FRAME_ACK -> {
+                    val txId = readStr(dis)
+                    val highestContiguous = dis.readInt()
+                    val ackedBytes = dis.readLong()
+                    DriveFrame.FrameAck(txId, highestContiguous, ackedBytes)
                 }
                 else -> null
             }
@@ -400,6 +434,13 @@ class DriveResumeStorage(
 
     fun initialCompletedBytes(): Long = bitmap.completedBytes(totalBytes, chunkSize)
 
+    fun highestContiguousChunkIndex(): Int {
+        if (totalBytes <= 0L || totalChunks <= 0) return -1
+        synchronized(writeLock) {
+            return bitmap.highestContiguousChunkIndex()
+        }
+    }
+
     /**
      * Returns the exact contiguous byte offset from 0 verified in the resume bitmap and present
      * in [partFile], suitable for linear HTTP stream resume (LocalSend LAN path).
@@ -407,12 +448,10 @@ class DriveResumeStorage(
     fun contiguousCompletedOffset(): Long {
         if (totalBytes <= 0L) return 0L
         synchronized(writeLock) {
-            var contiguous = 0L
-            for (i in 0 until totalChunks) {
-                if (!bitmap.get(i)) break
-                val range = DriveChunker.chunkRange(i, totalBytes, chunkSize)
-                contiguous = range.offset + range.length.toLong()
-            }
+            val highest = bitmap.highestContiguousChunkIndex()
+            if (highest < 0) return 0L
+            val range = DriveChunker.chunkRange(highest, totalBytes, chunkSize)
+            val contiguous = range.offset + range.length.toLong()
             if (contiguous > 0L && (!partFile.exists() || partFile.length() < contiguous)) {
                 return 0L
             }
@@ -521,6 +560,13 @@ class DriveResumeStorage(
     fun persistBitmap() {
         synchronized(writeLock) {
             persistBitmapLocked()
+        }
+    }
+
+    fun flushForAck() {
+        synchronized(writeLock) {
+            persistBitmapLocked()
+            runCatching { raf?.channel?.force(false) }
         }
     }
 
