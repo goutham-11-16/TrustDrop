@@ -1,6 +1,13 @@
 name: trustdrop
+title: TrustDrop
 base: core22
 version: "1.0.0"
+license: MIT
+icon: snap/gui/icon.png
+contact: esambadigouthamreddy@gmail.com
+website: https://github.com/goutham-11-16/TrustDrop
+source-code: https://github.com/goutham-11-16/TrustDrop
+issues: https://github.com/goutham-11-16/TrustDrop/issues
 summary: Trusted cross-device file sharing for Phone, Android TV & Linux
 description: |
   TrustDrop lets you share files effortlessly across your own registered devices,
