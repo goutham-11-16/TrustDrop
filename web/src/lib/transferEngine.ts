@@ -6,8 +6,19 @@ import {
   encodeDriveFrame,
   selectChunkSize,
 } from './driveWireCodec';
+import { FLOW_CONTROL, SlidingWindowController } from './slidingWindow';
 import { bytesToBase64Export, base64ToBytes } from './crypto';
 import { IceServerSpec, TransferPath } from '../types/trustdrop';
+
+export { FLOW_CONTROL, SlidingWindowController };
+
+export interface DriveFrameTransport {
+  selectedPath: TransferPath;
+  sendFrame(frame: DriveFrame): Promise<boolean>;
+  receiveFrame(timeoutMs?: number): Promise<DriveFrame | null>;
+  setChunkAckHandler?(handler: ((chunkIndex: number) => void) | null): void;
+  setCloseHandler?(handler: (() => void) | null): void;
+}
 
 export type SendSignalingFn = (
   type: string,
@@ -33,6 +44,8 @@ export class WebRtcSession {
   private openResolve: ((ok: boolean) => void) | null = null;
   private openPromise: Promise<boolean>;
   private writableResolve: (() => void) | null = null;
+  private chunkAckHandler: ((chunkIndex: number) => void) | null = null;
+  private closeHandler: (() => void) | null = null;
   public selectedPath: TransferPath = 'WEBRTC_P2P';
 
   constructor(
@@ -116,6 +129,7 @@ export class WebRtcSession {
       this.openResolve = null;
       this.writableResolve?.();
       this.writableResolve = null;
+      this.closeHandler?.();
       this.pushFrame(null);
     };
 
@@ -138,7 +152,19 @@ export class WebRtcSession {
     }
   }
 
+  setChunkAckHandler(handler: ((chunkIndex: number) => void) | null) {
+    this.chunkAckHandler = handler;
+  }
+
+  setCloseHandler(handler: (() => void) | null) {
+    this.closeHandler = handler;
+  }
+
   private pushFrame(frame: DriveFrame | null) {
+    if (frame && frame.kind === 'chunk_ack' && frame.transferId === this.transferId && this.chunkAckHandler) {
+      this.chunkAckHandler(frame.chunkIndex);
+      return;
+    }
     const waiter = this.frameWaiters.shift();
     if (waiter) {
       waiter(frame);
@@ -243,6 +269,7 @@ export class WebRtcSession {
   close() {
     if (this.closed) return;
     this.closed = true;
+    this.closeHandler?.();
     try {
       this.dc?.close();
     } catch {
@@ -261,22 +288,23 @@ export class WebRtcSession {
 }
 
 export async function sendFileOverWebRtc(opts: {
-  session: WebRtcSession;
+  session: DriveFrameTransport;
   transferId: string;
-  file: File;
+  file: File | Blob & { name?: string };
   sha256Expected: string;
   isPaused: () => boolean;
   isCancelled: () => boolean;
   callbacks: TransferProgressCallbacks;
 }): Promise<{ ok: boolean; cancelled?: boolean; sha256Verified: boolean; path: TransferPath; error?: string }> {
   const { session, transferId, file, sha256Expected, isPaused, isCancelled, callbacks } = opts;
+  const fileName = 'name' in file && typeof file.name === 'string' && file.name ? file.name : 'file';
   const chunkSize = selectChunkSize(file.size);
   const totalChunks = file.size > 0 ? Math.ceil(file.size / chunkSize) : 0;
 
   const started = await session.sendFrame({
     kind: 'start',
     transferId,
-    fileName: file.name,
+    fileName,
     fileSize: file.size,
     chunkSize,
     sha256Expected,
@@ -294,90 +322,146 @@ export async function sendFileOverWebRtc(opts: {
     return (completedBitmap[byteIdx] & (1 << (idx % 8))) !== 0;
   };
 
-  let sentBytes = 0;
+  let initialDoneBytes = 0;
   for (let i = 0; i < totalChunks; i++) {
     if (isChunkDone(i)) {
       const start = i * chunkSize;
-      sentBytes += Math.min(chunkSize, file.size - start);
+      initialDoneBytes += Math.min(chunkSize, file.size - start);
     }
   }
+
+  const win = new SlidingWindowController({
+    totalBytes: file.size,
+    totalChunks,
+    initialCompletedBytes: initialDoneBytes,
+  });
+
   let lastProgressEmitMs = 0;
   const emitProgress = (force = false) => {
+    const reported = win.reportedBytes;
     const now = Date.now();
-    if (force || now - lastProgressEmitMs >= 80 || sentBytes >= file.size) {
+    if (force || now - lastProgressEmitMs >= 80 || reported >= file.size) {
       lastProgressEmitMs = now;
-      callbacks.onProgress(sentBytes, file.size, session.selectedPath);
+      callbacks.onProgress(reported, file.size, session.selectedPath);
     }
   };
+
+  session.setChunkAckHandler?.((chunkIndex) => {
+    win.onAck(chunkIndex);
+    emitProgress(win.ackedBytes >= file.size);
+  });
+  session.setCloseHandler?.(() => {
+    win.abort('Connection lost during transfer');
+  });
+
   emitProgress(true);
 
   let lastPausedSent = false;
-  for (let i = 0; i < totalChunks; i++) {
-    if (isChunkDone(i)) continue;
-    while (isPaused() && !isCancelled()) {
-      if (!lastPausedSent) {
-        lastPausedSent = true;
-        callbacks.onStateChange('PAUSED');
-        await session.sendFrame({ kind: 'pause', transferId, paused: true });
+  try {
+    for (let i = 0; i < totalChunks; i++) {
+      if (isChunkDone(i)) continue;
+      while (isPaused() && !isCancelled()) {
+        if (!lastPausedSent) {
+          lastPausedSent = true;
+          callbacks.onStateChange('PAUSED');
+          await session.sendFrame({ kind: 'pause', transferId, paused: true });
+        }
+        await new Promise((r) => setTimeout(r, 250));
       }
-      await new Promise((r) => setTimeout(r, 250));
-    }
-    if (lastPausedSent && !isCancelled()) {
-      lastPausedSent = false;
-      callbacks.onStateChange('TRANSFERRING');
-      await session.sendFrame({ kind: 'pause', transferId, paused: false });
-    }
-    if (isCancelled()) {
-      await session.sendFrame({ kind: 'cancel', transferId, reason: 'Cancelled by sender' });
-      return { ok: false, cancelled: true, sha256Verified: false, path: session.selectedPath };
-    }
-
-    const chunkStart = i * chunkSize;
-    const chunkEnd = Math.min(chunkStart + chunkSize, file.size);
-    const chunkBytes = new Uint8Array(await file.slice(chunkStart, chunkEnd).arrayBuffer());
-
-    const maxSlice = DRIVE_CONSTANTS.WEBRTC_MAX_SLICE_BYTES;
-    for (let sub = 0; sub < chunkBytes.length; sub += maxSlice) {
+      if (lastPausedSent && !isCancelled()) {
+        lastPausedSent = false;
+        callbacks.onStateChange('TRANSFERRING');
+        await session.sendFrame({ kind: 'pause', transferId, paused: false });
+      }
       if (isCancelled()) {
         await session.sendFrame({ kind: 'cancel', transferId, reason: 'Cancelled by sender' });
         return { ok: false, cancelled: true, sha256Verified: false, path: session.selectedPath };
       }
-      const slice = chunkBytes.subarray(sub, Math.min(sub + maxSlice, chunkBytes.length));
-      const ok = await session.sendFrame({
-        kind: 'chunk',
-        transferId,
-        index: i,
-        subOffset: sub,
-        chunkTotalLength: chunkBytes.length,
-        data: slice,
-      });
-      if (!ok) {
-        return { ok: false, sha256Verified: false, path: session.selectedPath, error: 'Connection lost during transfer' };
+
+      const chunkStart = i * chunkSize;
+      const chunkEnd = Math.min(chunkStart + chunkSize, file.size);
+      const chunkLen = chunkEnd - chunkStart;
+
+      // Enforce 1 MiB / max un-ACKed chunk sliding window once peer has engaged flow control
+      if (!win.canSend(chunkLen)) {
+        const cancelWatcher = setInterval(() => {
+          if (isCancelled()) win.abort('Cancelled by sender');
+        }, 150);
+        let slotOk = false;
+        try {
+          slotOk = await win.waitForSendSlot(chunkLen);
+        } finally {
+          clearInterval(cancelWatcher);
+        }
+        if (!slotOk) {
+          if (isCancelled()) {
+            await session.sendFrame({ kind: 'cancel', transferId, reason: 'Cancelled by sender' });
+            return { ok: false, cancelled: true, sha256Verified: false, path: session.selectedPath };
+          }
+          return { ok: false, sha256Verified: false, path: session.selectedPath, error: 'Connection lost during transfer' };
+        }
       }
-      sentBytes += slice.length;
-      emitProgress();
+
+      const chunkBytes = new Uint8Array(await file.slice(chunkStart, chunkEnd).arrayBuffer());
+
+      const maxSlice = DRIVE_CONSTANTS.WEBRTC_MAX_SLICE_BYTES;
+      for (let sub = 0; sub < chunkBytes.length; sub += maxSlice) {
+        if (isCancelled()) {
+          await session.sendFrame({ kind: 'cancel', transferId, reason: 'Cancelled by sender' });
+          return { ok: false, cancelled: true, sha256Verified: false, path: session.selectedPath };
+        }
+        const slice = chunkBytes.subarray(sub, Math.min(sub + maxSlice, chunkBytes.length));
+        const ok = await session.sendFrame({
+          kind: 'chunk',
+          transferId,
+          index: i,
+          subOffset: sub,
+          chunkTotalLength: chunkBytes.length,
+          data: slice,
+        });
+        if (!ok) {
+          return { ok: false, sha256Verified: false, path: session.selectedPath, error: 'Connection lost during transfer' };
+        }
+        win.onSliceSent(slice.length);
+        if (!win.hasPeerAck) emitProgress();
+      }
+      win.onChunkSent(i, chunkBytes.length);
+      if (!win.hasPeerAck) emitProgress();
     }
-  }
 
-  emitProgress(true);
-  callbacks.onStateChange('VERIFYING');
-  await session.sendFrame({ kind: 'complete', transferId });
+    emitProgress(true);
+    callbacks.onStateChange('VERIFYING');
+    await session.sendFrame({ kind: 'complete', transferId });
 
-  const ack = await session.receiveFrame(30_000);
-  if (!ack) {
+    const deadline = Date.now() + 30_000;
+    while (Date.now() < deadline) {
+      if (isCancelled()) {
+        return { ok: false, cancelled: true, sha256Verified: false, path: session.selectedPath };
+      }
+      const frame = await session.receiveFrame(Math.min(10_000, Math.max(100, deadline - Date.now())));
+      if (!frame) continue;
+      if (frame.kind === 'chunk_ack') {
+        win.onAck(frame.chunkIndex);
+        emitProgress(true);
+        continue;
+      }
+      if (frame.kind === 'cancel') {
+        return { ok: false, cancelled: true, sha256Verified: false, path: session.selectedPath, error: frame.reason };
+      }
+      if (frame.kind === 'ack') {
+        callbacks.onProgress(file.size, file.size, session.selectedPath);
+        return { ok: true, sha256Verified: frame.sha256Verified, path: session.selectedPath };
+      }
+    }
     return { ok: false, sha256Verified: false, path: session.selectedPath, error: 'Timed out waiting for receiver verification' };
+  } finally {
+    session.setChunkAckHandler?.(null);
+    session.setCloseHandler?.(null);
   }
-  if (ack.kind === 'cancel') {
-    return { ok: false, cancelled: true, sha256Verified: false, path: session.selectedPath, error: ack.reason };
-  }
-  if (ack.kind === 'ack') {
-    return { ok: true, sha256Verified: ack.sha256Verified, path: session.selectedPath };
-  }
-  return { ok: false, sha256Verified: false, path: session.selectedPath, error: 'Unexpected completion frame' };
 }
 
 export async function receiveFileOverWebRtc(opts: {
-  session: WebRtcSession;
+  session: DriveFrameTransport;
   transferId: string;
   fileName: string;
   expectedSize: number;
@@ -416,10 +500,30 @@ export async function receiveFileOverWebRtc(opts: {
   let currentChunkIndex = -1;
   let currentChunkBuf: Uint8Array | null = null;
   let currentChunkFilled = 0;
+  let chunksSinceAck = 0;
+  let bytesSinceAck = 0;
+  let completedChunks = 0;
 
-  const flushChunk = async (buf: Uint8Array) => {
+  const flushChunk = async (chunkIndex: number, buf: Uint8Array) => {
     hasher.update(buf);
     memoryChunks.push(buf as unknown as BlobPart);
+    chunksSinceAck += 1;
+    bytesSinceAck += buf.length;
+    completedChunks += 1;
+    const isFinalChunk = totalChunks > 0 && (chunkIndex >= totalChunks - 1 || completedChunks >= totalChunks);
+    if (
+      chunksSinceAck >= FLOW_CONTROL.ACK_INTERVAL_CHUNKS ||
+      bytesSinceAck >= FLOW_CONTROL.ACK_INTERVAL_BYTES ||
+      isFinalChunk
+    ) {
+      chunksSinceAck = 0;
+      bytesSinceAck = 0;
+      await session.sendFrame({
+        kind: 'chunk_ack',
+        transferId,
+        chunkIndex,
+      });
+    }
   };
 
   while (true) {
@@ -443,7 +547,7 @@ export async function receiveFileOverWebRtc(opts: {
     if (frame.kind === 'chunk') {
       if (currentChunkIndex !== frame.index || !currentChunkBuf) {
         if (currentChunkBuf && currentChunkFilled > 0) {
-          await flushChunk(currentChunkBuf.subarray(0, currentChunkFilled));
+          await flushChunk(currentChunkIndex, currentChunkBuf.subarray(0, currentChunkFilled));
         }
         currentChunkIndex = frame.index;
         currentChunkBuf = new Uint8Array(frame.chunkTotalLength);
@@ -454,7 +558,7 @@ export async function receiveFileOverWebRtc(opts: {
       receivedBytes += frame.data.length;
       emitProgress();
       if (currentChunkFilled >= frame.chunkTotalLength) {
-        await flushChunk(currentChunkBuf);
+        await flushChunk(frame.index, currentChunkBuf);
         currentChunkBuf = null;
         currentChunkFilled = 0;
       }
@@ -462,7 +566,7 @@ export async function receiveFileOverWebRtc(opts: {
     }
     if (frame.kind === 'complete') {
       if (currentChunkBuf && currentChunkFilled > 0) {
-        await flushChunk(currentChunkBuf.subarray(0, currentChunkFilled));
+        await flushChunk(currentChunkIndex, currentChunkBuf.subarray(0, currentChunkFilled));
         currentChunkBuf = null;
       }
       break;
@@ -476,15 +580,17 @@ export async function receiveFileOverWebRtc(opts: {
   const sha256Hex = `sha256:${hasher.digest('hex')}`;
   const verified = !autoVerifySha256 || !expectedClean.startsWith('sha256:') || sha256Hex === expectedClean;
 
-  const blob = new Blob(memoryChunks);
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = fileName;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 10_000);
+  if (typeof document !== 'undefined' && typeof URL?.createObjectURL === 'function') {
+    const blob = new Blob(memoryChunks);
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = fileName;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10_000);
+  }
 
   await session.sendFrame({
     kind: 'ack',
@@ -506,45 +612,127 @@ export async function receiveFileOverWebRtc(opts: {
 export async function sendFileOverWsRelay(opts: {
   transferId: string;
   targetDeviceId: string;
-  file: File;
+  file: File | (Blob & { name?: string });
   sendSignaling: SendSignalingFn;
-  waitForAck: (transferId: string, timeoutMs: number) => Promise<boolean>;
+  registerAckHandler: (
+    transferId: string,
+    onAck: (chunkIndex: number, totalBytesAcked?: number) => void,
+  ) => () => void;
+  getBufferedAmount?: () => number;
   isPaused: () => boolean;
   isCancelled: () => boolean;
   callbacks: TransferProgressCallbacks;
 }): Promise<{ ok: boolean; cancelled?: boolean; error?: string }> {
-  const { transferId, targetDeviceId, file, sendSignaling, waitForAck, isPaused, isCancelled, callbacks } = opts;
-  const chunkBytesSize = 64 * 1024; // <= 115,000 chars base64
+  const {
+    transferId,
+    targetDeviceId,
+    file,
+    sendSignaling,
+    registerAckHandler,
+    getBufferedAmount,
+    isPaused,
+    isCancelled,
+    callbacks,
+  } = opts;
+  const fileName = 'name' in file && typeof file.name === 'string' && file.name ? file.name : 'file';
+  const chunkBytesSize = 64 * 1024; // <= 88 KiB base64 JSON frame
   const totalChunks = Math.max(1, Math.ceil(file.size / chunkBytesSize));
-  let sent = 0;
+  const win = new SlidingWindowController({ totalBytes: file.size, totalChunks });
 
-  for (let i = 0; i < totalChunks; i++) {
-    while (isPaused() && !isCancelled()) {
-      callbacks.onStateChange('PAUSED');
-      await new Promise((r) => setTimeout(r, 250));
+  let lastUiUpdateMs = 0;
+  const emitProgress = (force = false) => {
+    const reported = win.reportedBytes;
+    const now = Date.now();
+    if (force || now - lastUiUpdateMs >= 80 || reported >= file.size) {
+      lastUiUpdateMs = now;
+      callbacks.onProgress(reported, file.size, 'TURN_RELAY');
     }
-    if (isCancelled()) {
-      sendSignaling('transfer:cancel', targetDeviceId, transferId, { reason: 'Cancelled by sender' });
-      return { ok: false, cancelled: true };
+  };
+
+  let drainResolve: (() => void) | null = null;
+  const unregister = registerAckHandler(transferId, (chunkIndex, totalBytesAcked) => {
+    win.onAck(chunkIndex, totalBytesAcked);
+    emitProgress(win.ackedBytes >= file.size);
+    if (win.inFlightChunks === 0 && drainResolve) {
+      drainResolve();
+      drainResolve = null;
     }
-    callbacks.onStateChange('TRANSFERRING');
-    const start = i * chunkBytesSize;
-    const end = Math.min(start + chunkBytesSize, file.size);
-    const buf = new Uint8Array(await file.slice(start, end).arrayBuffer());
-    const dataB64 = bytesToBase64Export(buf);
-    const ok = sendSignaling('transfer:chunk', targetDeviceId, transferId, {
-      index: i,
-      totalChunks,
-      dataB64,
-    });
-    if (!ok) return { ok: false, error: 'WebSocket disconnected during relay transfer' };
-    sent += buf.length;
-    callbacks.onProgress(sent, file.size, 'TURN_RELAY');
-    if (i % 4 === 3 || i === totalChunks - 1) {
-      await waitForAck(transferId, 10_000).catch(() => false);
+  });
+
+  try {
+    for (let i = 0; i < totalChunks; i++) {
+      while (isPaused() && !isCancelled()) {
+        callbacks.onStateChange('PAUSED');
+        await new Promise((r) => setTimeout(r, 250));
+      }
+      if (isCancelled()) {
+        sendSignaling('transfer:cancel', targetDeviceId, transferId, { reason: 'Cancelled by sender' });
+        return { ok: false, cancelled: true };
+      }
+
+      const start = i * chunkBytesSize;
+      const end = Math.min(start + chunkBytesSize, file.size);
+      const chunkLen = end - start;
+
+      // Enforce sliding window once peer ACKs arrive; legacy peer falls back to WS buffer check
+      if (!win.canSend(chunkLen)) {
+        const cancelWatcher = setInterval(() => {
+          if (isCancelled()) win.abort('Cancelled by sender');
+        }, 150);
+        let slotOk = false;
+        try {
+          slotOk = await win.waitForSendSlot(chunkLen);
+        } finally {
+          clearInterval(cancelWatcher);
+        }
+        if (!slotOk) {
+          sendSignaling('transfer:cancel', targetDeviceId, transferId, { reason: 'Cancelled by sender' });
+          return { ok: false, cancelled: true };
+        }
+      } else if (!win.hasPeerAck && getBufferedAmount) {
+        let waits = 0;
+        while (getBufferedAmount() > 256 * 1024 && waits < 200 && !isCancelled()) {
+          await new Promise((r) => setTimeout(r, 25));
+          waits += 1;
+        }
+      }
+
+      callbacks.onStateChange('TRANSFERRING');
+      const buf = new Uint8Array(await file.slice(start, end).arrayBuffer());
+      const dataB64 = bytesToBase64Export(buf);
+      const ok = sendSignaling('transfer:chunk', targetDeviceId, transferId, {
+        index: i,
+        offset: start,
+        totalChunks,
+        dataB64,
+        fileName,
+        fileSizeBytes: file.size,
+      });
+      if (!ok) return { ok: false, error: 'WebSocket disconnected during relay transfer' };
+
+      win.onSliceSent(buf.length);
+      win.onChunkSent(i, buf.length);
+      if (!win.hasPeerAck) {
+        emitProgress();
+      }
     }
+
+    // If peer supports chunk ACKs, briefly await the final chunk ACK so progress hits 100% cleanly
+    if (win.hasPeerAck && win.inFlightChunks > 0) {
+      await Promise.race([
+        new Promise<void>((resolve) => {
+          drainResolve = resolve;
+        }),
+        new Promise<void>((resolve) => setTimeout(resolve, 10_000)),
+      ]);
+      drainResolve = null;
+    }
+
+    emitProgress(true);
+    return { ok: true };
+  } finally {
+    unregister();
   }
-  return { ok: true };
 }
 
 export { base64ToBytes };

@@ -39,6 +39,7 @@ import {
 } from '../lib/crypto';
 import { consumeGoogleRedirectResult, signInWithGoogleWeb } from '../lib/firebase';
 import {
+  FLOW_CONTROL,
   WebRtcSession,
   receiveFileOverWebRtc,
   sendFileOverWebRtc,
@@ -312,7 +313,7 @@ export const TrustDropProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const rtcSessionsRef = useRef<Map<string, WebRtcSession>>(new Map());
   const transferControlRef = useRef<Map<string, { paused: boolean; cancelled: boolean; targetDeviceId: string }>>(new Map());
   const pendingAcceptRef = useRef<Map<string, (accepted: { ok: boolean; lanIps?: string[]; lanPort?: number; lanToken?: string }) => void>>(new Map());
-  const wsAckWaitersRef = useRef<Map<string, (ok: boolean) => void>>(new Map());
+  const wsChunkAckHandlersRef = useRef<Map<string, (chunkIndex: number, totalBytesAcked?: number) => void>>(new Map());
   const pendingOffersRef = useRef<Map<string, IncomingTransferRequest>>(new Map());
   const wsRelayRxRef = useRef<
     Map<
@@ -330,6 +331,8 @@ export const TrustDropProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         sha256Expected: string;
         startedAt: number;
         lastUiEmitAt: number;
+        chunksSinceAck: number;
+        bytesSinceAck: number;
       }
     >
   >(new Map());
@@ -802,11 +805,13 @@ export const TrustDropProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           }
           return;
         }
-        if (type === 'transfer:chunk-ack') {
-          const waiter = wsAckWaitersRef.current.get(transferId);
-          if (waiter) {
-            wsAckWaitersRef.current.delete(transferId);
-            waiter(true);
+        if (type === 'transfer:chunk-ack' || type === 'transfer:ack') {
+          const handler = wsChunkAckHandlersRef.current.get(transferId);
+          if (handler) {
+            const chunkIndex = Number(payload.chunkIndex ?? payload.index ?? -1);
+            const totalBytesAcked =
+              payload.totalBytesAcked !== undefined ? Number(payload.totalBytesAcked) : undefined;
+            handler(chunkIndex, Number.isFinite(totalBytesAcked) ? totalBytesAcked : undefined);
           }
           return;
         }
@@ -840,6 +845,8 @@ export const TrustDropProvider: React.FC<{ children: React.ReactNode }> = ({ chi
               sha256Expected: offer?.sha256Expected || '',
               startedAt: Date.now(),
               lastUiEmitAt: 0,
+              chunksSinceAck: 0,
+              bytesSinceAck: 0,
             };
             wsRelayRxRef.current.set(transferId, rx);
             upsertActiveTransfer({
@@ -866,6 +873,8 @@ export const TrustDropProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           if (!rx.chunks.has(idx)) {
             rx.chunks.set(idx, bytes);
             rx.receivedBytes += bytes.length;
+            rx.chunksSinceAck += 1;
+            rx.bytesSinceAck += bytes.length;
           }
           rx.totalChunks = Number(payload.totalChunks || rx.totalChunks);
           const nowMs = Date.now();
@@ -884,7 +893,20 @@ export const TrustDropProvider: React.FC<{ children: React.ReactNode }> = ({ chi
               state: 'TRANSFERRING',
             });
           }
-          sendSignaling('transfer:chunk-ack', fromDeviceId, transferId, { index: idx });
+          const isFinalChunk = rx.chunks.size >= rx.totalChunks || idx >= rx.totalChunks - 1;
+          if (
+            rx.chunksSinceAck >= FLOW_CONTROL.ACK_INTERVAL_CHUNKS ||
+            rx.bytesSinceAck >= FLOW_CONTROL.ACK_INTERVAL_BYTES ||
+            isFinalChunk
+          ) {
+            rx.chunksSinceAck = 0;
+            rx.bytesSinceAck = 0;
+            sendSignaling('transfer:chunk-ack', fromDeviceId, transferId, {
+              index: idx,
+              chunkIndex: idx,
+              totalBytesAcked: rx.receivedBytes,
+            });
+          }
           return;
         }
         if (type === 'transfer:complete') {
@@ -1616,16 +1638,15 @@ export const TrustDropProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             targetDeviceId: target.deviceId,
             file,
             sendSignaling,
-            waitForAck: (id, ms) =>
-              new Promise((resolve) => {
-                wsAckWaitersRef.current.set(id, resolve);
-                window.setTimeout(() => {
-                  if (wsAckWaitersRef.current.has(id)) {
-                    wsAckWaitersRef.current.delete(id);
-                    resolve(false);
-                  }
-                }, ms);
-              }),
+            registerAckHandler: (id, onAck) => {
+              wsChunkAckHandlersRef.current.set(id, onAck);
+              return () => {
+                if (wsChunkAckHandlersRef.current.get(id) === onAck) {
+                  wsChunkAckHandlersRef.current.delete(id);
+                }
+              };
+            },
+            getBufferedAmount: () => wsRef.current?.bufferedAmount ?? 0,
             isPaused: () => Boolean(transferControlRef.current.get(transferId)?.paused),
             isCancelled: () => Boolean(transferControlRef.current.get(transferId)?.cancelled),
             callbacks: {
@@ -1758,6 +1779,7 @@ export const TrustDropProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     (transferId: string) => {
       pendingOffersRef.current.delete(transferId);
       wsRelayRxRef.current.delete(transferId);
+      wsChunkAckHandlersRef.current.delete(transferId);
       const rtc = rtcSessionsRef.current.get(transferId);
       if (rtc) {
         rtc.close();

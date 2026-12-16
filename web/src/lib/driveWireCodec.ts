@@ -56,6 +56,11 @@ export type DriveFrame =
       kind: 'pause';
       transferId: string;
       paused: boolean;
+    }
+  | {
+      kind: 'chunk_ack';
+      transferId: string;
+      chunkIndex: number;
     };
 
 const TYPE_START = 0x01;
@@ -65,6 +70,7 @@ const TYPE_COMPLETE = 0x04;
 const TYPE_ACK = 0x05;
 const TYPE_CANCEL = 0x06;
 const TYPE_PAUSE = 0x07;
+const TYPE_CHUNK_ACK = 0x08;
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -220,6 +226,11 @@ export function encodeDriveFrame(frame: DriveFrame): Uint8Array {
       w.writeStr(frame.transferId);
       w.writeBoolean(frame.paused);
       break;
+    case 'chunk_ack':
+      w.writeByte(TYPE_CHUNK_ACK);
+      w.writeStr(frame.transferId);
+      w.writeInt(frame.chunkIndex);
+      break;
   }
   return w.toUint8Array();
 }
@@ -283,6 +294,12 @@ export function decodeDriveFrame(bytes: Uint8Array): DriveFrame | null {
           kind: 'pause',
           transferId: r.readStr(),
           paused: r.readBoolean(),
+        };
+      case TYPE_CHUNK_ACK:
+        return {
+          kind: 'chunk_ack',
+          transferId: r.readStr(),
+          chunkIndex: r.readInt(),
         };
       default:
         return null;

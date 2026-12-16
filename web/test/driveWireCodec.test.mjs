@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { decodeDriveFrame, encodeDriveFrame } from '../src/lib/driveWireCodec.ts';
 
-test('DriveWireCodec round-trips all 7 frame types cleanly', () => {
+test('DriveWireCodec round-trips all 8 frame types cleanly', () => {
   const frames = [
     {
       kind: 'start',
@@ -29,6 +29,7 @@ test('DriveWireCodec round-trips all 7 frame types cleanly', () => {
     { kind: 'ack', transferId: 'tx_1', sha256Verified: true, savedTo: 'Downloads/photo.png' },
     { kind: 'cancel', transferId: 'tx_1', reason: 'User cancelled' },
     { kind: 'pause', transferId: 'tx_1', paused: true },
+    { kind: 'chunk_ack', transferId: 'tx_1', chunkIndex: 7 },
   ];
 
   for (const frame of frames) {
