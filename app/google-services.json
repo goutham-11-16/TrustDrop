@@ -14,11 +14,35 @@
       },
       "oauth_client": [
         {
+          "client_id": "836533628567-4tvlequ1ifcnsrap7km4cpt5h7tv2b2o.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.goutham.trustdrop",
+            "certificate_hash": "5fa0c26dcf309756efa947297e9d4d2a749f9ac8"
+          }
+        },
+        {
+          "client_id": "836533628567-gmv7jjfttb2gjtcpfovieqj7m664rci7.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.goutham.trustdrop",
+            "certificate_hash": "4602a92587a3b8b4c07f69c3a15a2f084693a734"
+          }
+        },
+        {
           "client_id": "836533628567-lm5aj8e7cbitrhm07cgat0lmqch5uj6d.apps.googleusercontent.com",
           "client_type": 1,
           "android_info": {
             "package_name": "com.goutham.trustdrop",
             "certificate_hash": "9ab201b26707df7237a03894c39caee599603fcd"
+          }
+        },
+        {
+          "client_id": "836533628567-tja3bprlo0041r65pgofqdrespbfi38n.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.goutham.trustdrop",
+            "certificate_hash": "baf82e2f0c1da55536f72aa2a23f45643c0511a1"
           }
         },
         {
