@@ -16,6 +16,9 @@ import javax.swing.SwingUtilities
 object LinuxFilePicker {
 
     fun pickMultipleFiles(title: String = "Select Files to Send"): List<File> {
+        val portal = runXdgPortalFilePicker(title = title, multiple = true, directory = false)
+        if (portal != null) return portal
+
         val zenity = runZenityFilePicker(title = title, multiple = true, directory = false)
         if (zenity != null) return zenity
 
@@ -26,15 +29,119 @@ object LinuxFilePicker {
     }
 
     fun pickSingleFile(title: String = "Select File"): File? {
-        return runZenityFilePicker(title = title, multiple = false, directory = false)?.firstOrNull()
+        return runXdgPortalFilePicker(title = title, multiple = false, directory = false)?.firstOrNull()
+            ?: runZenityFilePicker(title = title, multiple = false, directory = false)?.firstOrNull()
             ?: runKdialogFilePicker(title = title, multiple = false, directory = false)?.firstOrNull()
             ?: runSwingPicker(title = title, multiple = false, directory = false).firstOrNull()
     }
 
     fun pickDirectory(title: String = "Select Download Folder", initialDir: File? = null): File? {
-        return runZenityFilePicker(title = title, multiple = false, directory = true, initialDir = initialDir)?.firstOrNull()
+        return runXdgPortalFilePicker(title = title, multiple = false, directory = true, initialDir = initialDir)?.firstOrNull()
+            ?: runZenityFilePicker(title = title, multiple = false, directory = true, initialDir = initialDir)?.firstOrNull()
             ?: runKdialogFilePicker(title = title, multiple = false, directory = true, initialDir = initialDir)?.firstOrNull()
             ?: runSwingPicker(title = title, multiple = false, directory = true, initialDir = initialDir).firstOrNull()
+    }
+
+    private fun runXdgPortalFilePicker(
+        title: String,
+        multiple: Boolean,
+        directory: Boolean,
+        initialDir: File? = null,
+    ): List<File>? {
+        return runCatching {
+            val script = """
+                import os, re, subprocess, sys, time, urllib.parse
+
+                title = sys.argv[1]
+                multiple = sys.argv[2] == "1"
+                directory = sys.argv[3] == "1"
+                current_folder = sys.argv[4]
+
+                token = f"td_{os.getpid()}_{int(time.time() * 1000)}"
+                opts = [
+                    f"'handle_token': <'{token}'>",
+                    f"'multiple': <{'true' if multiple else 'false'}>",
+                    f"'directory': <{'true' if directory else 'false'}>",
+                ]
+                if current_folder and os.path.isdir(current_folder):
+                    b = current_folder.encode("utf-8") + b"\x00"
+                    arr = ", ".join(f"byte {hex(x)}" for x in b)
+                    opts.append(f"'current_folder': <[{arr}]>")
+                opts_str = "{" + ", ".join(opts) + "}"
+
+                mon = subprocess.Popen(
+                    ["gdbus", "monitor", "--session", "--dest", "org.freedesktop.portal.Desktop"],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                )
+                try:
+                    out = subprocess.check_output(
+                        [
+                            "gdbus", "call", "--session",
+                            "--dest", "org.freedesktop.portal.Desktop",
+                            "--object-path", "/org/freedesktop/portal/desktop",
+                            "--method", "org.freedesktop.portal.FileChooser.OpenFile",
+                            "", title, opts_str,
+                        ],
+                        stderr=subprocess.DEVNULL,
+                        text=True,
+                    ).strip()
+                    m = re.search(r"objectpath\s+'([^']+)'|'([^']+)'", out)
+                    req_path = (m.group(1) or m.group(2)) if m else ""
+                    if not req_path:
+                        sys.exit(2)
+
+                    buf = []
+                    matched = False
+                    for line in mon.stdout:
+                        if not matched:
+                            if req_path in line and "Response" in line:
+                                matched = True
+                                buf.append(line)
+                        else:
+                            if line.startswith("/org/freedesktop/portal/"):
+                                break
+                            buf.append(line)
+                        joined = "".join(buf)
+                        if matched and ("'uris':" in joined or "uint32 1" in joined or "uint32 2" in joined):
+                            if "uint32 1" in joined or "uint32 2" in joined:
+                                sys.exit(1)
+                            for uri in re.findall(r"'(file://[^']+)'", joined):
+                                path = urllib.parse.unquote(urllib.parse.urlparse(uri).path)
+                                if path:
+                                    print(path)
+                            sys.exit(0)
+                    sys.exit(2)
+                finally:
+                    mon.terminate()
+            """.trimIndent()
+            val startDir = initialDir?.takeIf { it.exists() }?.absolutePath.orEmpty()
+            val proc = ProcessBuilder(
+                "python3",
+                "-c",
+                script,
+                title,
+                if (multiple) "1" else "0",
+                if (directory) "1" else "0",
+                startDir,
+            ).redirectErrorStream(false).start()
+            val finished = proc.waitFor(120, TimeUnit.SECONDS)
+            if (!finished) {
+                proc.destroyForcibly()
+                return@runCatching null
+            }
+            val code = proc.exitValue()
+            if (code == 1) return@runCatching emptyList()
+            if (code != 0) return@runCatching null
+            proc.inputStream.bufferedReader(Charsets.UTF_8).readText()
+                .lineSequence()
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .map { File(it) }
+                .filter { it.exists() }
+                .toList()
+        }.getOrNull()
     }
 
     private fun runZenityFilePicker(

@@ -146,7 +146,7 @@ fun TrustDropTheme(
     val scaledDensity = remember(baseDensity) {
         Density(
             density = baseDensity.density,
-            fontScale = (baseDensity.fontScale * 1.28f).coerceAtLeast(1.25f),
+            fontScale = (baseDensity.fontScale * 1.45f).coerceAtLeast(1.42f),
         )
     }
 

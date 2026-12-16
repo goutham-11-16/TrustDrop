@@ -172,7 +172,7 @@ fun main(args: Array<String>) {
         val appScope = remember { CoroutineScope(SupervisorJob() + Dispatchers.Main) }
         val store = remember { TrustDropStore(scope = appScope) }
         var isWindowVisible by remember { mutableStateOf(!startMinimized || !traySupported) }
-        val windowState = rememberWindowState(size = DpSize(620.dp, 880.dp))
+        val windowState = rememberWindowState(size = DpSize(660.dp, 900.dp))
         val appIcon = painterResource("icon.png")
 
         DisposableEffect(Unit) {
