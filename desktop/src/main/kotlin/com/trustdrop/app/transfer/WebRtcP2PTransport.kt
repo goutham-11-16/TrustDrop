@@ -43,11 +43,12 @@ class WebRtcP2PTransport(
 
     override val path: TransferPath = TransferPath.WEBRTC_P2P
     override val maxSliceBytes: Int = DriveConstants.WEBRTC_MAX_SLICE_BYTES
-    override val highWaterMarkBytes: Long = DriveConstants.DEFAULT_HIGH_WATER_BYTES
+    override val highWaterMarkBytes: Long = DriveConstants.MAX_IN_FLIGHT_BYTES
 
     private val closed = AtomicBoolean(false)
     private val remoteDescSet = AtomicBoolean(false)
     private val pendingIceCandidates = Collections.synchronizedList(mutableListOf<RTCIceCandidate>())
+    private val sendLock = Any()
 
     private val incomingFrames = Channel<DriveFrame>(capacity = Channel.UNLIMITED)
     private val channelOpened = CompletableDeferred<Boolean>()
@@ -98,7 +99,7 @@ class WebRtcP2PTransport(
         dataChannel = dc
         dc.registerObserver(object : RTCDataChannelObserver {
             override fun onBufferedAmountChange(previousAmount: Long) {
-                if (dc.bufferedAmount < highWaterMarkBytes / 2L) {
+                if (dc.bufferedAmount <= highWaterMarkBytes / 2L) {
                     writableWakeup?.complete(Unit)
                 }
             }
@@ -197,12 +198,17 @@ class WebRtcP2PTransport(
         }
     }
 
+    override fun bufferedAmountBytes(): Long = dataChannel?.bufferedAmount?.coerceAtLeast(0L) ?: 0L
+
     override suspend fun send(frame: DriveFrame): Boolean {
         val dc = dataChannel ?: return false
         if (closed.get() || dc.state != RTCDataChannelState.OPEN) return false
         val raw = DriveWireCodec.encode(frame)
         return runCatching {
-            dc.send(RTCDataChannelBuffer(ByteBuffer.wrap(raw), true))
+            synchronized(sendLock) {
+                if (closed.get() || dc.state != RTCDataChannelState.OPEN) return false
+                dc.send(RTCDataChannelBuffer(ByteBuffer.wrap(raw), true))
+            }
             true
         }.getOrDefault(false)
     }
@@ -215,13 +221,17 @@ class WebRtcP2PTransport(
 
     override suspend fun awaitWritable(highWaterBytes: Long) {
         val dc = dataChannel ?: return
-        while (!closed.get() && dc.state == RTCDataChannelState.OPEN && dc.bufferedAmount > highWaterBytes) {
+        val limit = highWaterBytes.coerceAtLeast(DriveConstants.WEBRTC_MAX_SLICE_BYTES.toLong())
+        while (!closed.get() && dc.state == RTCDataChannelState.OPEN && dc.bufferedAmount > limit) {
             val waiter = CompletableDeferred<Unit>()
             writableWakeup = waiter
-            if (dc.bufferedAmount <= highWaterBytes) break
+            if (dc.bufferedAmount <= limit) {
+                if (writableWakeup === waiter) writableWakeup = null
+                break
+            }
             withTimeoutOrNull(150L) { waiter.await() }
             if (writableWakeup === waiter) writableWakeup = null
-            if (dc.bufferedAmount > highWaterBytes) delay(15L)
+            if (dc.bufferedAmount > limit) delay(15L)
         }
     }
 
