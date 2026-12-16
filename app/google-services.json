@@ -7,6 +7,43 @@
   "client": [
     {
       "client_info": {
+        "mobilesdk_app_id": "1:836533628567:android:1fe0de42726f78801ec3d2",
+        "android_client_info": {
+          "package_name": "com.goutham.trustdrop"
+        }
+      },
+      "oauth_client": [
+        {
+          "client_id": "836533628567-lm5aj8e7cbitrhm07cgat0lmqch5uj6d.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.goutham.trustdrop",
+            "certificate_hash": "9ab201b26707df7237a03894c39caee599603fcd"
+          }
+        },
+        {
+          "client_id": "836533628567-eisge12pbv1rvpr1nkk2okbg4a702g6r.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
+      "api_key": [
+        {
+          "current_key": "AIzaSyDTKQf7TkMJ-xIFiXf-d4aK0H8tpDUPycc"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": [
+            {
+              "client_id": "836533628567-eisge12pbv1rvpr1nkk2okbg4a702g6r.apps.googleusercontent.com",
+              "client_type": 3
+            }
+          ]
+        }
+      }
+    },
+    {
+      "client_info": {
         "mobilesdk_app_id": "1:836533628567:android:19bb57ddc836298b1ec3d2",
         "android_client_info": {
           "package_name": "com.trustdrop.app"

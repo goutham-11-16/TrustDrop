@@ -22,7 +22,7 @@ android {
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "com.trustdrop.app"
+        applicationId = "com.goutham.trustdrop"
         minSdk = 26
         targetSdk = 35
         versionCode = 1
