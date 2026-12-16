@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Privacy Policy — TrustDrop</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0b0d12;
+      --card: #131722;
+      --border: #23293a;
+      --text: #e5e7eb;
+      --muted: #9ca3af;
+      --accent: #60a5fa;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 32px 16px 64px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      line-height: 1.65;
+    }
+    main {
+      max-width: 780px;
+      margin: 0 auto;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 32px;
+    }
+    h1 { margin: 0 0 6px; font-size: 1.9rem; }
+    h2 { margin: 28px 0 10px; font-size: 1.15rem; color: #fff; }
+    p, li { color: var(--text); }
+    .meta { color: var(--muted); font-size: 0.92rem; margin-bottom: 24px; }
+    a { color: var(--accent); }
+    ul { padding-left: 20px; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>TrustDrop Privacy Policy</h1>
+    <p class="meta">
+      Package: <code>com.goutham.trustdrop</code> &middot; Effective Date: December 16, 2026 &middot; Developer: Goutham Reddy
+    </p>
+
+    <p>
+      TrustDrop ("the App") is a cross-device file sharing application for Android, Android TV, Linux, and Web.
+      This Privacy Policy explains what information TrustDrop accesses, how it is used, and your choices.
+    </p>
+
+    <h2>1. Information We Process</h2>
+    <ul>
+      <li><strong>Quick Transfer (No Sign-In Required):</strong> You can send and receive files using one-time QR codes or links without creating an account or providing personal information.</li>
+      <li><strong>Optional Account &amp; Google Sign-In:</strong> If you choose to create an account or sign in with Google (powered by Firebase Authentication), we store your chosen username, display name, email address (when linked via Google Sign-In), registered device names, public device keys, and trusted contact/group relationships to enable automatic device pairing across your devices.</li>
+      <li><strong>Push Notifications:</strong> If you enable notifications, Firebase Cloud Messaging (FCM) device tokens are stored to deliver transfer requests and status alerts.</li>
+      <li><strong>Transferred Files:</strong> Files are transferred directly between devices over your local network (LAN) or encrypted WebRTC DataChannels, or routed in transit via our WebSocket relay when a direct peer-to-peer connection is unavailable. TrustDrop does not permanently store your transferred file contents on central servers.</li>
+    </ul>
+
+    <h2>2. Device Permissions</h2>
+    <ul>
+      <li><strong>Camera:</strong> Used solely when you choose to scan a QR code for device pairing or quick file transfers. Camera frames are processed locally and never recorded or uploaded.</li>
+      <li><strong>Photos, Media &amp; Storage:</strong> Used solely to let you choose files to send and save incoming files to your device.</li>
+      <li><strong>Network / Wi-Fi &amp; Foreground Service:</strong> Used to discover nearby TrustDrop devices on your local network and keep active user-initiated file transfers running reliably.</li>
+      <li><strong>Notifications:</strong> Used to display transfer progress and incoming transfer requests.</li>
+    </ul>
+
+    <h2>3. Data Security &amp; Third-Party Services</h2>
+    <p>
+      All communication with TrustDrop backend services is encrypted in transit using HTTPS/TLS, and peer-to-peer transfers use encrypted channels with SHA-256 integrity verification. TrustDrop uses Google Firebase (Authentication and Cloud Messaging) strictly for optional sign-in and push notifications. TrustDrop contains <strong>no ads</strong> and does <strong>not</strong> sell or rent your personal data to third parties.
+    </p>
+
+    <h2>4. Data Retention &amp; Deletion</h2>
+    <p>
+      Account and device pairing records remain active while you use the service. You may unlink devices at any time in the App or request deletion of your account and associated server records by emailing
+      <a href="mailto:esambadigouthamreddy@gmail.com">esambadigouthamreddy@gmail.com</a>.
+    </p>
+
+    <h2>5. Contact</h2>
+    <p>
+      If you have questions about this Privacy Policy or data deletion requests, contact:<br />
+      <strong>Goutham Reddy</strong> &mdash;
+      <a href="mailto:esambadigouthamreddy@gmail.com">esambadigouthamreddy@gmail.com</a>
+    </p>
+  </main>
+</body>
+</html>
