@@ -13,11 +13,15 @@ apps:
   trustdrop:
     command: bin/TrustDrop
     desktop: share/applications/trustdrop.desktop
+    environment:
+      LD_LIBRARY_PATH: $SNAP/usr/lib/x86_64-linux-gnu:$SNAP/lib/runtime/lib:$LD_LIBRARY_PATH
+      LIBGL_DRIVERS_PATH: $SNAP/usr/lib/x86_64-linux-gnu/dri
     plugs:
       - network
       - network-bind
       - desktop
       - desktop-legacy
+      - opengl
       - x11
       - wayland
       - home
@@ -35,6 +39,12 @@ parts:
       - libxi6
       - libfontconfig1
       - libfreetype6
+      - libgl1
+      - libglx0
+      - libglvnd0
+      - libegl1
+      - libglu1-mesa
+      - libgl1-mesa-dri
     override-prime: |
       craftctl default
       mkdir -p $CRAFT_PRIME/share/applications $CRAFT_PRIME/share/icons/hicolor/512x512/apps
