@@ -104,9 +104,28 @@ export async function requestJson<T = Record<string, unknown>>(
     }
     if (!res.ok) {
       const serverErr = typeof parsed.error === 'string' ? parsed.error.trim() : '';
+      let detailHint = '';
+      const details = parsed.details as
+        | { formErrors?: unknown[]; fieldErrors?: Record<string, unknown[]> }
+        | undefined;
+      if (details && typeof details === 'object') {
+        const formFirst = Array.isArray(details.formErrors) ? details.formErrors.find((v) => typeof v === 'string') : undefined;
+        if (typeof formFirst === 'string' && formFirst.trim()) {
+          detailHint = formFirst.trim();
+        } else if (details.fieldErrors && typeof details.fieldErrors === 'object') {
+          for (const [field, msgs] of Object.entries(details.fieldErrors)) {
+            if (Array.isArray(msgs) && typeof msgs[0] === 'string' && msgs[0].trim()) {
+              detailHint = `${field}: ${msgs[0].trim()}`;
+              break;
+            }
+          }
+        }
+      }
+      const combinedServerErr =
+        serverErr && detailHint ? `${serverErr} (${detailHint})` : serverErr;
       const msg =
-        serverErr && serverErr.toLowerCase() !== 'something went wrong'
-          ? serverErr
+        combinedServerErr && combinedServerErr.toLowerCase() !== 'something went wrong'
+          ? combinedServerErr
           : res.status === 401
             ? 'Session expired — please sign in again'
             : res.status === 429
@@ -405,7 +424,7 @@ export const TrustDropApi = {
   },
 
   async rotateInviteCode(serverUrl: string, token: string, backup?: string): Promise<string> {
-    const res = await requestJson<{ inviteCode: string }>(serverUrl, '/auth/invite/rotate', {
+    const res = await requestJson<{ inviteCode: string }>(serverUrl, '/auth/invite-code/rotate', {
       method: 'POST',
       token,
       body: {},
@@ -495,7 +514,7 @@ export const TrustDropApi = {
     params: { deviceName: string; deviceType: DeviceType; publicKey: string },
     backup?: string,
   ): Promise<DeviceLinkStartInfo> {
-    return requestJson(serverUrl, '/auth/device-link/start', {
+    return requestJson(serverUrl, '/auth/link/start', {
       method: 'POST',
       body: params,
       backupServerUrl: backup,
@@ -510,7 +529,7 @@ export const TrustDropApi = {
   ): Promise<DeviceLinkPollResult> {
     const res = await requestJson<Record<string, unknown>>(
       serverUrl,
-      `/auth/device-link/${encodeURIComponent(linkId)}?linkToken=${encodeURIComponent(linkToken)}`,
+      `/auth/link/${encodeURIComponent(linkId)}?linkToken=${encodeURIComponent(linkToken)}`,
       { backupServerUrl: backup },
     );
     const status = res.status === 'APPROVED' || res.status === 'EXPIRED' ? res.status : 'PENDING';
@@ -526,7 +545,7 @@ export const TrustDropApi = {
     linkTokenOrCode: string,
     backup?: string,
   ): Promise<UserDevice> {
-    const res = await requestJson<{ device: Record<string, unknown> }>(serverUrl, '/auth/device-link/approve', {
+    const res = await requestJson<{ device: Record<string, unknown> }>(serverUrl, '/auth/link/approve', {
       method: 'POST',
       token,
       body: { linkTokenOrCode },
@@ -536,11 +555,20 @@ export const TrustDropApi = {
   },
 
   async getPasskeyRegisterOptions(serverUrl: string, token: string, backup?: string) {
-    return requestJson<{ challengeId: string; optionsJson: PublicKeyCredentialCreationOptionsJSON }>(
+    const res = await requestJson<{
+      challengeId: string;
+      options?: PublicKeyCredentialCreationOptionsJSON;
+      optionsJson?: PublicKeyCredentialCreationOptionsJSON;
+    }>(
       serverUrl,
       '/auth/passkey/register/options',
       { method: 'POST', token, body: {}, backupServerUrl: backup },
     );
+    const optionsJson = res.optionsJson ?? res.options;
+    if (!res.challengeId || !optionsJson?.challenge) {
+      throw new Error('Server returned invalid passkey registration options');
+    }
+    return { challengeId: res.challengeId, optionsJson };
   },
 
   async verifyPasskeyRegister(
@@ -549,24 +577,38 @@ export const TrustDropApi = {
     params: { challengeId: string; registrationJson: unknown; label?: string },
     backup?: string,
   ) {
-    return requestJson<{ passkeyCount: number }>(serverUrl, '/auth/passkey/register/verify', {
-      method: 'POST',
-      token,
-      body: params,
-      backupServerUrl: backup,
-    });
+    return requestJson<{ registered?: boolean; credentialId?: string; passkeyCount?: number }>(
+      serverUrl,
+      '/auth/passkey/register/verify',
+      {
+        method: 'POST',
+        token,
+        body: params,
+        backupServerUrl: backup,
+      },
+    );
   },
 
   async getPasskeyLoginOptions(serverUrl: string, usernameOrHandle?: string, backup?: string) {
-    return requestJson<{ challengeId: string; optionsJson: PublicKeyCredentialRequestOptionsJSON }>(
+    const cleanHandle = usernameOrHandle?.trim();
+    const res = await requestJson<{
+      challengeId: string;
+      options?: PublicKeyCredentialRequestOptionsJSON;
+      optionsJson?: PublicKeyCredentialRequestOptionsJSON;
+    }>(
       serverUrl,
       '/auth/passkey/login/options',
       {
         method: 'POST',
-        body: usernameOrHandle ? { usernameOrHandle } : {},
+        body: cleanHandle ? { usernameOrHandle: cleanHandle } : {},
         backupServerUrl: backup,
       },
     );
+    const optionsJson = res.optionsJson ?? res.options;
+    if (!res.challengeId || !optionsJson?.challenge) {
+      throw new Error('Server returned invalid passkey sign-in options');
+    }
+    return { challengeId: res.challengeId, optionsJson };
   },
 
   async verifyPasskeyLogin(
