@@ -196,6 +196,7 @@ fun OnboardingScreen(
                                 }
                             } else null,
                             isGoogleBusy = store?.restoreBusy == true,
+                            googleError = store?.restoreError,
                             onRestore = if (store != null) {
                                 {
                                     runCatching { focusManager.clearFocus(force = true) }
@@ -274,6 +275,7 @@ private fun ColumnScope.WelcomeStep(
     onContinue: () -> Unit,
     onGoogleSignIn: (() -> Unit)? = null,
     isGoogleBusy: Boolean = false,
+    googleError: String? = null,
     onRestore: (() -> Unit)? = null,
 ) {
     Spacer(Modifier.height(24.dp))
@@ -318,6 +320,17 @@ private fun ColumnScope.WelcomeStep(
 
     Spacer(Modifier.weight(1f))
     Spacer(Modifier.height(16.dp))
+    if (!googleError.isNullOrBlank()) {
+        Text(
+            text = googleError,
+            style = MaterialTheme.typography.bodySmall,
+            color = Color(0xFFFCA5A5),
+            textAlign = TextAlign.Center,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(bottom = 10.dp),
+        )
+    }
     if (onGoogleSignIn != null) {
         OnboardingPillButton(
             label = if (isGoogleBusy) "Signing in with Google…" else "Continue with Google",

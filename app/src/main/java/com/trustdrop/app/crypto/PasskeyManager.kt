@@ -12,9 +12,11 @@ import androidx.credentials.GetCredentialRequest
 import androidx.credentials.GetPublicKeyCredentialOption
 import androidx.credentials.PublicKeyCredential
 import androidx.credentials.exceptions.CreateCredentialException
+import androidx.credentials.exceptions.GetCredentialCancellationException
 import androidx.credentials.exceptions.GetCredentialException
 import com.google.android.gms.tasks.Task
 import com.google.android.libraries.identity.googleid.GetGoogleIdOption
+import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.GoogleAuthProvider
@@ -106,15 +108,25 @@ object PasskeyManager {
             ?: return Result.failure(IllegalStateException("Google Sign-In requires an active window"))
         return try {
             val cm = CredentialManager.create(activity)
-            val googleIdOption = GetGoogleIdOption.Builder()
-                .setFilterByAuthorizedAccounts(false)
-                .setServerClientId(resolveWebClientId(activity))
-                .setAutoSelectEnabled(false)
-                .build()
-            val req = GetCredentialRequest.Builder()
-                .addCredentialOption(googleIdOption)
-                .build()
-            val res = cm.getCredential(activity, req)
+            val serverClientId = resolveWebClientId(activity)
+            val res = try {
+                val googleIdOption = GetGoogleIdOption.Builder()
+                    .setFilterByAuthorizedAccounts(false)
+                    .setServerClientId(serverClientId)
+                    .setAutoSelectEnabled(false)
+                    .build()
+                cm.getCredential(
+                    activity,
+                    GetCredentialRequest.Builder().addCredentialOption(googleIdOption).build(),
+                )
+            } catch (err: GetCredentialException) {
+                if (err is GetCredentialCancellationException) throw err
+                val signInWithGoogleOption = GetSignInWithGoogleOption.Builder(serverClientId).build()
+                cm.getCredential(
+                    activity,
+                    GetCredentialRequest.Builder().addCredentialOption(signInWithGoogleOption).build(),
+                )
+            }
             val cred = res.credential
             if (cred !is CustomCredential || cred.type != GoogleIdTokenCredential.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
                 return Result.failure(IllegalStateException("Selected credential is not a Google account"))
@@ -134,8 +146,12 @@ object PasskeyManager {
                     displayName = firebaseUser.displayName ?: googleCred.displayName,
                 ),
             )
+        } catch (err: GetCredentialCancellationException) {
+            Result.failure(IllegalStateException("Google Sign-In cancelled"))
         } catch (err: GetCredentialException) {
-            Result.failure(IllegalStateException(err.errorMessage?.toString() ?: "Google Sign-In cancelled or no Google account available"))
+            val detail = err.errorMessage?.toString()?.takeIf { it.isNotBlank() }
+                ?: err.type.substringAfterLast('.')
+            Result.failure(IllegalStateException("Google Sign-In unavailable ($detail)"))
         } catch (err: Throwable) {
             Result.failure(err)
         }
