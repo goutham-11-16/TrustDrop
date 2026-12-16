@@ -36,11 +36,22 @@ object PlatformInfo {
         return File(home)
     }
 
+    fun snapBaseDir(): File? {
+        if (!isLinux) return null
+        val snap = System.getenv("SNAP")?.takeIf { it.isNotBlank() } ?: return null
+        val userBase = System.getenv("SNAP_USER_COMMON")?.takeIf { it.isNotBlank() }
+            ?: System.getenv("SNAP_USER_DATA")?.takeIf { it.isNotBlank() }
+            ?: return null
+        return File(userBase)
+    }
+
     fun configDir(): File {
         val dir = if (isWindows) {
             val appData = System.getenv("APPDATA")?.takeIf { it.isNotBlank() }
                 ?: File(userHomeDir(), "AppData\\Roaming").absolutePath
             File(appData, "TrustDrop")
+        } else if (snapBaseDir() != null) {
+            File(snapBaseDir()!!, "config/trustdrop")
         } else {
             val xdg = System.getenv("XDG_CONFIG_HOME")?.takeIf { it.isNotBlank() }
                 ?: File(userHomeDir(), ".config").absolutePath
@@ -54,6 +65,8 @@ object PlatformInfo {
             val localAppData = System.getenv("LOCALAPPDATA")?.takeIf { it.isNotBlank() }
                 ?: File(userHomeDir(), "AppData\\Local").absolutePath
             File(localAppData, "TrustDrop")
+        } else if (snapBaseDir() != null) {
+            File(snapBaseDir()!!, "data/trustdrop")
         } else {
             val xdg = System.getenv("XDG_DATA_HOME")?.takeIf { it.isNotBlank() }
                 ?: File(userHomeDir(), ".local/share").absolutePath

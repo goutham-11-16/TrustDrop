@@ -345,6 +345,7 @@ private fun configureLinuxWindowClassAndIcons(): String {
 }
 
 private fun ensureLocalDesktopIntegration(wmClass: String) {
+    if (!System.getenv("SNAP").isNullOrBlank()) return
     runCatching {
         val home = System.getProperty("user.home").orEmpty().ifBlank { return }
         val dataHome = System.getenv("XDG_DATA_HOME")?.takeIf { it.isNotBlank() }

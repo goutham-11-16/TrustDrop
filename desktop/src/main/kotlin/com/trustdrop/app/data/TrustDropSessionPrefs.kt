@@ -275,6 +275,11 @@ class TrustDropSessionPrefs(
 
     companion object {
         fun resolveXdgDir(envName: String, fallbackSubdir: String): File {
+            val snapBase = PlatformInfo.snapBaseDir()
+            if (snapBase != null) {
+                val sub = if (envName == "XDG_CONFIG_HOME") "config/trustdrop" else "data/trustdrop"
+                return File(snapBase, sub).apply { mkdirs() }
+            }
             val base = System.getenv(envName)?.takeIf { it.isNotBlank() }
                 ?: File(System.getProperty("user.home").orEmpty().ifBlank { "/tmp" }, fallbackSubdir).absolutePath
             return File(base, "trustdrop").apply { mkdirs() }

@@ -8,8 +8,13 @@ import java.io.File
  */
 object LinuxAutostart {
     private fun autostartFile(): File {
-        val cfgHome = System.getenv("XDG_CONFIG_HOME")?.takeIf { it.isNotBlank() }
-            ?: File(System.getProperty("user.home").orEmpty().ifBlank { "/tmp" }, ".config").absolutePath
+        val snapBase = PlatformInfo.snapBaseDir()
+        val cfgHome = if (snapBase != null) {
+            File(snapBase, "config").absolutePath
+        } else {
+            System.getenv("XDG_CONFIG_HOME")?.takeIf { it.isNotBlank() }
+                ?: File(System.getProperty("user.home").orEmpty().ifBlank { "/tmp" }, ".config").absolutePath
+        }
         return File(File(cfgHome, "autostart"), "trustdrop.desktop")
     }
 

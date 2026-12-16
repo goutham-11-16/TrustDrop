@@ -31,3 +31,4 @@ backend/data/
 .env.*
 !.env.example
 .firebase/
+*.snap
