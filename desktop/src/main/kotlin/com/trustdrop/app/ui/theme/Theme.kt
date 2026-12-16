@@ -12,12 +12,15 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.platform.Font
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.sp
 
 enum class ThemeMode(val label: String) {
@@ -139,9 +142,18 @@ fun TrustDropTheme(
     val target = if (darkTheme) DarkColors else LightColors
     val animatedScheme = animatedColorScheme(target)
 
+    val baseDensity = LocalDensity.current
+    val scaledDensity = remember(baseDensity) {
+        Density(
+            density = baseDensity.density,
+            fontScale = (baseDensity.fontScale * 1.28f).coerceAtLeast(1.25f),
+        )
+    }
+
     CompositionLocalProvider(
         LocalIsDarkTheme provides darkTheme,
         LocalContentColor provides animatedScheme.onBackground,
+        LocalDensity provides scaledDensity,
     ) {
         MaterialTheme(
             colorScheme = animatedScheme,
