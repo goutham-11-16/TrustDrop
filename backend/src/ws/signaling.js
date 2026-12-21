@@ -813,6 +813,7 @@ export function createSignalingHub({ config, db, pubSubFactory = null, fcm = nul
       const token = headerToken || url.searchParams.get('token');
       const claims = verifyAccessToken(token, config.tokenSecret);
       if (!claims?.userId || !claims?.deviceId) {
+        console.warn(`[trustdrop-ws] upgrade 401: invalid or expired token (hasToken=${Boolean(token)})`);
         socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
         socket.destroy();
         return;
@@ -820,6 +821,7 @@ export function createSignalingHub({ config, db, pubSubFactory = null, fcm = nul
       if (claims.jti) {
         const revokedJwt = await db.get('SELECT jti FROM revoked_tokens WHERE jti = $1', [claims.jti]);
         if (revokedJwt) {
+          console.warn(`[trustdrop-ws device=${claims.deviceId}] upgrade 401: revoked jti=${claims.jti}`);
           socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
           socket.destroy();
           return;
@@ -834,6 +836,9 @@ export function createSignalingHub({ config, db, pubSubFactory = null, fcm = nul
         }
       }
       if (existingDevCount >= MAX_SOCKETS_PER_DEVICE || existingUserSockets >= MAX_SOCKETS_PER_USER) {
+        console.warn(
+          `[trustdrop-ws device=${claims.deviceId}] upgrade 429: devSockets=${existingDevCount}, userSockets=${existingUserSockets}`,
+        );
         socket.write('HTTP/1.1 429 Too Many Requests\r\n\r\n');
         socket.destroy();
         return;
@@ -845,6 +850,9 @@ export function createSignalingHub({ config, db, pubSubFactory = null, fcm = nul
         [claims.deviceId, claims.userId],
       );
       if (!row || row.revoked_at !== null) {
+        console.warn(
+          `[trustdrop-ws device=${claims.deviceId}] upgrade 401: device missing or revoked (revoked_at=${row?.revoked_at ?? 'missing'})`,
+        );
         socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
         socket.destroy();
         return;
@@ -858,7 +866,8 @@ export function createSignalingHub({ config, db, pubSubFactory = null, fcm = nul
           displayName: row.display_name,
         });
       });
-    } catch {
+    } catch (err) {
+      console.error('[trustdrop-ws] upgrade unexpected error:', err?.message || err);
       socket.destroy();
     }
   }

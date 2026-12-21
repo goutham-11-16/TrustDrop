@@ -91,12 +91,44 @@ function loadSettings(): TrustDropSettings {
   }
 }
 
+function isJwtExpiringSoon(token: string, skewSeconds = 45): boolean {
+  try {
+    const parts = token.split('.');
+    if (parts.length < 2) return true;
+    const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
+    const payload = JSON.parse(atob(padded)) as { exp?: number };
+    if (typeof payload.exp !== 'number') return false;
+    return payload.exp * 1000 <= Date.now() + skewSeconds * 1000;
+  } catch {
+    return false;
+  }
+}
+
+function healRealtimeEndpoints(parsed: PersistedAuth): PersistedAuth {
+  const cur = (parsed.serverUrl || '').trim().replace(/\/+$/, '');
+  const def = DEFAULT_BACKEND_URL.trim().replace(/\/+$/, '');
+  if ((!cur || cur.includes('.vercel.app')) && def && !def.includes('.vercel.app')) {
+    return {
+      ...parsed,
+      serverUrl: def,
+      backupServerUrl: parsed.backupServerUrl || (cur.includes('.vercel.app') ? cur : DEFAULT_BACKUP_BACKEND_URL),
+    };
+  }
+  return parsed;
+}
+
 function loadAuth(): PersistedAuth | null {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as PersistedAuth;
-    return parsed?.token && parsed?.deviceId ? parsed : null;
+    if (!parsed?.token || !parsed?.deviceId) return null;
+    const healed = healRealtimeEndpoints(parsed);
+    if (healed !== parsed) {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(healed));
+    }
+    return healed;
   } catch {
     return null;
   }
@@ -107,7 +139,7 @@ function loadGuestAuth(): PersistedAuth | null {
     const raw = sessionStorage.getItem(GUEST_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as PersistedAuth;
-    return parsed?.token && parsed?.deviceId ? parsed : null;
+    return parsed?.token && parsed?.deviceId ? healRealtimeEndpoints(parsed) : null;
   } catch {
     return null;
   }
@@ -422,6 +454,52 @@ export const TrustDropProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     showToast('Backend endpoints updated');
   }, [showToast]);
 
+  const refreshPromiseRef = useRef<Promise<PersistedAuth> | null>(null);
+
+  const refreshSessionToken = useCallback(async (sess: PersistedAuth): Promise<PersistedAuth> => {
+    if (refreshPromiseRef.current) return refreshPromiseRef.current;
+    if (!sess.refreshToken) {
+      throw new ApiError(401, 'Session expired — please sign in again');
+    }
+    const task = (async () => {
+      try {
+        const refreshed = await TrustDropApi.refreshTokens(sess.serverUrl, sess.refreshToken!, sess.backupServerUrl);
+        const updated: PersistedAuth = {
+          ...sess,
+          token: refreshed.token,
+          refreshToken: refreshed.refreshToken,
+        };
+        if (activeSessionRef.current?.deviceId === sess.deviceId) {
+          if (auth) {
+            localStorage.setItem(STORAGE_KEY, JSON.stringify(updated));
+            setAuth(updated);
+          } else {
+            sessionStorage.setItem(GUEST_KEY, JSON.stringify(updated));
+            setGuestAuth(updated);
+          }
+          activeSessionRef.current = updated;
+        }
+        return updated;
+      } catch (err) {
+        const code = (err as { statusCode?: number })?.statusCode;
+        if (code === 401 || code === 403) {
+          if (auth) {
+            localStorage.removeItem(STORAGE_KEY);
+            setAuth(null);
+          } else {
+            sessionStorage.removeItem(GUEST_KEY);
+            setGuestAuth(null);
+          }
+        }
+        throw err;
+      } finally {
+        refreshPromiseRef.current = null;
+      }
+    })();
+    refreshPromiseRef.current = task;
+    return task;
+  }, [auth]);
+
   const withValidToken = useCallback(
     async <T,>(fn: (session: PersistedAuth) => Promise<T>): Promise<T> => {
       const sess = activeSessionRef.current;
@@ -431,25 +509,13 @@ export const TrustDropProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       } catch (err: unknown) {
         const status = (err as { statusCode?: number })?.statusCode;
         if (status === 401 && sess.refreshToken) {
-          const refreshed = await TrustDropApi.refreshTokens(sess.serverUrl, sess.refreshToken, sess.backupServerUrl);
-          const updated: PersistedAuth = {
-            ...sess,
-            token: refreshed.token,
-            refreshToken: refreshed.refreshToken,
-          };
-          if (auth) {
-            localStorage.setItem(STORAGE_KEY, JSON.stringify(updated));
-            setAuth(updated);
-          } else {
-            sessionStorage.setItem(GUEST_KEY, JSON.stringify(updated));
-            setGuestAuth(updated);
-          }
+          const updated = await refreshSessionToken(sess);
           return fn(updated);
         }
         throw err;
       }
     },
-    [auth],
+    [refreshSessionToken],
   );
 
   const sendSignaling = useCallback(
@@ -667,14 +733,33 @@ export const TrustDropProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     let closedByEffect = false;
     let reconnectTimer: number | null = null;
     let pingTimer: number | null = null;
+    let forceRefreshNext = isJwtExpiringSoon(activeSession.token);
+    let consecutiveFailures = 0;
 
-    const connect = () => {
+    const connect = async () => {
       if (closedByEffect) return;
-      const url = `${wsEndpoint(activeSession.serverUrl)}?token=${encodeURIComponent(activeSession.token)}`;
+      let current = activeSessionRef.current;
+      if (!current) return;
+
+      if ((forceRefreshNext || isJwtExpiringSoon(current.token)) && current.refreshToken) {
+        forceRefreshNext = false;
+        try {
+          current = await refreshSessionToken(current);
+        } catch (err) {
+          const status = (err as { statusCode?: number })?.statusCode;
+          if (status === 401 || status === 403 || closedByEffect) return;
+        }
+      }
+      if (closedByEffect) return;
+
+      const url = `${wsEndpoint(current.serverUrl)}?token=${encodeURIComponent(current.token)}`;
       const ws = new WebSocket(url);
       wsRef.current = ws;
+      let opened = false;
 
       ws.onopen = () => {
+        opened = true;
+        consecutiveFailures = 0;
         setWsConnected(true);
         pingTimer = window.setInterval(() => {
           if (ws.readyState === WebSocket.OPEN) {
@@ -683,12 +768,21 @@ export const TrustDropProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         }, 25_000);
       };
 
-      ws.onclose = () => {
+      ws.onclose = (ev) => {
         setWsConnected(false);
-        if (pingTimer) window.clearInterval(pingTimer);
-        if (!closedByEffect) {
-          reconnectTimer = window.setTimeout(connect, 4000);
+        if (pingTimer) {
+          window.clearInterval(pingTimer);
+          pingTimer = null;
         }
+        if (closedByEffect) return;
+        if (ev.code === 4001 || ev.code === 4002 || (!opened && ev.code === 1006)) {
+          forceRefreshNext = true;
+        }
+        const delayMs = Math.min(15_000, 1500 * Math.pow(2, Math.min(consecutiveFailures, 4)));
+        consecutiveFailures += 1;
+        reconnectTimer = window.setTimeout(() => {
+          void connect();
+        }, delayMs);
       };
 
       ws.onerror = () => {
@@ -707,6 +801,16 @@ export const TrustDropProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         const fromDeviceId = String(msg.fromDeviceId || '');
         const payload = (msg.payload || {}) as Record<string, unknown>;
 
+        if (type === 'session:migrated') {
+          forceRefreshNext = true;
+          const sess = activeSessionRef.current;
+          if (sess?.refreshToken) {
+            refreshSessionToken(sess)
+              .then(() => refreshAllRef.current())
+              .catch(() => {});
+          }
+          return;
+        }
         if (type === 'presence:update' || type === 'contacts:updated' || type === 'groups:updated' || type === 'profile:updated') {
           refreshAllRef.current();
           return;
@@ -974,14 +1078,14 @@ export const TrustDropProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       };
     };
 
-    connect();
+    void connect();
     return () => {
       closedByEffect = true;
       if (reconnectTimer) window.clearTimeout(reconnectTimer);
       if (pingTimer) window.clearInterval(pingTimer);
       wsRef.current?.close();
     };
-  }, [activeSession?.token, activeSession?.serverUrl]);
+  }, [activeSession?.deviceId, activeSession?.serverUrl, refreshSessionToken]);
 
   // 15s concurrent server sync while signed in
   useEffect(() => {
