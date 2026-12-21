@@ -7,6 +7,8 @@ Share files directly between your own devices, household Android TV, and trusted
 - **Web App**: https://trustdrop-app-1116.web.app/
 - **Linux (Snap Store)**: https://snapcraft.io/trustdrop
 - **Privacy Policy**: https://trustdrop-app-1116.web.app/privacy.html
+- **Benchmarks**: [BENCHMARKS.md](./BENCHMARKS.md)
+- **Security & Threat Model**: [SECURITY.md](./SECURITY.md)
 - **License**: [MIT](./LICENSE)
 
 ---
