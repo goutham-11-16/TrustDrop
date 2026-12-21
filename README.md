@@ -5,29 +5,44 @@
 Share files directly between your own devices, household Android TV, and trusted contacts over local Wi-Fi (LAN) or encrypted peer-to-peer WebRTC DataChannels with SHA-256 verification and real-time progress.
 
 - **Web App**: https://trustdrop-app-1116.web.app/
+- **Linux (Snap Store)**: https://snapcraft.io/trustdrop
 - **Privacy Policy**: https://trustdrop-app-1116.web.app/privacy.html
 - **License**: [MIT](./LICENSE)
+
+---
+
+## Install & Use
+
+### Linux Desktop (Snap)
+```bash
+sudo snap install trustdrop
+```
+Available on the Snap Store: https://snapcraft.io/trustdrop
+
+### Web Browser
+Open **https://trustdrop-app-1116.web.app/** on any desktop or mobile browser—no installation required.
+
+### Android & Android TV
+Built with Kotlin & Jetpack Compose (`app/`), including a dedicated Leanback TV UI (`TvMainActivity`). *(Currently in Google Play Closed Testing.)*
 
 ---
 
 ## Features
 
 - **Quick Transfer (No Sign-In Needed)**: Drop files immediately using a one-time QR code or link.
-- **Multi-Transport Delivery**:
+- **Smart Multi-Transport Delivery**:
   1. **Local LAN** (fast local Wi-Fi discovery & HTTP transfer)
-  2. **Encrypted WebRTC P2P** (DataChannel with sliding-window flow control)
-  3. **WebSocket Relay Fallback** (when direct P2P is blocked by NAT/firewalls)
-- **End-to-End Verification**: Every completed transfer is verified with **SHA-256**.
+  2. **Encrypted WebRTC P2P** (DataChannel with sliding-window flow control so sender and receiver progress stay synchronized)
+  3. **WebSocket Relay Fallback** (automatic fallback when direct P2P is blocked by NAT/firewalls)
+- **End-to-End Integrity**: Every completed transfer is verified with **SHA-256** and supports pause/resume.
 - **Trusted Identity & Multi-Device Sync**:
   - Sign in with Google (Firebase Auth), create an `@username` account, or restore via **Recovery Key**, **Passkey**, or **Device-Link QR**.
-  - Each device holds its own cryptographic keypair.
+  - Each device holds its own Ed25519 cryptographic keypair; transfers target specific devices or paired contacts.
 - **Android TV & Household Sharing**:
-  - Dedicated Leanback TV UI (`TvMainActivity`) with Quick Receive QR, Send to Device, TV History, and Share TV Access QR for family members.
-- **Cross-Platform**:
-  - **Android & Android TV** (`app/`, Kotlin + Jetpack Compose)
-  - **Linux & Windows Desktop** (`desktop/`, Compose Multiplatform + Snap packaging in `snap/`)
-  - **Web** (`web/`, React + TypeScript + Vite)
-  - **Backend** (`backend/`, Node.js + Express + WebSocket signaling + PostgreSQL/SQLite + FCM)
+  - Dedicated TV dashboard with **Quick Receive QR**, **Send to Device**, **TV History**, and **Share TV Access QR** so family members can drop files directly to the TV.
+- **Security & Privacy**:
+  - Files transfer directly peer-to-peer (or ephemerally in transit over WSS relay) and are never permanently stored on central servers.
+  - All signaling and API traffic uses HTTPS/WSS.
 
 ---
 
