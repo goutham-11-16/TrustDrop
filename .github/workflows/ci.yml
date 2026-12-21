@@ -70,6 +70,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+      - uses: gradle/actions/setup-gradle@v4
       - name: Install backend dependencies for Kotlin E2E test
         working-directory: backend
         run: npm ci
