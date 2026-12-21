@@ -485,6 +485,16 @@ export const OnboardingScreen: React.FC<OnboardingProps> = ({ onOpenGuestQuickTr
             )}
           </GlassCard>
         )}
+        <div style={{ textAlign: 'center', marginTop: 18, fontSize: 12, color: 'rgba(255,255,255,0.55)' }}>
+          <a
+            href="/privacy.html"
+            target="_blank"
+            rel="noopener noreferrer"
+            style={{ color: 'rgba(255,255,255,0.72)', textDecoration: 'underline' }}
+          >
+            Privacy Policy
+          </a>
+        </div>
       </div>
     </div>
   );

@@ -6,7 +6,8 @@
   "scripts": {
     "dev": "vite --port 5173",
     "build": "tsc -b && vite build",
-    "preview": "vite preview --port 4173"
+    "preview": "vite preview --port 4173",
+    "test": "node --input-type=commonjs -e \"const esbuild = require('esbuild'); const { execFileSync } = require('node:child_process'); const fs = require('node:fs'); const path = require('node:path'); const out = '.test-dist'; fs.rmSync(out, { recursive: true, force: true }); esbuild.buildSync({ entryPoints: ['test/driveWireCodec.test.mjs', 'test/slidingWindow.test.mjs'], bundle: true, platform: 'node', format: 'esm', outdir: out, outExtension: { '.js': '.mjs' } }); execFileSync(process.execPath, ['--test', path.join(out, 'driveWireCodec.test.mjs'), path.join(out, 'slidingWindow.test.mjs')], { stdio: 'inherit' }); fs.rmSync(out, { recursive: true, force: true });\""
   },
   "dependencies": {
     "firebase": "^11.1.0",
