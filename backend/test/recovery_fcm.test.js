@@ -92,7 +92,7 @@ test('Account Recovery: Recovery Key/QR, Approve from Other Device, and Android 
     const assetRes = await fetch(`${rootUrl}/.well-known/assetlinks.json`);
     assert.equal(assetRes.status, 200);
     const assetJson = await assetRes.json();
-    assert.equal(assetJson[0].target.package_name, 'com.trustdrop.app');
+    assert.equal(assetJson[0].target.package_name, 'com.goutham.trustdrop');
 
     // 1. Register user and receive one-time Recovery Key
     const reg = await api(baseUrl, '/auth/register', {

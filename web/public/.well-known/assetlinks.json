@@ -1,0 +1,17 @@
+[
+  {
+    "relation": [
+      "delegate_permission/common.handle_all_urls",
+      "delegate_permission/common.get_login_creds"
+    ],
+    "target": {
+      "namespace": "android_app",
+      "package_name": "com.goutham.trustdrop",
+      "sha256_cert_fingerprints": [
+        "4A:0B:69:9D:1C:FD:01:7F:7F:02:2D:91:60:BA:24:5D:1E:DA:BF:C0:12:B3:F6:B2:DB:4C:1E:98:09:30:79:51",
+        "BE:75:C5:BD:2D:B0:EC:D3:AC:99:A4:56:BA:88:C4:F7:75:FE:FE:AB:3C:D6:B1:53:0C:54:BE:F7:10:EE:1D:B3",
+        "E0:AE:67:D7:0F:C3:61:7F:A9:AE:B1:2B:C1:66:85:1F:3F:7B:68:B7:C9:CA:D8:39:D3:43:6A:49:77:FB:EE:60"
+      ]
+    }
+  }
+]

@@ -619,6 +619,7 @@ export async function sendFileOverWsRelay(opts: {
     onAck: (chunkIndex: number, totalBytesAcked?: number) => void,
   ) => () => void;
   getBufferedAmount?: () => number;
+  encryptChunk?: (plain: Uint8Array) => Promise<{ cipherB64: string; ivB64: string; e2eeAlg: string } | null>;
   isPaused: () => boolean;
   isCancelled: () => boolean;
   callbacks: TransferProgressCallbacks;
@@ -630,6 +631,7 @@ export async function sendFileOverWsRelay(opts: {
     sendSignaling,
     registerAckHandler,
     getBufferedAmount,
+    encryptChunk,
     isPaused,
     isCancelled,
     callbacks,
@@ -699,15 +701,27 @@ export async function sendFileOverWsRelay(opts: {
 
       callbacks.onStateChange('TRANSFERRING');
       const buf = new Uint8Array(await file.slice(start, end).arrayBuffer());
-      const dataB64 = bytesToBase64Export(buf);
-      const ok = sendSignaling('transfer:chunk', targetDeviceId, transferId, {
-        index: i,
-        offset: start,
-        totalChunks,
-        dataB64,
-        fileName,
-        fileSizeBytes: file.size,
-      });
+      const encrypted = encryptChunk ? await encryptChunk(buf).catch(() => null) : null;
+      const chunkPayload = encrypted
+        ? {
+            index: i,
+            offset: start,
+            totalChunks,
+            cipherB64: encrypted.cipherB64,
+            ivB64: encrypted.ivB64,
+            e2eeAlg: encrypted.e2eeAlg,
+            fileName,
+            fileSizeBytes: file.size,
+          }
+        : {
+            index: i,
+            offset: start,
+            totalChunks,
+            dataB64: bytesToBase64Export(buf),
+            fileName,
+            fileSizeBytes: file.size,
+          };
+      const ok = sendSignaling('transfer:chunk', targetDeviceId, transferId, chunkPayload);
       if (!ok) return { ok: false, error: 'WebSocket disconnected during relay transfer' };
 
       win.onSliceSent(buf.length);

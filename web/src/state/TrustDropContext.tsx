@@ -39,6 +39,14 @@ import {
 } from '../lib/crypto';
 import { consumeGoogleRedirectResult, signInWithGoogleWeb } from '../lib/firebase';
 import {
+  EphemeralKeyPair,
+  decryptChunkAesGcm,
+  deriveSharedAesGcmKey,
+  encryptChunkAesGcm,
+  generateEphemeralX25519,
+  randomSaltB64,
+} from '../lib/e2ee';
+import {
   FLOW_CONTROL,
   WebRtcSession,
   receiveFileOverWebRtc,
@@ -353,6 +361,9 @@ export const TrustDropProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const wsChunkAckHandlersRef = useRef<Map<string, (chunkIndex: number, totalBytesAcked?: number) => void>>(new Map());
   const pendingOffersRef = useRef<Map<string, IncomingTransferRequest>>(new Map());
   const stagedQuickSendRef = useRef<Map<string, File[]>>(new Map());
+  const e2eeSessionsRef = useRef<
+    Map<string, { localKp?: EphemeralKeyPair; aesKey?: CryptoKey; saltB64?: string }>
+  >(new Map());
   const wsRelayRxRef = useRef<
     Map<
       string,
@@ -880,6 +891,34 @@ export const TrustDropProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           return;
         }
 
+        if (type === 'transfer:key-exchange') {
+          const remotePub = typeof payload.ecdhPubB64 === 'string' ? payload.ecdhPubB64 : '';
+          const saltB64 = typeof payload.saltB64 === 'string' ? payload.saltB64 : '';
+          if (remotePub && saltB64 && transferId) {
+            let entry = e2eeSessionsRef.current.get(transferId);
+            if (!entry?.localKp) {
+              const kp = await generateEphemeralX25519();
+              if (kp) {
+                entry = { ...(entry || {}), localKp: kp, saltB64 };
+                e2eeSessionsRef.current.set(transferId, entry);
+                sendSignaling('transfer:key-exchange', fromDeviceId, transferId, {
+                  ecdhPubB64: kp.publicKeyRawB64,
+                  saltB64,
+                });
+              }
+            }
+            if (entry?.localKp) {
+              const aesKey = await deriveSharedAesGcmKey(entry.localKp.privateKey, remotePub, saltB64).catch(
+                () => undefined,
+              );
+              if (aesKey) {
+                e2eeSessionsRef.current.set(transferId, { ...entry, aesKey, saltB64 });
+              }
+            }
+          }
+          return;
+        }
+
         if (type === 'transfer:p2p-endpoint') {
           if (payload.quickPull === true && typeof payload.quickToken === 'string') {
             const staged = stagedQuickSendRef.current.get(payload.quickToken);
@@ -1002,7 +1041,19 @@ export const TrustDropProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             });
           }
           const idx = Number(payload.index || 0);
-          const bytes = base64ToBytes(String(payload.dataB64 || ''));
+          let bytes: Uint8Array;
+          if (typeof payload.cipherB64 === 'string' && typeof payload.ivB64 === 'string') {
+            const aesKey = e2eeSessionsRef.current.get(transferId)?.aesKey;
+            if (!aesKey) return;
+            bytes = await decryptChunkAesGcm(
+              aesKey,
+              payload.cipherB64,
+              payload.ivB64,
+              typeof payload.authTagB64 === 'string' ? payload.authTagB64 : undefined,
+            ).catch(() => new Uint8Array(0));
+          } else {
+            bytes = base64ToBytes(String(payload.dataB64 || ''));
+          }
           if (!rx.chunks.has(idx)) {
             rx.chunks.set(idx, bytes);
             rx.receivedBytes += bytes.length;
@@ -1065,16 +1116,40 @@ export const TrustDropProvider: React.FC<{ children: React.ReactNode }> = ({ chi
               !expectedClean.startsWith('sha256:') ||
               shaHex === expectedClean;
             const finalName = String(payload.fileName || rx.fileName);
+            e2eeSessionsRef.current.delete(transferId);
             if (verified) {
-              const blob = new Blob(ordered);
-              const url = URL.createObjectURL(blob);
-              const a = document.createElement('a');
-              a.href = url;
-              a.download = finalName;
-              document.body.appendChild(a);
-              a.click();
-              a.remove();
-              setTimeout(() => URL.revokeObjectURL(url), 10_000);
+              let savedViaStream = false;
+              const picker = (
+                window as unknown as {
+                  showSaveFilePicker?: (opts?: { suggestedName?: string }) => Promise<{
+                    createWritable: () => Promise<{ write: (data: BufferSource) => Promise<void>; close: () => Promise<void> }>;
+                  }>;
+                }
+              ).showSaveFilePicker;
+              if (picker && rx.receivedBytes > 32 * 1024 * 1024) {
+                try {
+                  const handle = await picker({ suggestedName: finalName });
+                  const writable = await handle.createWritable();
+                  for (const part of ordered) {
+                    await writable.write(part as unknown as BufferSource);
+                  }
+                  await writable.close();
+                  savedViaStream = true;
+                } catch {
+                  savedViaStream = false;
+                }
+              }
+              if (!savedViaStream) {
+                const blob = new Blob(ordered);
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = finalName;
+                document.body.appendChild(a);
+                a.click();
+                a.remove();
+                setTimeout(() => URL.revokeObjectURL(url), 10_000);
+              }
             }
             updateActiveProgress(transferId, {
               state: verified ? 'COMPLETED' : 'FAILED',
@@ -1735,6 +1810,18 @@ export const TrustDropProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           ...(target.quickToken ? { quickToken: target.quickToken } : {}),
         });
 
+        if (sentOffer) {
+          const kp = await generateEphemeralX25519();
+          if (kp) {
+            const saltB64 = randomSaltB64();
+            e2eeSessionsRef.current.set(transferId, { localKp: kp, saltB64 });
+            sendSignaling('transfer:key-exchange', target.deviceId, transferId, {
+              ecdhPubB64: kp.publicKeyRawB64,
+              saltB64,
+            });
+          }
+        }
+
         if (!sentOffer) {
           updateActiveProgress(transferId, { state: 'FAILED' });
           removeActiveTransferDelayed(transferId);
@@ -1813,6 +1900,10 @@ export const TrustDropProvider: React.FC<{ children: React.ReactNode }> = ({ chi
               };
             },
             getBufferedAmount: () => wsRef.current?.bufferedAmount ?? 0,
+            encryptChunk: async (plain) => {
+              const aesKey = e2eeSessionsRef.current.get(transferId)?.aesKey;
+              return aesKey ? encryptChunkAesGcm(aesKey, plain) : null;
+            },
             isPaused: () => Boolean(transferControlRef.current.get(transferId)?.paused),
             isCancelled: () => Boolean(transferControlRef.current.get(transferId)?.cancelled),
             callbacks: {

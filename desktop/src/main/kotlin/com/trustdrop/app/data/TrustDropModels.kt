@@ -270,6 +270,8 @@ data class DataDeletionResult(
 
 data class QuickDropSession(
     val quickToken: String,
+    val roomPhrase: String? = null,
+    val role: String = "receive",
     val deviceId: String,
     val deviceName: String,
     val displayName: String,
@@ -280,6 +282,8 @@ data class QuickDropSession(
 
 data class QuickDropPeer(
     val quickToken: String,
+    val roomPhrase: String? = null,
+    val role: String = "receive",
     val userId: String,
     val displayName: String,
     val username: String,

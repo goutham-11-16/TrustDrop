@@ -829,6 +829,8 @@ class TrustDropApiClient {
         val res = executeJson(serverUrl, "/transfers/quick-session", method = "POST", token = token)
         return QuickDropSession(
             quickToken = res.getString("quickToken"),
+            roomPhrase = res.optString("roomPhrase").takeIf { it.isNotBlank() && it != "null" },
+            role = res.optString("role", "receive"),
             deviceId = res.getString("deviceId"),
             deviceName = res.optString("deviceName", "Device"),
             displayName = res.optString("displayName", "TrustDrop User"),
@@ -846,6 +848,8 @@ class TrustDropApiClient {
         )
         return QuickDropPeer(
             quickToken = res.getString("quickToken"),
+            roomPhrase = res.optString("roomPhrase").takeIf { it.isNotBlank() && it != "null" },
+            role = res.optString("role", "receive"),
             userId = res.getString("userId"),
             displayName = res.optString("displayName", "Quick Peer"),
             username = res.optString("username", ""),

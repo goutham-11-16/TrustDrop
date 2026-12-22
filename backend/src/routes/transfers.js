@@ -249,8 +249,8 @@ export function createTransfersRouter({ config, db, requireAuth, hub }) {
         if (d.quickToken) {
           const quickRow = await db.get(
             `SELECT quick_token, receiver_device_id, expires_at FROM quick_drop_sessions
-             WHERE quick_token = $1 AND receiver_device_id = $2`,
-            [d.quickToken, receiverDev.device_id],
+             WHERE quick_token = $1 AND (receiver_device_id = $2 OR (role = 'send' AND receiver_device_id = $3))`,
+            [d.quickToken, receiverDev.device_id, senderDev.device_id],
           );
           if (quickRow && new Date(quickRow.expires_at).getTime() > Date.now()) {
             quickAuthorized = true;

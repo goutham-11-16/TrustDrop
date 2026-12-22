@@ -20,6 +20,7 @@ import androidx.compose.runtime.setValue
 import androidx.core.content.FileProvider
 import com.google.firebase.messaging.FirebaseMessaging
 import com.trustdrop.app.crypto.DeviceKeyManager
+import com.trustdrop.app.crypto.E2eeRelayCrypto
 import com.trustdrop.app.crypto.PasskeyManager
 import com.trustdrop.app.data.*
 import com.trustdrop.app.network.ApiException
@@ -313,6 +314,8 @@ class TrustDropStore(
 
     private val outgoingAcceptWaiters = ConcurrentHashMap<String, CompletableDeferred<AcceptSignal>>()
     private val outgoingFailReasons = ConcurrentHashMap<String, String>()
+    private val e2eeRelayKeys = ConcurrentHashMap<String, ByteArray>()
+    private val e2eeLocalPairs = ConcurrentHashMap<String, Pair<E2eeRelayCrypto.KeyPair, String>>()
     private val outgoingWebRtc = ConcurrentHashMap<String, WebRtcP2PTransport>()
     private val outgoingWsFlow = ConcurrentHashMap<String, OutgoingWsFlowState>()
     private val incomingStates = ConcurrentHashMap<String, IncomingSessionState>()
@@ -1662,16 +1665,53 @@ class TrustDropStore(
                     showMessage("Peer device is offline")
                 }
             }
+            "transfer:key-exchange" -> {
+                val txId = frame.optString("transferId")
+                val fromDevId = frame.optString("fromDeviceId")
+                val payload = frame.optJSONObject("payload") ?: return
+                val remotePub = payload.optString("ecdhPubB64")
+                val saltB64 = payload.optString("saltB64")
+                if (txId.isBlank() || remotePub.isBlank() || saltB64.isBlank()) return
+                var pair = e2eeLocalPairs[txId]
+                if (pair == null) {
+                    val kp = E2eeRelayCrypto.generateEphemeral()
+                    pair = kp to saltB64
+                    e2eeLocalPairs[txId] = pair
+                    if (fromDevId.isNotBlank()) {
+                        sendWsRelay(
+                            type = "transfer:key-exchange",
+                            targetDeviceId = fromDevId,
+                            transferId = txId,
+                            payload = JSONObject()
+                                .put("ecdhPubB64", kp.publicKeyRawB64)
+                                .put("saltB64", saltB64),
+                        )
+                    }
+                }
+                runCatching {
+                    E2eeRelayCrypto.deriveAesKey(pair.first.privateKey, remotePub, saltB64)
+                }.onSuccess { aesKey ->
+                    e2eeRelayKeys[txId] = aesKey
+                }
+            }
             "transfer:chunk" -> {
                 val txId = frame.optString("transferId")
                 val state = incomingStates[txId] ?: return
                 val payload = frame.optJSONObject("payload") ?: return
                 val index = payload.optInt("index", -1)
                 val totalChunks = payload.optInt("totalChunks", 1)
+                val cipherB64 = payload.optString("cipherB64")
+                val ivB64 = payload.optString("ivB64")
                 val dataB64 = payload.optString("dataB64")
                 if (index < 0) return
 
-                val bytes = if (dataB64.isEmpty()) ByteArray(0) else {
+                val bytes = if (cipherB64.isNotEmpty() && ivB64.isNotEmpty()) {
+                    val aesKey = e2eeRelayKeys[txId] ?: return
+                    val authTagB64 = payload.optString("authTagB64").takeIf { it.isNotBlank() }
+                    runCatching { E2eeRelayCrypto.decryptChunk(aesKey, cipherB64, ivB64, authTagB64) }.getOrNull() ?: return
+                } else if (dataB64.isEmpty()) {
+                    ByteArray(0)
+                } else {
                     runCatching { Base64.decode(dataB64, Base64.DEFAULT) }.getOrNull() ?: return
                 }
                 state.totalChunks = totalChunks
@@ -3229,6 +3269,14 @@ class TrustDropStore(
             val after = trimmed.removePrefix("trustdrop://quick-drop/").substringBefore('?').trim('/')
             return after.takeIf { it.length >= 6 }
         }
+        if (trimmed.contains("quick-send=") || trimmed.contains("quick=")) {
+            val uri = runCatching { Uri.parse(trimmed) }.getOrNull()
+            val q = uri?.getQueryParameter("quick-send") ?: uri?.getQueryParameter("quick")
+            if (!q.isNullOrBlank()) return q.trim()
+        }
+        if (Regex("^\\d{2}-[a-zA-Z]+-[a-zA-Z]+-[a-zA-Z]+$").matches(trimmed)) {
+            return trimmed.lowercase()
+        }
         return null
     }
 
@@ -3747,6 +3795,17 @@ class TrustDropStore(
                     failActiveTransfer(txId, "WebSocket not connected", "Transfer failed · Offline")
                     return@launch
                 }
+                val e2eeKp = E2eeRelayCrypto.generateEphemeral()
+                val e2eeSalt = E2eeRelayCrypto.randomSaltB64()
+                e2eeLocalPairs[txId] = e2eeKp to e2eeSalt
+                sendWsRelay(
+                    type = "transfer:key-exchange",
+                    targetDeviceId = targetDevice.deviceId,
+                    transferId = txId,
+                    payload = JSONObject()
+                        .put("ecdhPubB64", e2eeKp.publicKeyRawB64)
+                        .put("saltB64", e2eeSalt),
+                )
 
                 val acceptSignal = withTimeoutOrNull(45_000L) { acceptDeferred.await() }
                     ?: AcceptSignal(OfferOutcome.TIMEOUT)
@@ -3910,17 +3969,26 @@ class TrustDropStore(
                                                 backpressureWaits += 1
                                             }
                                             val slice = if (offset == chunkSize) buffer else buffer.copyOf(offset)
-                                            val b64 = Base64.encodeToString(slice, Base64.NO_WRAP)
+                                            val aesKey = e2eeRelayKeys[txId]
+                                            val chunkPayload = JSONObject()
+                                                .put("index", idx)
+                                                .put("offset", doneBytes)
+                                                .put("totalChunks", totalChunks)
+                                            if (aesKey != null) {
+                                                val enc = E2eeRelayCrypto.encryptChunk(aesKey, slice)
+                                                chunkPayload
+                                                    .put("cipherB64", enc.cipherB64)
+                                                    .put("ivB64", enc.ivB64)
+                                                    .put("e2eeAlg", enc.e2eeAlg)
+                                            } else {
+                                                chunkPayload.put("dataB64", Base64.encodeToString(slice, Base64.NO_WRAP))
+                                            }
 
                                             val sentChunk = sendWsRelay(
                                                 type = "transfer:chunk",
                                                 targetDeviceId = targetDevice.deviceId,
                                                 transferId = txId,
-                                                payload = JSONObject()
-                                                    .put("index", idx)
-                                                    .put("offset", doneBytes)
-                                                    .put("totalChunks", totalChunks)
-                                                    .put("dataB64", b64),
+                                                payload = chunkPayload,
                                             )
                                             if (!sentChunk) return@use "Connection lost mid-transfer"
 

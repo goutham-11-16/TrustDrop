@@ -17,6 +17,7 @@ import { GlassCard, StatusBadge } from '../components/CommonUi';
 import { QrCodeBox, QrScannerModal } from '../components/QrComponents';
 import { ActiveTransfersSection } from './TransfersScreen';
 import { formatBytes } from '../lib/crypto';
+import { buildStoreZipFile, extractDroppedFilesOrFolders } from '../lib/zipStream';
 import { QuickDropPeer, QuickDropSession } from '../types/trustdrop';
 
 interface QuickTransferProps {
@@ -216,11 +217,14 @@ export const QuickTransferScreen: React.FC<QuickTransferProps> = ({
               setDragOver(true);
             }}
             onDragLeave={() => setDragOver(false)}
-            onDrop={(e) => {
+            onDrop={async (e) => {
               e.preventDefault();
               setDragOver(false);
-              const dropped = Array.from(e.dataTransfer.files || []);
-              if (dropped.length) setFiles((prev) => [...prev, ...dropped]);
+              const dropped = await extractDroppedFilesOrFolders(e.dataTransfer);
+              if (dropped.length) {
+                setFiles((prev) => [...prev, ...dropped]);
+                setQuickSendSession(null);
+              }
             }}
             style={{
               border: `2px dashed ${dragOver ? 'var(--td-accent-soft)' : 'var(--td-border)'}`,
@@ -231,9 +235,9 @@ export const QuickTransferScreen: React.FC<QuickTransferProps> = ({
             }}
           >
             <FileUp size={28} color="#7B90C2" style={{ marginBottom: 8 }} />
-            <div style={{ fontWeight: 700, fontSize: 15 }}>Drag & drop files here</div>
+            <div style={{ fontWeight: 700, fontSize: 15 }}>Drag & drop files or folders here</div>
             <div style={{ fontSize: 12, color: 'var(--td-text-muted)', marginBottom: 14 }}>
-              Any file type · Streamed P2P with SHA-256 verification
+              Folders auto-zip on the fly · Streamed P2P with SHA-256 verification
             </div>
             <div style={{ display: 'flex', justifyContent: 'center', gap: 10, flexWrap: 'wrap' }}>
               <label className="td-btn-primary" style={{ cursor: 'pointer' }}>
@@ -244,7 +248,34 @@ export const QuickTransferScreen: React.FC<QuickTransferProps> = ({
                   hidden
                   onChange={(e) => {
                     const picked = Array.from(e.target.files || []);
-                    if (picked.length) setFiles((prev) => [...prev, ...picked]);
+                    if (picked.length) {
+                      setFiles((prev) => [...prev, ...picked]);
+                      setQuickSendSession(null);
+                    }
+                  }}
+                />
+              </label>
+              <label className="td-btn-secondary" style={{ cursor: 'pointer' }}>
+                <FolderOpen size={16} /> Pick Folder (Auto-Zip)
+                <input
+                  type="file"
+                  // @ts-expect-error webkitdirectory is supported in Chromium/Firefox/Safari
+                  webkitdirectory=""
+                  directory=""
+                  multiple
+                  hidden
+                  onChange={async (e) => {
+                    const picked = Array.from(e.target.files || []);
+                    if (!picked.length) return;
+                    const firstRel = (picked[0] as File & { webkitRelativePath?: string }).webkitRelativePath || '';
+                    const folderName = firstRel.split('/')[0] || 'folder';
+                    const entries = picked.map((f) => ({
+                      path: (f as File & { webkitRelativePath?: string }).webkitRelativePath || f.name,
+                      file: f,
+                    }));
+                    const zipFile = await buildStoreZipFile(entries, folderName);
+                    setFiles((prev) => [...prev, zipFile]);
+                    setQuickSendSession(null);
                   }}
                 />
               </label>

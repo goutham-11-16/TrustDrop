@@ -105,7 +105,7 @@ export async function createTrustDropBackend(configOverrides = {}) {
         ],
         target: {
           namespace: 'android_app',
-          package_name: 'com.trustdrop.app',
+          package_name: 'com.goutham.trustdrop',
           sha256_cert_fingerprints: fingerprints,
         },
       },
