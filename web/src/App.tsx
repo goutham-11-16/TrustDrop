@@ -45,12 +45,17 @@ const MainShell: React.FC = () => {
   } = useTrustDrop();
 
   const searchParams = useMemo(() => new URLSearchParams(window.location.search), []);
-  const initialQuickParam = searchParams.get('quick');
+  const initialQuickReceive = searchParams.get('quick');
+  const initialQuickSend = searchParams.get('quick-send');
+  const initialQuickParam = initialQuickSend || initialQuickReceive;
+  const initialQuickMode: 'send' | 'receive' | null = initialQuickSend
+    ? 'receive'
+    : initialQuickReceive
+      ? 'send'
+      : null;
 
   const [tab, setTab] = useState<TabKey>(initialQuickParam ? 'quick' : 'home');
-  const [guestQuickMode, setGuestQuickMode] = useState<'send' | 'receive' | null>(
-    initialQuickParam ? 'send' : null,
-  );
+  const [guestQuickMode, setGuestQuickMode] = useState<'send' | 'receive' | null>(initialQuickMode);
   const [sendTarget, setSendTarget] = useState<SendTarget | null>(null);
 
   useEffect(() => {
@@ -217,6 +222,7 @@ const MainShell: React.FC = () => {
         {tab === 'settings' && <ProfileSettingsScreen />}
         {tab === 'quick' && (
           <QuickTransferScreen
+            initialMode={initialQuickMode}
             initialQuickToken={initialQuickParam}
             onBack={() => setTab('home')}
             onTransferStarted={() => setTab('transfers')}

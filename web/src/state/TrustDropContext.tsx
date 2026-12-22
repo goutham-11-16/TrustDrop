@@ -282,7 +282,12 @@ interface ContextValue {
   markAllNotificationsRead: () => Promise<void>;
 
   ensureGuestQuickSession: () => Promise<PersistedAuth>;
-  generateQuickDropSession: () => Promise<QuickDropSession>;
+  generateQuickDropSession: (opts?: {
+    role?: 'receive' | 'send';
+    fileSummary?: Array<{ name: string; sizeBytes: number }>;
+  }) => Promise<QuickDropSession>;
+  createQuickSendSession: (files: File[]) => Promise<QuickDropSession>;
+  requestQuickSendDownload: (peer: QuickDropPeer) => Promise<void>;
   resolveQuickDropSession: (tokenOrUrl: string) => Promise<QuickDropPeer>;
   sendFilesToDevice: (
     target: { deviceId: string; deviceName: string; peerName: string; peerUsername: string; quickToken?: string },
@@ -347,6 +352,7 @@ export const TrustDropProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const pendingAcceptRef = useRef<Map<string, (accepted: { ok: boolean; lanIps?: string[]; lanPort?: number; lanToken?: string }) => void>>(new Map());
   const wsChunkAckHandlersRef = useRef<Map<string, (chunkIndex: number, totalBytesAcked?: number) => void>>(new Map());
   const pendingOffersRef = useRef<Map<string, IncomingTransferRequest>>(new Map());
+  const stagedQuickSendRef = useRef<Map<string, File[]>>(new Map());
   const wsRelayRxRef = useRef<
     Map<
       string,
@@ -870,6 +876,29 @@ export const TrustDropProvider: React.FC<{ children: React.ReactNode }> = ({ chi
               lanPort: payload.lanPort ? Number(payload.lanPort) : undefined,
               lanToken: payload.lanToken ? String(payload.lanToken) : undefined,
             });
+          }
+          return;
+        }
+
+        if (type === 'transfer:p2p-endpoint') {
+          if (payload.quickPull === true && typeof payload.quickToken === 'string') {
+            const staged = stagedQuickSendRef.current.get(payload.quickToken);
+            if (staged && staged.length > 0) {
+              const peerName = String(msg.fromDisplayName || 'Quick Drop Peer');
+              const peerUsername = String(msg.fromUsername || '');
+              const deviceName = String(msg.fromDeviceName || 'Browser');
+              showToast(`${peerName} connected — sending ${staged.length} file(s)…`);
+              void sendFilesToDeviceRef.current(
+                {
+                  deviceId: fromDeviceId,
+                  deviceName,
+                  peerName,
+                  peerUsername,
+                  quickToken: payload.quickToken,
+                },
+                staged,
+              );
+            }
           }
           return;
         }
@@ -1580,14 +1609,46 @@ export const TrustDropProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     return persistPrimaryAuth(res, true);
   }, [auth, guestAuth, persistPrimaryAuth]);
 
-  const generateQuickDropSession = useCallback(async () => {
-    await ensureGuestQuickSession();
-    const s = await withValidToken((sess) =>
-      TrustDropApi.createQuickDropSession(sess.serverUrl, sess.token, sess.backupServerUrl),
-    );
-    setQuickSession(s);
-    return s;
-  }, [ensureGuestQuickSession, withValidToken]);
+  const generateQuickDropSession = useCallback(
+    async (opts?: { role?: 'receive' | 'send'; fileSummary?: Array<{ name: string; sizeBytes: number }> }) => {
+      await ensureGuestQuickSession();
+      const s = await withValidToken((sess) =>
+        TrustDropApi.createQuickDropSession(sess.serverUrl, sess.token, opts, sess.backupServerUrl),
+      );
+      setQuickSession(s);
+      return s;
+    },
+    [ensureGuestQuickSession, withValidToken],
+  );
+
+  const createQuickSendSession = useCallback(
+    async (files: File[]) => {
+      const fileSummary = files.map((f) => ({ name: f.name, sizeBytes: f.size }));
+      const session = await generateQuickDropSession({ role: 'send', fileSummary });
+      stagedQuickSendRef.current.set(session.quickToken, files);
+      return session;
+    },
+    [generateQuickDropSession],
+  );
+
+  const requestQuickSendDownload = useCallback(
+    async (peer: QuickDropPeer) => {
+      await ensureGuestQuickSession();
+      const deadline = Date.now() + 8000;
+      while (wsRef.current?.readyState !== WebSocket.OPEN && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 120));
+      }
+      const sent = sendSignaling('transfer:p2p-endpoint', peer.deviceId, peer.quickToken, {
+        quickPull: true,
+        quickToken: peer.quickToken,
+      });
+      if (!sent) {
+        throw new Error('WebSocket connecting — please retry in a moment');
+      }
+      showToast(`Requested files from ${peer.displayName}`);
+    },
+    [ensureGuestQuickSession, sendSignaling, showToast],
+  );
 
   const resolveQuickDropSession = useCallback(
     async (tokenOrUrl: string) => {
@@ -1595,9 +1656,10 @@ export const TrustDropProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       let clean = tokenOrUrl.trim();
       if (clean.includes('quick-drop/')) {
         clean = clean.split('quick-drop/')[1].split('?')[0];
-      } else if (clean.includes('quick=')) {
+      } else if (clean.includes('quick-send=') || clean.includes('quick=')) {
         try {
-          clean = new URL(clean).searchParams.get('quick') || clean;
+          const params = new URL(clean).searchParams;
+          clean = params.get('quick-send') || params.get('quick') || clean;
         } catch {
           // ignore
         }
@@ -1825,6 +1887,9 @@ export const TrustDropProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     ],
   );
 
+  const sendFilesToDeviceRef = useRef(sendFilesToDevice);
+  sendFilesToDeviceRef.current = sendFilesToDevice;
+
   const sendFilesToGroup = useCallback(
     async (group: TrustGroup, files: File[]) => {
       let sentCount = 0;
@@ -2042,6 +2107,8 @@ export const TrustDropProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     },
     ensureGuestQuickSession,
     generateQuickDropSession,
+    createQuickSendSession,
+    requestQuickSendDownload,
     resolveQuickDropSession,
     sendFilesToDevice,
     sendFilesToGroup,

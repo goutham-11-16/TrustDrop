@@ -130,8 +130,16 @@ export interface AppNotification {
   relatedContactId?: string;
 }
 
+export interface QuickSendFileSummary {
+  name: string;
+  sizeBytes: number;
+}
+
 export interface QuickDropSession {
   quickToken: string;
+  roomPhrase?: string | null;
+  role?: 'receive' | 'send';
+  fileSummary?: QuickSendFileSummary[] | null;
   deviceId: string;
   deviceName: string;
   displayName: string;
@@ -142,6 +150,9 @@ export interface QuickDropSession {
 
 export interface QuickDropPeer {
   quickToken: string;
+  roomPhrase?: string | null;
+  role?: 'receive' | 'send';
+  fileSummary?: QuickSendFileSummary[] | null;
   userId: string;
   displayName: string;
   username: string;

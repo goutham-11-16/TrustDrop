@@ -449,7 +449,12 @@ export function createSignalingHub({ config, db, pubSubFactory = null, fcm = nul
           }
         }
       }
-      if (!checked.allowed && msg.type === 'transfer:offer' && typeof msg.payload?.quickToken === 'string' && msg.transferId) {
+      if (
+        !checked.allowed &&
+        (msg.type === 'transfer:offer' || msg.type === 'transfer:p2p-endpoint') &&
+        typeof msg.payload?.quickToken === 'string' &&
+        (msg.transferId || msg.payload?.quickPull === true)
+      ) {
         const quickToken = msg.payload.quickToken.trim();
         const quickRow = await db.get(
           `SELECT quick_token, receiver_user_id, receiver_device_id, expires_at
@@ -464,11 +469,13 @@ export function createSignalingHub({ config, db, pubSubFactory = null, fcm = nul
             [quickRow.receiver_user_id, sender.userId],
           );
           if (!blockCheck || (blockCheck.status !== 'BLOCKED' && blockCheck.transfer_permission !== 'BLOCK')) {
-            activeQuickTransfers.set(msg.transferId, {
-              senderDeviceId: sender.deviceId,
-              receiverDeviceId: targetDeviceId,
-              expiresAt: nowMs + 30 * 60_000,
-            });
+            if (msg.transferId) {
+              activeQuickTransfers.set(msg.transferId, {
+                senderDeviceId: sender.deviceId,
+                receiverDeviceId: targetDeviceId,
+                expiresAt: nowMs + 30 * 60_000,
+              });
+            }
             usedQuickTransfer = true;
             checked = { allowed: true, autoAcceptHint: true };
           }

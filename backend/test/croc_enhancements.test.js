@@ -52,8 +52,9 @@ test('Croc-style roomPhrase quick-sessions, E2EE cipherB64 relay, and health rel
   const wsUrl = `ws://127.0.0.1:${port}/ws`;
 
   try {
-    const alice = await registerTestDevice(baseUrl, '@croc_alice_1');
-    const bob = await registerTestDevice(baseUrl, '@croc_bob_2');
+    const suffix = Date.now().toString(36).slice(-5);
+    const alice = await registerTestDevice(baseUrl, `@croc_a_${suffix}`);
+    const bob = await registerTestDevice(baseUrl, `@croc_b_${suffix}`);
 
     // 1. Default receive quick-session returns roomPhrase alongside quickToken
     const recvRes = await fetch(`${baseUrl}/transfers/quick-session`, {
@@ -97,6 +98,20 @@ test('Croc-style roomPhrase quick-sessions, E2EE cipherB64 relay, and health rel
     const sockB = await openWs(wsUrl, bob.token);
     await waitForMsg(sockA.messages, (m) => m.type === 'session:ready');
     await waitForMsg(sockB.messages, (m) => m.type === 'session:ready');
+
+    // 2b. Receiver can send quickPull transfer:p2p-endpoint to quick-send creator without contact pairing
+    sockB.ws.send(
+      JSON.stringify({
+        type: 'transfer:p2p-endpoint',
+        targetDeviceId: alice.device.deviceId,
+        payload: { quickPull: true, quickToken: sendSession.quickToken },
+      }),
+    );
+    const pullEvt = await waitForMsg(
+      sockA.messages,
+      (m) => m.type === 'transfer:p2p-endpoint' && m.payload?.quickPull === true,
+    );
+    assert.equal(pullEvt.payload.quickToken, sendSession.quickToken);
 
     const txId = 'tx_croc_e2ee_1';
     sockA.ws.send(

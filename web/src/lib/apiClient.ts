@@ -895,11 +895,16 @@ export const TrustDropApi = {
     });
   },
 
-  async createQuickDropSession(serverUrl: string, token: string, backup?: string): Promise<QuickDropSession> {
+  async createQuickDropSession(
+    serverUrl: string,
+    token: string,
+    opts?: { role?: 'receive' | 'send'; fileSummary?: Array<{ name: string; sizeBytes: number }> },
+    backup?: string,
+  ): Promise<QuickDropSession> {
     return requestJson(serverUrl, '/transfers/quick-session', {
       method: 'POST',
       token,
-      body: {},
+      body: opts || {},
       backupServerUrl: backup,
     });
   },

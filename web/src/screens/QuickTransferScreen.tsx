@@ -17,7 +17,7 @@ import { GlassCard, StatusBadge } from '../components/CommonUi';
 import { QrCodeBox, QrScannerModal } from '../components/QrComponents';
 import { ActiveTransfersSection } from './TransfersScreen';
 import { formatBytes } from '../lib/crypto';
-import { QuickDropPeer } from '../types/trustdrop';
+import { QuickDropPeer, QuickDropSession } from '../types/trustdrop';
 
 interface QuickTransferProps {
   initialMode?: 'send' | 'receive' | null;
@@ -37,6 +37,8 @@ export const QuickTransferScreen: React.FC<QuickTransferProps> = ({
     activeTransfers,
     quickSession,
     generateQuickDropSession,
+    createQuickSendSession,
+    requestQuickSendDownload,
     resolveQuickDropSession,
     sendFilesToDevice,
     showToast,
@@ -46,21 +48,26 @@ export const QuickTransferScreen: React.FC<QuickTransferProps> = ({
   const [files, setFiles] = useState<File[]>([]);
   const [tokenInput, setTokenInput] = useState(initialQuickToken || '');
   const [resolvedPeer, setResolvedPeer] = useState<QuickDropPeer | null>(null);
+  const [quickSendSession, setQuickSendSession] = useState<QuickDropSession | null>(null);
   const [showScanner, setShowScanner] = useState(false);
   const [busy, setBusy] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [copiedPhrase, setCopiedPhrase] = useState(false);
   const [dragOver, setDragOver] = useState(false);
 
   useEffect(() => {
-    if (mode === 'receive') {
+    if (mode === 'receive' && !initialQuickToken) {
       generateQuickDropSession().catch((e) => showToast((e as Error).message));
     }
-  }, [mode, generateQuickDropSession, showToast]);
+  }, [mode, initialQuickToken, generateQuickDropSession, showToast]);
 
   useEffect(() => {
     if (initialQuickToken) {
       resolveQuickDropSession(initialQuickToken)
-        .then(setResolvedPeer)
+        .then((peer) => {
+          setResolvedPeer(peer);
+          if (peer.role === 'send') setMode('receive');
+        })
         .catch((e) => showToast((e as Error).message));
     }
   }, [initialQuickToken, resolveQuickDropSession, showToast]);
@@ -71,8 +78,37 @@ export const QuickTransferScreen: React.FC<QuickTransferProps> = ({
       const peer = await resolveQuickDropSession(raw);
       setResolvedPeer(peer);
       setTokenInput(raw);
+      if (peer.role === 'send') {
+        setMode('receive');
+      }
     } catch (e) {
       showToast((e as Error).message || 'Could not resolve Quick Transfer session');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCreateQuickSendLink = async () => {
+    if (files.length === 0) return;
+    setBusy(true);
+    try {
+      const session = await createQuickSendSession(files);
+      setQuickSendSession(session);
+      showToast('Shareable Quick Send link & room phrase ready');
+    } catch (e) {
+      showToast((e as Error).message || 'Could not create Quick Send link');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handlePullQuickSend = async () => {
+    if (!resolvedPeer) return;
+    setBusy(true);
+    try {
+      await requestQuickSendDownload(resolvedPeer);
+    } catch (e) {
+      showToast((e as Error).message || 'Could not request files');
     } finally {
       setBusy(false);
     }
@@ -101,6 +137,9 @@ export const QuickTransferScreen: React.FC<QuickTransferProps> = ({
 
   const shareWebUrl = quickSession
     ? `${window.location.origin}${window.location.pathname}?quick=${encodeURIComponent(quickSession.quickToken)}`
+    : '';
+  const shareSendUrl = quickSendSession
+    ? `${window.location.origin}${window.location.pathname}?quick-send=${encodeURIComponent(quickSendSession.quickToken)}`
     : '';
 
   return (
@@ -213,7 +252,7 @@ export const QuickTransferScreen: React.FC<QuickTransferProps> = ({
           </div>
 
           {files.length > 0 && (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
               {files.map((f, i) => (
                 <div
                   key={`${f.name}-${i}`}
@@ -234,12 +273,84 @@ export const QuickTransferScreen: React.FC<QuickTransferProps> = ({
                     type="button"
                     className="td-btn-secondary"
                     style={{ padding: 6 }}
-                    onClick={() => setFiles((prev) => prev.filter((_, idx) => idx !== i))}
+                    onClick={() => {
+                      setFiles((prev) => prev.filter((_, idx) => idx !== i));
+                      setQuickSendSession(null);
+                    }}
                   >
                     <Trash2 size={14} />
                   </button>
                 </div>
               ))}
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+                <button
+                  type="button"
+                  className="td-btn-primary"
+                  disabled={busy}
+                  onClick={handleCreateQuickSendLink}
+                >
+                  <QrCode size={16} /> {quickSendSession ? 'Refresh Share Link & Phrase' : 'Create Shareable Link & Phrase'}
+                </button>
+                <span style={{ fontSize: 12, color: 'var(--td-text-muted)' }}>
+                  Or pair with a receiver below
+                </span>
+              </div>
+            </div>
+          )}
+
+          {quickSendSession && (
+            <div
+              style={{
+                padding: 16,
+                borderRadius: 16,
+                background: 'rgba(59, 130, 246, 0.12)',
+                border: '1px solid rgba(96, 165, 250, 0.35)',
+                display: 'flex',
+                flexDirection: 'column',
+                alignItems: 'center',
+                gap: 12,
+                textAlign: 'center',
+              }}
+            >
+              <QrCodeBox value={shareSendUrl} size={180} />
+              {quickSendSession.roomPhrase && (
+                <div style={{ fontFamily: 'var(--td-mono, monospace)', fontSize: 16, fontWeight: 700, letterSpacing: '0.02em' }}>
+                  {quickSendSession.roomPhrase}
+                </div>
+              )}
+              <div style={{ fontSize: 12, color: 'var(--td-text-muted)', maxWidth: 440 }}>
+                Share this link or room phrase with the receiver. Keep this tab open until the transfer finishes.
+              </div>
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', justifyContent: 'center' }}>
+                <button
+                  type="button"
+                  className="td-btn-primary"
+                  onClick={() => {
+                    navigator.clipboard.writeText(shareSendUrl);
+                    setCopied(true);
+                    setTimeout(() => setCopied(false), 2000);
+                    showToast('Shareable download link copied');
+                  }}
+                >
+                  {copied ? <Check size={15} /> : <Copy size={15} />}
+                  Copy Download Link
+                </button>
+                {quickSendSession.roomPhrase && (
+                  <button
+                    type="button"
+                    className="td-btn-secondary"
+                    onClick={() => {
+                      navigator.clipboard.writeText(quickSendSession.roomPhrase!);
+                      setCopiedPhrase(true);
+                      setTimeout(() => setCopiedPhrase(false), 2000);
+                      showToast('Room phrase copied');
+                    }}
+                  >
+                    {copiedPhrase ? <Check size={15} /> : <Copy size={15} />}
+                    Copy Phrase
+                  </button>
+                )}
+              </div>
             </div>
           )}
 
@@ -247,7 +358,7 @@ export const QuickTransferScreen: React.FC<QuickTransferProps> = ({
             <input
               className="td-input"
               style={{ flex: 1, minWidth: 200 }}
-              placeholder="Paste trustdrop://quick-drop/... or ?quick=... link"
+              placeholder="Paste link, token, or room phrase (e.g. 42-amber-falcon-orbit)"
               value={tokenInput}
               onChange={(e) => setTokenInput(e.target.value)}
             />
@@ -305,14 +416,56 @@ export const QuickTransferScreen: React.FC<QuickTransferProps> = ({
 
       {mode === 'receive' && (
         <GlassCard style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 14, textAlign: 'center' }}>
-          {quickSession ? (
+          {resolvedPeer?.role === 'send' ? (
             <>
-              <QrCodeBox value={quickSession.qrPayload} size={210} />
+              <div style={{ fontWeight: 800, fontSize: 18 }}>
+                Ready to Download from {resolvedPeer.displayName}
+              </div>
+              <div style={{ fontSize: 12, color: 'var(--td-text-muted)' }}>
+                {resolvedPeer.deviceName} · {resolvedPeer.isOnline ? 'Sender online' : 'Waiting for sender'}
+              </div>
+              {resolvedPeer.fileSummary && resolvedPeer.fileSummary.length > 0 && (
+                <div style={{ width: '100%', maxWidth: 460, display: 'flex', flexDirection: 'column', gap: 6, textAlign: 'left' }}>
+                  {resolvedPeer.fileSummary.map((f, idx) => (
+                    <div
+                      key={`${f.name}-${idx}`}
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        padding: '8px 12px',
+                        borderRadius: 10,
+                        background: 'var(--td-pill-bg)',
+                        fontSize: 13,
+                      }}
+                    >
+                      <span style={{ fontWeight: 600 }}>{f.name}</span>
+                      <span style={{ color: 'var(--td-text-muted)' }}>{formatBytes(f.sizeBytes)}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+              <button
+                type="button"
+                className="td-btn-primary"
+                disabled={busy}
+                onClick={handlePullQuickSend}
+              >
+                <Bolt size={16} /> Download {resolvedPeer.fileSummary?.length || ''} File{resolvedPeer.fileSummary?.length === 1 ? '' : 's'}
+              </button>
+            </>
+          ) : quickSession ? (
+            <>
+              <QrCodeBox value={shareWebUrl || quickSession.qrPayload} size={210} />
               <div style={{ fontWeight: 700, fontSize: 16 }}>
                 Scan from TrustDrop Phone / Web / Desktop
               </div>
+              {quickSession.roomPhrase && (
+                <div style={{ fontFamily: 'var(--td-mono, monospace)', fontSize: 15, fontWeight: 700 }}>
+                  Room Phrase: {quickSession.roomPhrase}
+                </div>
+              )}
               <div style={{ fontSize: 12, color: 'var(--td-text-muted)', maxWidth: 420 }}>
-                Keep this page open to accept incoming files. Session expires in 10 minutes.
+                Keep this page open to accept incoming files, or enter a sender&apos;s room phrase below.
               </div>
               <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', justifyContent: 'center' }}>
                 <button
@@ -328,12 +481,44 @@ export const QuickTransferScreen: React.FC<QuickTransferProps> = ({
                   {copied ? <Check size={15} /> : <Copy size={15} />}
                   Copy Web Link
                 </button>
+                {quickSession.roomPhrase && (
+                  <button
+                    type="button"
+                    className="td-btn-secondary"
+                    onClick={() => {
+                      navigator.clipboard.writeText(quickSession.roomPhrase!);
+                      setCopiedPhrase(true);
+                      setTimeout(() => setCopiedPhrase(false), 2000);
+                      showToast('Room phrase copied');
+                    }}
+                  >
+                    {copiedPhrase ? <Check size={15} /> : <Copy size={15} />}
+                    Copy Phrase
+                  </button>
+                )}
                 <button
                   type="button"
                   className="td-btn-secondary"
                   onClick={() => generateQuickDropSession().catch(() => {})}
                 >
                   <RefreshCw size={15} /> Refresh QR
+                </button>
+              </div>
+              <div style={{ display: 'flex', gap: 8, width: '100%', maxWidth: 460, marginTop: 6 }}>
+                <input
+                  className="td-input"
+                  style={{ flex: 1 }}
+                  placeholder="Enter sender room phrase or ?quick-send= link"
+                  value={tokenInput}
+                  onChange={(e) => setTokenInput(e.target.value)}
+                />
+                <button
+                  type="button"
+                  className="td-btn-secondary"
+                  disabled={!tokenInput.trim() || busy}
+                  onClick={() => handleResolve(tokenInput)}
+                >
+                  Connect
                 </button>
               </div>
             </>
