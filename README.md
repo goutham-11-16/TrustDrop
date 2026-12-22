@@ -9,6 +9,7 @@ Share files directly between your own devices, household Android TV, and trusted
 - **Privacy Policy**: https://trustdrop-app-1116.web.app/privacy.html
 - **Benchmarks**: [BENCHMARKS.md](./BENCHMARKS.md)
 - **Security & Threat Model**: [SECURITY.md](./SECURITY.md)
+- **Roadmap**: [ROADMAP.md](./ROADMAP.md)
 - **License**: [MIT](./LICENSE)
 
 ---
