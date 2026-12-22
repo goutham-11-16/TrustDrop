@@ -530,12 +530,12 @@ export function createSignalingHub({ config, db, pubSubFactory = null, fcm = nul
 
     const delivered = await sendToDevice(targetDeviceId, envelope);
     if (!delivered) {
-      if (msg.type === 'transfer:offer' && fcm?.isConfigured && msg.transferId) {
+      if (msg.type === 'transfer:offer' && msg.transferId) {
         const targetRow = await db.get(
           'SELECT user_id, fcm_token, revoked_at FROM devices WHERE device_id = $1',
           [targetDeviceId],
         );
-        if (targetRow && targetRow.revoked_at === null && targetRow.fcm_token) {
+        if (targetRow && targetRow.revoked_at === null) {
           const expiresAt = new Date(Date.now() + 60_000).toISOString();
           await db.run(
             `INSERT INTO pending_transfer_offers
@@ -553,33 +553,43 @@ export function createSignalingHub({ config, db, pubSubFactory = null, fcm = nul
               envelope.timestamp,
             ],
           );
-          const pushResult = await fcm.sendHighPriorityData({
-            token: targetRow.fcm_token,
-            data: {
-              type: 'transfer:offer',
-              transferId: msg.transferId,
-              fromUserId: sender.userId,
-              fromUsername: sender.username,
-              fromDisplayName: sender.displayName,
-              fromDeviceId: sender.deviceId,
-              fromDeviceName: sender.deviceName,
-              targetDeviceId,
-              fileName: String(msg.payload.fileName || ''),
-              fileSizeBytes: String(msg.payload.fileSizeBytes ?? 0),
-              sha256Expected: String(msg.payload.sha256Expected || ''),
-              transferPath: String(msg.payload.transferPath || 'LAN_DIRECT'),
-              autoAcceptHint: String(Boolean(policy.autoAcceptHint)),
-              quickToken: String(msg.payload.quickToken || ''),
-              timestamp: envelope.timestamp,
-            },
-          });
-          if (pushResult?.sent) {
-            sendJson(ws, {
-              type: 'transfer:push-waking',
-              targetDeviceId,
-              transferId: msg.transferId,
+          if (fcm?.isConfigured && targetRow.fcm_token) {
+            const pushResult = await fcm.sendHighPriorityData({
+              token: targetRow.fcm_token,
+              data: {
+                type: 'transfer:offer',
+                transferId: msg.transferId,
+                fromUserId: sender.userId,
+                fromUsername: sender.username,
+                fromDisplayName: sender.displayName,
+                fromDeviceId: sender.deviceId,
+                fromDeviceName: sender.deviceName,
+                targetDeviceId,
+                fileName: String(msg.payload.fileName || ''),
+                fileSizeBytes: String(msg.payload.fileSizeBytes ?? 0),
+                sha256Expected: String(msg.payload.sha256Expected || ''),
+                transferPath: String(msg.payload.transferPath || 'LAN_DIRECT'),
+                autoAcceptHint: String(Boolean(policy.autoAcceptHint)),
+                quickToken: String(msg.payload.quickToken || ''),
+                timestamp: envelope.timestamp,
+              },
             });
-            return;
+            if (pushResult?.sent) {
+              sendJson(ws, {
+                type: 'transfer:push-waking',
+                targetDeviceId,
+                transferId: msg.transferId,
+              });
+              return;
+            }
+            console.warn(
+              `[trustdrop-fcm device=${targetDeviceId}] push failed (status=${pushResult?.status ?? 'n/a'} reason=${pushResult?.reason ?? ''}): ${pushResult?.error ?? ''}`,
+            );
+            if (pushResult?.status === 404 || String(pushResult?.error || '').includes('UNREGISTERED')) {
+              await db
+                .run('UPDATE devices SET fcm_token = NULL, fcm_updated_at = NULL WHERE device_id = $1', [targetDeviceId])
+                .catch(() => {});
+            }
           }
         }
       }
@@ -663,7 +673,15 @@ export function createSignalingHub({ config, db, pubSubFactory = null, fcm = nul
       );
       for (const row of pendingOffers) {
         try {
-          sendJson(ws, JSON.parse(row.offer_json));
+          const parsedOffer = JSON.parse(row.offer_json);
+          if (parsedOffer?.payload?.quickToken && parsedOffer?.fromDeviceId && parsedOffer?.targetDeviceId) {
+            activeQuickTransfers.set(row.transfer_id, {
+              senderDeviceId: parsedOffer.fromDeviceId,
+              receiverDeviceId: parsedOffer.targetDeviceId,
+              expiresAt: Date.now() + 30 * 60_000,
+            });
+          }
+          sendJson(ws, parsedOffer);
         } catch {
           // ignore malformed queued offer
         }
