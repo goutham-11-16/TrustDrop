@@ -2,7 +2,34 @@ import crypto from 'node:crypto';
 
 const ADJECTIVES = ['swift', 'quiet', 'lunar', 'silver', 'amber', 'cobalt', 'slate', 'nord', 'crisp', 'bright'];
 const NOUNS = ['lynx', 'falcon', 'orbit', 'beacon', 'ridge', 'harbor', 'prism', 'atlas', 'nova', 'kestrel'];
+const CROC_WORDS = [
+  'amber', 'anchor', 'atlas', 'beacon', 'breeze', 'canyon', 'cedar', 'cobalt', 'comet', 'coral',
+  'crisp', 'delta', 'echo', 'ember', 'falcon', 'fjord', 'forest', 'glacier', 'harbor', 'horizon',
+  'indigo', 'island', 'jasper', 'kestrel', 'lagoon', 'lantern', 'lunar', 'maple', 'meadow', 'meteor',
+  'mist', 'nebula', 'nord', 'nova', 'oak', 'oasis', 'olive', 'onyx', 'orbit', 'otter',
+  'pebble', 'pine', 'planet', 'prism', 'quartz', 'quiet', 'raven', 'ridge', 'river', 'saffron',
+  'sage', 'sand', 'sequoia', 'shadow', 'sierra', 'silver', 'slate', 'solar', 'spruce', 'summit',
+  'swift', 'thunder', 'timber', 'topaz', 'trail', 'valley', 'velvet', 'voyage', 'willow', 'zephyr',
+];
 const INVITE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
+/**
+ * Generates a croc-style human-friendly room phrase (e.g. "42-amber-falcon-orbit").
+ */
+export function generateRoomPhrase() {
+  const num = crypto.randomInt(10, 100);
+  const w1 = CROC_WORDS[crypto.randomInt(0, CROC_WORDS.length)];
+  const w2 = CROC_WORDS[crypto.randomInt(0, CROC_WORDS.length)];
+  const w3 = CROC_WORDS[crypto.randomInt(0, CROC_WORDS.length)];
+  return `${num}-${w1}-${w2}-${w3}`;
+}
+
+export function normalizeRoomPhrase(input) {
+  return String(input || '')
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, '-');
+}
 
 export function newId(prefix) {
   return `${prefix}_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;

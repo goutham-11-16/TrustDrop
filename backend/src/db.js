@@ -71,6 +71,10 @@ async function applySafeColumnMigrations(runner, dialect) {
           'CREATE UNIQUE INDEX IF NOT EXISTS idx_users_firebase_uid ON users(firebase_uid)',
           'ALTER TABLE devices ADD COLUMN IF NOT EXISTS fcm_token TEXT',
           'ALTER TABLE devices ADD COLUMN IF NOT EXISTS fcm_updated_at TEXT',
+          'ALTER TABLE quick_drop_sessions ADD COLUMN IF NOT EXISTS room_phrase TEXT',
+          "ALTER TABLE quick_drop_sessions ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'receive'",
+          'ALTER TABLE quick_drop_sessions ADD COLUMN IF NOT EXISTS file_summary_json TEXT',
+          'CREATE UNIQUE INDEX IF NOT EXISTS idx_quick_drop_room_phrase ON quick_drop_sessions(room_phrase)',
         ]
       : [
           'ALTER TABLE tv_pair_sessions ADD COLUMN delivered_at TEXT',
@@ -90,6 +94,10 @@ async function applySafeColumnMigrations(runner, dialect) {
           'CREATE UNIQUE INDEX IF NOT EXISTS idx_users_firebase_uid ON users(firebase_uid)',
           'ALTER TABLE devices ADD COLUMN fcm_token TEXT',
           'ALTER TABLE devices ADD COLUMN fcm_updated_at TEXT',
+          'ALTER TABLE quick_drop_sessions ADD COLUMN room_phrase TEXT',
+          "ALTER TABLE quick_drop_sessions ADD COLUMN role TEXT NOT NULL DEFAULT 'receive'",
+          'ALTER TABLE quick_drop_sessions ADD COLUMN file_summary_json TEXT',
+          'CREATE UNIQUE INDEX IF NOT EXISTS idx_quick_drop_room_phrase ON quick_drop_sessions(room_phrase)',
         ];
   for (const stmt of safeStatements) {
     try {

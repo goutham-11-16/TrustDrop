@@ -121,6 +121,7 @@ export async function createTrustDropBackend(configOverrides = {}) {
         dbDialect: db.dialect,
         dbConnected: true,
         fcmConfigured: fcm.isConfigured,
+        relay: hub?.getStats ? hub.getStats() : null,
         timestamp: new Date().toISOString(),
       });
     } catch {

@@ -180,6 +180,9 @@ CREATE INDEX IF NOT EXISTS idx_ws_relay_expires ON ws_relay_queue(expires_at);
 
 CREATE TABLE IF NOT EXISTS quick_drop_sessions (
   quick_token TEXT PRIMARY KEY,
+  room_phrase TEXT,
+  role TEXT NOT NULL DEFAULT 'receive',
+  file_summary_json TEXT,
   receiver_user_id TEXT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
   receiver_device_id TEXT NOT NULL REFERENCES devices(device_id) ON DELETE CASCADE,
   expires_at TEXT NOT NULL,

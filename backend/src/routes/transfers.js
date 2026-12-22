@@ -1,10 +1,25 @@
 import crypto from 'node:crypto';
 import express from 'express';
 import { z } from 'zod';
-import { buildIceServers, isRealSha256Hash, newId } from '../security/crypto.js';
+import { buildIceServers, generateRoomPhrase, isRealSha256Hash, newId, normalizeRoomPhrase } from '../security/crypto.js';
 
 const MAX_TRANSFER_BYTES = 50 * 1024 * 1024 * 1024; // 50 GiB max single transfer metadata cap
 const QUICK_DROP_TTL_MS = 10 * 60_000;
+
+const quickSessionCreateSchema = z
+  .object({
+    role: z.enum(['receive', 'send']).optional().default('receive'),
+    fileSummary: z
+      .array(
+        z.object({
+          name: z.string().min(1).max(260),
+          sizeBytes: z.number().int().min(0).max(MAX_TRANSFER_BYTES),
+        }),
+      )
+      .max(50)
+      .optional(),
+  })
+  .optional();
 
 const historySchema = z
   .object({
@@ -29,14 +44,22 @@ export function createTransfersRouter({ config, db, requireAuth, hub }) {
 
   router.post('/transfers/quick-session', requireAuth, async (req, res, next) => {
     try {
+      const parsedBody = quickSessionCreateSchema.safeParse(req.body || {});
+      if (!parsedBody.success) {
+        return res.status(400).json({ error: 'Invalid quick session payload', details: parsedBody.error.flatten() });
+      }
+      const role = parsedBody.data?.role || 'receive';
+      const fileSummary = parsedBody.data?.fileSummary || null;
+      const fileSummaryJson = fileSummary ? JSON.stringify(fileSummary) : null;
       const quickToken = `tdq_${crypto.randomBytes(12).toString('base64url')}`;
+      const roomPhrase = generateRoomPhrase();
       const now = new Date();
       const expiresAt = new Date(now.getTime() + QUICK_DROP_TTL_MS).toISOString();
 
       await db.run(
-        `INSERT INTO quick_drop_sessions (quick_token, receiver_user_id, receiver_device_id, expires_at, created_at)
-         VALUES ($1, $2, $3, $4, $5)`,
-        [quickToken, req.auth.userId, req.auth.deviceId, expiresAt, now.toISOString()],
+        `INSERT INTO quick_drop_sessions (quick_token, room_phrase, role, file_summary_json, receiver_user_id, receiver_device_id, expires_at, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+        [quickToken, roomPhrase, role, fileSummaryJson, req.auth.userId, req.auth.deviceId, expiresAt, now.toISOString()],
       );
       db.run(
         'DELETE FROM quick_drop_sessions WHERE receiver_device_id = $1 AND expires_at < $2',
@@ -51,6 +74,9 @@ export function createTransfersRouter({ config, db, requireAuth, hub }) {
 
       return res.status(201).json({
         quickToken,
+        roomPhrase,
+        role,
+        fileSummary,
         deviceId: req.auth.deviceId,
         deviceName,
         displayName,
@@ -65,24 +91,25 @@ export function createTransfersRouter({ config, db, requireAuth, hub }) {
 
   router.get('/transfers/quick-session/:quickToken', requireAuth, async (req, res, next) => {
     try {
-      const quickToken = String(req.params.quickToken || '').trim();
-      if (quickToken.length < 6 || quickToken.length > 80) {
+      const rawLookup = String(req.params.quickToken || '').trim();
+      if (rawLookup.length < 6 || rawLookup.length > 80) {
         return res.status(400).json({ error: 'Invalid Quick Transfer token' });
       }
+      const normPhrase = normalizeRoomPhrase(rawLookup);
       const row = await db.get(
-        `SELECT q.quick_token, q.receiver_user_id, q.receiver_device_id, q.expires_at,
+        `SELECT q.quick_token, q.room_phrase, q.role, q.file_summary_json, q.receiver_user_id, q.receiver_device_id, q.expires_at,
                 u.display_name, u.username, d.device_name, d.revoked_at
          FROM quick_drop_sessions q
          JOIN users u ON u.user_id = q.receiver_user_id
          JOIN devices d ON d.device_id = q.receiver_device_id
-         WHERE q.quick_token = $1`,
-        [quickToken],
+         WHERE q.quick_token = $1 OR q.room_phrase = $2`,
+        [rawLookup, normPhrase],
       );
       if (!row || row.revoked_at !== null) {
         return res.status(404).json({ error: 'Quick Transfer session not found or unavailable' });
       }
       if (new Date(row.expires_at).getTime() <= Date.now()) {
-        await db.run('DELETE FROM quick_drop_sessions WHERE quick_token = $1', [quickToken]).catch(() => {});
+        await db.run('DELETE FROM quick_drop_sessions WHERE quick_token = $1', [row.quick_token]).catch(() => {});
         return res.status(410).json({ error: 'Quick Transfer QR expired. Ask receiver to show a fresh QR.' });
       }
       if (row.receiver_user_id !== req.auth.userId) {
@@ -95,8 +122,19 @@ export function createTransfersRouter({ config, db, requireAuth, hub }) {
           return res.status(403).json({ error: 'You are blocked by this user' });
         }
       }
+      let fileSummary = null;
+      if (row.file_summary_json) {
+        try {
+          fileSummary = JSON.parse(row.file_summary_json);
+        } catch {
+          fileSummary = null;
+        }
+      }
       return res.json({
         quickToken: row.quick_token,
+        roomPhrase: row.room_phrase || null,
+        role: row.role || 'receive',
+        fileSummary,
         userId: row.receiver_user_id,
         displayName: row.display_name,
         username: row.username,

@@ -6,6 +6,7 @@ const RELAY_TYPES = [
   'transfer:offer',
   'transfer:accept',
   'transfer:reject',
+  'transfer:key-exchange',
   'transfer:p2p-endpoint',
   'transfer:chunk',
   'transfer:chunk-ack',
@@ -50,9 +51,17 @@ const chunkPayloadSchema = z
   .object({
     index: z.number().int().min(0),
     totalChunks: z.number().int().min(1),
-    dataB64: z.string().max(115_000),
+    dataB64: z.string().max(115_000).optional(),
+    cipherB64: z.string().max(125_000).optional(),
+    ivB64: z.string().max(64).optional(),
+    authTagB64: z.string().max(64).optional(),
+    e2eeAlg: z.string().max(40).optional(),
   })
-  .passthrough();
+  .passthrough()
+  .refine(
+    (p) => typeof p.dataB64 === 'string' || typeof p.cipherB64 === 'string',
+    { message: 'Either dataB64 or cipherB64 must be provided' },
+  );
 
 const wsFrameSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('ping') }),
@@ -81,6 +90,8 @@ export function createSignalingHub({ config, db, pubSubFactory = null, fcm = nul
   const remoteOnlineDevices = new Map(); // deviceId -> { userId, serverId }
   const relayPolicyCache = new Map(); // `${senderDev}:${targetDev}` -> { allowed, autoAcceptHint, expiresAt }
   const activeQuickTransfers = new Map(); // transferId -> { senderDeviceId, receiverDeviceId, expiresAt }
+  let relayFramesForwarded = 0;
+  let relayBytesForwarded = 0;
   let bus = null;
   let presenceRefreshTimer = null;
 
@@ -371,6 +382,7 @@ export function createSignalingHub({ config, db, pubSubFactory = null, fcm = nul
   }
 
   const FAST_CACHE_RELAY_TYPES = new Set([
+    'transfer:key-exchange',
     'transfer:chunk',
     'transfer:chunk-ack',
     'transfer:pause',
@@ -529,6 +541,13 @@ export function createSignalingHub({ config, db, pubSubFactory = null, fcm = nul
     }
 
     const delivered = await sendToDevice(targetDeviceId, envelope);
+    if (delivered) {
+      relayFramesForwarded += 1;
+      const payloadData = msg.payload?.cipherB64 || msg.payload?.dataB64;
+      if (typeof payloadData === 'string') {
+        relayBytesForwarded += Math.floor((payloadData.length * 3) / 4);
+      }
+    }
     if (!delivered) {
       if (msg.type === 'transfer:offer' && msg.transferId) {
         const targetRow = await db.get(
@@ -908,11 +927,22 @@ export function createSignalingHub({ config, db, pubSubFactory = null, fcm = nul
     wss.close();
   }
 
+  function getStats() {
+    return {
+      onlineDevices: onlineDeviceCount(),
+      onlineUsers: userOnlineDevices.size,
+      activeQuickTransfers: activeQuickTransfers.size,
+      relayFramesForwarded,
+      relayBytesForwarded,
+    };
+  }
+
   return {
     initCluster,
     handleUpgrade,
     isDeviceOnline,
     onlineDeviceCount,
+    getStats,
     broadcastUserEvent,
     disconnectDevice,
     migrateDeviceSession,
