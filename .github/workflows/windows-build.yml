@@ -57,12 +57,32 @@ jobs:
           }
           Compress-Archive -Path "$appDir\*" -DestinationPath "desktop\build\TrustDrop-Windows-x64-Portable.zip" -Force
 
-      - name: Upload Windows Installer & Portable Artifacts
+      - name: Build Windows MSIX package for Microsoft Store
+        shell: pwsh
+        env:
+          MSIX_IDENTITY_NAME: ${{ vars.MSIX_IDENTITY_NAME }}
+          MSIX_PUBLISHER: ${{ vars.MSIX_PUBLISHER }}
+          MSIX_PUBLISHER_DISPLAY_NAME: ${{ vars.MSIX_PUBLISHER_DISPLAY_NAME }}
+          MSIX_VERSION: ${{ vars.MSIX_VERSION }}
+        run: |
+          $idName = if ($env:MSIX_IDENTITY_NAME) { $env:MSIX_IDENTITY_NAME } else { "byGo.TrustDrop" }
+          $pub = if ($env:MSIX_PUBLISHER) { $env:MSIX_PUBLISHER } else { "CN=926E93BC-6B99-468F-B58A-3D63A16B86A1" }
+          $pubDisplay = if ($env:MSIX_PUBLISHER_DISPLAY_NAME) { $env:MSIX_PUBLISHER_DISPLAY_NAME } else { "byGo" }
+          $ver = if ($env:MSIX_VERSION) { $env:MSIX_VERSION } else { "1.0.0.0" }
+          .\desktop\packaging\msix\build-msix.ps1 `
+            -SkipGradleBuild `
+            -IdentityName $idName `
+            -Publisher $pub `
+            -PublisherDisplayName $pubDisplay `
+            -Version $ver
+
+      - name: Upload Windows Installer, MSIX & Portable Artifacts
         uses: actions/upload-artifact@v4
         with:
           name: TrustDrop-Windows-x64
           path: |
             desktop/build/compose/binaries/main/msi/*.msi
             desktop/build/compose/binaries/main/exe/*.exe
+            desktop/build/msix/*.msix
             desktop/build/TrustDrop-Windows-x64-Portable.zip
           if-no-files-found: error
