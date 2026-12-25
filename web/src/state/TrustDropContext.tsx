@@ -362,7 +362,7 @@ export const TrustDropProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const pendingOffersRef = useRef<Map<string, IncomingTransferRequest>>(new Map());
   const stagedQuickSendRef = useRef<Map<string, File[]>>(new Map());
   const e2eeSessionsRef = useRef<
-    Map<string, { localKp?: EphemeralKeyPair; aesKey?: CryptoKey; saltB64?: string }>
+    Map<string, { localKp?: EphemeralKeyPair; aesKey?: CryptoKey; saltB64?: string; pending?: Promise<void> }>
   >(new Map());
   const wsRelayRxRef = useRef<
     Map<
@@ -895,26 +895,31 @@ export const TrustDropProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           const remotePub = typeof payload.ecdhPubB64 === 'string' ? payload.ecdhPubB64 : '';
           const saltB64 = typeof payload.saltB64 === 'string' ? payload.saltB64 : '';
           if (remotePub && saltB64 && transferId) {
-            let entry = e2eeSessionsRef.current.get(transferId);
-            if (!entry?.localKp) {
-              const kp = await generateEphemeralX25519();
-              if (kp) {
-                entry = { ...(entry || {}), localKp: kp, saltB64 };
-                e2eeSessionsRef.current.set(transferId, entry);
-                sendSignaling('transfer:key-exchange', fromDeviceId, transferId, {
-                  ecdhPubB64: kp.publicKeyRawB64,
-                  saltB64,
-                });
+            const deriveTask = (async () => {
+              let entry = e2eeSessionsRef.current.get(transferId);
+              if (!entry?.localKp) {
+                const kp = await generateEphemeralX25519();
+                if (kp) {
+                  entry = { ...(entry || {}), localKp: kp, saltB64 };
+                  e2eeSessionsRef.current.set(transferId, entry);
+                  sendSignaling('transfer:key-exchange', fromDeviceId, transferId, {
+                    ecdhPubB64: kp.publicKeyRawB64,
+                    saltB64,
+                  });
+                }
               }
-            }
-            if (entry?.localKp) {
-              const aesKey = await deriveSharedAesGcmKey(entry.localKp.privateKey, remotePub, saltB64).catch(
-                () => undefined,
-              );
-              if (aesKey) {
-                e2eeSessionsRef.current.set(transferId, { ...entry, aesKey, saltB64 });
+              if (entry?.localKp) {
+                const aesKey = await deriveSharedAesGcmKey(entry.localKp.privateKey, remotePub, saltB64).catch(
+                  () => undefined,
+                );
+                if (aesKey) {
+                  e2eeSessionsRef.current.set(transferId, { ...entry, aesKey, saltB64 });
+                }
               }
-            }
+            })();
+            const prev = e2eeSessionsRef.current.get(transferId) || {};
+            e2eeSessionsRef.current.set(transferId, { ...prev, pending: deriveTask });
+            await deriveTask;
           }
           return;
         }
@@ -1043,6 +1048,7 @@ export const TrustDropProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           const idx = Number(payload.index || 0);
           let bytes: Uint8Array;
           if (typeof payload.cipherB64 === 'string' && typeof payload.ivB64 === 'string') {
+            await e2eeSessionsRef.current.get(transferId)?.pending;
             const aesKey = e2eeSessionsRef.current.get(transferId)?.aesKey;
             if (!aesKey) return;
             bytes = await decryptChunkAesGcm(
@@ -1796,7 +1802,7 @@ export const TrustDropProvider: React.FC<{ children: React.ReactNode }> = ({ chi
               pendingAcceptRef.current.delete(transferId);
               resolve({ ok: false });
             }
-          }, 45_000);
+          }, 120_000);
         });
 
         const sentOffer = sendSignaling('transfer:offer', target.deviceId, transferId, {
@@ -1849,7 +1855,7 @@ export const TrustDropProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           sendSignaling,
         );
         rtcSessionsRef.current.set(transferId, rtc);
-        const opened = await rtc.startOffer(12_000);
+        const opened = await rtc.startOffer(15_000);
 
         let finalPath: TransferPath = rtc.selectedPath;
         let ok = false;
@@ -1883,8 +1889,9 @@ export const TrustDropProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           verified = res.sha256Verified;
           cancelled = Boolean(res.cancelled);
           finalPath = res.path;
-        } else if (file.size <= 35 * 1024 * 1024) {
-          // 3. WS Relay fallback for smaller files when WebRTC P2P fails
+        }
+        if (!ok && !cancelled && file.size <= 250 * 1024 * 1024) {
+          // 3. WS Relay fallback when WebRTC P2P fails to open or drops mid-stream
           finalPath = 'TURN_RELAY';
           const relayRes = await sendFileOverWsRelay({
             transferId,

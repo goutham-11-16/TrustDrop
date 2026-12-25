@@ -79,6 +79,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import com.trustdrop.app.platform.DesktopFilePicker
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import androidx.compose.runtime.rememberCoroutineScope
 import com.trustdrop.app.platform.PlatformInfo
 import com.trustdrop.app.platform.WindowsShellIntegration
 import java.net.URLDecoder
@@ -851,6 +855,8 @@ fun SettingsScreen(
     var showTermsDialog by remember { mutableStateOf(false) }
     var showPrivacyDialog by remember { mutableStateOf(false) }
     var showDeleteFormDialog by remember { mutableStateOf(false) }
+    var isPickerOpen by remember { mutableStateOf(false) }
+    val uiScope = rememberCoroutineScope()
 
     TrustDropPullToRefresh(
         isRefreshing = store.isRefreshing,
@@ -1036,12 +1042,23 @@ fun SettingsScreen(
                     subtitle = store.currentSaveLocationDisplay(),
                     value = "Change",
                     onClick = {
-                        val picked = DesktopFilePicker.pickDirectory(
-                            title = "Select TrustDrop Download Folder",
-                            initialDir = store.resolveSaveDirectory(),
-                        )
-                        if (picked != null) {
-                            store.updateSaveDirectoryPath(picked.absolutePath)
+                        if (!isPickerOpen) {
+                            isPickerOpen = true
+                            uiScope.launch {
+                                try {
+                                    val picked = withContext(Dispatchers.IO) {
+                                        DesktopFilePicker.pickDirectory(
+                                            title = "Select TrustDrop Download Folder",
+                                            initialDir = store.resolveSaveDirectory(),
+                                        )
+                                    }
+                                    if (picked != null) {
+                                        store.updateSaveDirectoryPath(picked.absolutePath)
+                                    }
+                                } finally {
+                                    isPickerOpen = false
+                                }
+                            }
                         }
                     },
                 )

@@ -1,6 +1,10 @@
 package com.trustdrop.app.ui.screens
 
 import com.trustdrop.app.platform.DesktopFilePicker
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -458,6 +462,8 @@ fun SendFileScreen(
     var categoryIndex by remember { mutableIntStateOf(0) }
     var availableFiles by remember { mutableStateOf(emptyList<PickedFileItem>()) }
     var selectedFileIds by remember { mutableStateOf(emptySet<String>()) }
+    var isPickerOpen by remember { mutableStateOf(false) }
+    val uiScope = rememberCoroutineScope()
     val autoPath = store.resolveAutoTransferPath()
 
 // Uses native LinuxFilePicker directly
@@ -485,14 +491,29 @@ fun SendFileScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .defaultMinSize(minHeight = if (availableFiles.isEmpty()) 144.dp else 104.dp)
-                        .bouncyPress(onClick = { val pickedFiles = DesktopFilePicker.pickMultipleFiles("Select Files to Send")
-        if (pickedFiles.isNotEmpty()) {
-            val picked = store.pickFilesFromPaths(pickedFiles)
-            if (picked.isNotEmpty()) {
-                availableFiles = picked + availableFiles
-                selectedFileIds = selectedFileIds + picked.map { it.id }
-            }
-        } })
+                        .bouncyPress(onClick = {
+                            if (!isPickerOpen) {
+                                isPickerOpen = true
+                                uiScope.launch {
+                                    try {
+                                        val pickedFiles = withContext(Dispatchers.IO) {
+                                            DesktopFilePicker.pickMultipleFiles("Select Files to Send")
+                                        }
+                                        if (pickedFiles.isNotEmpty()) {
+                                            val picked = withContext(Dispatchers.IO) {
+                                                store.pickFilesFromPaths(pickedFiles)
+                                            }
+                                            if (picked.isNotEmpty()) {
+                                                availableFiles = picked + availableFiles
+                                                selectedFileIds = selectedFileIds + picked.map { it.id }
+                                            }
+                                        }
+                                    } finally {
+                                        isPickerOpen = false
+                                    }
+                                }
+                            }
+                        })
                         .frostedGlassCard(shape = heroShape, accentGlow = TrustDropColors.Accent)
                         .border(1.2.dp, TrustDropColors.AccentSoft.copy(alpha = 0.45f), heroShape)
                         .padding(horizontal = 20.dp, vertical = 20.dp),

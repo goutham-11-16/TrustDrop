@@ -105,6 +105,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.awt.SystemTray
 import java.awt.Taskbar
 import java.awt.Toolkit
@@ -240,9 +242,13 @@ fun main(args: Array<String>) {
                     }
                     Item("Quick Send Files…") {
                         isWindowVisible = true
-                        val picked = DesktopFilePicker.pickMultipleFiles("Select Files for Quick Drop")
-                        if (picked.isNotEmpty()) {
-                            store.stageSharedFiles(picked)
+                        appScope.launch {
+                            val picked = withContext(Dispatchers.IO) {
+                                DesktopFilePicker.pickMultipleFiles("Select Files for Quick Drop")
+                            }
+                            if (picked.isNotEmpty()) {
+                                store.stageSharedFiles(picked)
+                            }
                         }
                     }
                     Item("Sync Devices & Transfers") {

@@ -268,7 +268,7 @@ object DriveSessionDriver {
                     return@coroutineScope DriveSendOutcome.Failed("Connection dropped before completion confirmation")
                 }
 
-                val deadline = System.currentTimeMillis() + DriveConstants.PEER_SILENCE_TIMEOUT_MS
+                val deadline = System.currentTimeMillis() + DriveConstants.PEER_SILENCE_TIMEOUT_MS * 2L
                 while (System.currentTimeMillis() < deadline) {
                     if (isCancelled()) return@coroutineScope DriveSendOutcome.Cancelled
                     val frame = withTimeoutOrNull(250L) { finalReply.await() } ?: continue

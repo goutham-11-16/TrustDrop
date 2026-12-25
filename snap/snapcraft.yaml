@@ -23,6 +23,7 @@ apps:
     environment:
       LD_LIBRARY_PATH: $SNAP/usr/lib/x86_64-linux-gnu:$SNAP/lib/runtime/lib:$LD_LIBRARY_PATH
       LIBGL_DRIVERS_PATH: $SNAP/usr/lib/x86_64-linux-gnu/dri
+      GTK_USE_PORTAL: "1"
     plugs:
       - network
       - network-bind
@@ -40,6 +41,7 @@ parts:
     plugin: dump
     source: desktop/build/compose/binaries/main/app/TrustDrop
     stage-packages:
+      - zenity
       - libnotify-bin
       - libglib2.0-bin
       - libxtst6

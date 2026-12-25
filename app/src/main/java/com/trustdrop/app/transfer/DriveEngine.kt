@@ -16,7 +16,7 @@ import kotlin.math.min
  * adaptive chunk tiers, offset pread/pwrite, resume bitmap, binary framing, and silence watchdogs.
  */
 object DriveConstants {
-    const val PEER_SILENCE_TIMEOUT_MS: Long = 60_000L
+    const val PEER_SILENCE_TIMEOUT_MS: Long = 90_000L
     const val DEFAULT_HIGH_WATER_BYTES: Long = 4L * 1024L * 1024L
     const val LAN_MAX_SLICE_BYTES: Int = 256 * 1024
     const val WEBRTC_MAX_SLICE_BYTES: Int = 32 * 1024

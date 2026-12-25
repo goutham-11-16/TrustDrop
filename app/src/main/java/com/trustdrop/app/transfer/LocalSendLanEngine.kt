@@ -75,7 +75,7 @@ object LocalSendLanConstants {
     const val CONNECT_TIMEOUT_MS = 1_500
 
     /** Socket read timeout while streaming HTTP requests/responses. */
-    const val STREAM_SO_TIMEOUT_MS = 20_000
+    const val STREAM_SO_TIMEOUT_MS = 60_000
 
     /** Protocol tag used in discovery packets and `/info`. */
     const val PROTO_VERSION = "trustdrop-lan-v1"
@@ -991,7 +991,7 @@ object LocalSendLanClient {
         val sock = LocalSendLanNetwork.connectFirstEndpoint(
             ips = ips,
             port = port,
-            soTimeoutMs = 45_000,
+            soTimeoutMs = 90_000,
         ) ?: return AttemptOutcome.Failed("Unable to reconnect to LAN receiver")
 
         return withContext(Dispatchers.IO) {

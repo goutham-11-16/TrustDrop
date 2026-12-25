@@ -1762,7 +1762,7 @@ class TrustDropStore(
                         cachedIceServers = ice
                     }
                     val answered = rtc.handleRemoteOfferAndSendAnswer(sdp)
-                    if (answered && rtc.awaitChannelOpen(12_000L)) {
+                    if (answered && rtc.awaitChannelOpen(18_000L)) {
                         if (state.lanConnected.compareAndSet(false, true)) {
                             lanServer.unregisterTransferToken(state.transferId)
                             state.effectivePath = TransferPath.WEBRTC_P2P
@@ -3458,7 +3458,7 @@ class TrustDropStore(
 
         outgoingWebRtc[txId] = rtc
         return try {
-            val opened = rtc.startAsOffererAndAwaitOpen(9_000L)
+            val opened = rtc.startAsOffererAndAwaitOpen(15_000L)
             if (!opened) {
                 LanAttemptResult(LanAttemptStatus.HANDSHAKE_FAILED)
             } else {
@@ -3551,7 +3551,7 @@ class TrustDropStore(
                         .put("saltB64", e2eeSalt),
                 )
 
-                val acceptSignal = withTimeoutOrNull(45_000L) { acceptDeferred.await() }
+                val acceptSignal = withTimeoutOrNull(120_000L) { acceptDeferred.await() }
                     ?: AcceptSignal(OfferOutcome.TIMEOUT)
                 outgoingAcceptWaiters.remove(txId)
                 if (acceptSignal.outcome != OfferOutcome.ACCEPTED) {
@@ -3622,7 +3622,7 @@ class TrustDropStore(
                 }
                 if (attempt.status == LanAttemptStatus.DELIVERED) {
                     effectivePath = TransferPath.LAN_DIRECT
-                } else if (attempt.status == LanAttemptStatus.HANDSHAKE_FAILED) {
+                } else if (attempt.status != LanAttemptStatus.CANCELLED) {
                     attempt = trySendViaWebRtcP2P(
                         txId = txId,
                         sourceFile = sourceFile,
@@ -3640,8 +3640,7 @@ class TrustDropStore(
                 val streamError: String? = when (attempt.status) {
                     LanAttemptStatus.DELIVERED -> null
                     LanAttemptStatus.CANCELLED -> "CANCELLED"
-                    LanAttemptStatus.STREAM_FAILED -> attempt.errorMessage ?: "P2P transfer interrupted"
-                    LanAttemptStatus.HANDSHAKE_FAILED -> {
+                    LanAttemptStatus.HANDSHAKE_FAILED, LanAttemptStatus.STREAM_FAILED -> {
                         effectivePath = TransferPath.TURN_RELAY
                         withContext(Dispatchers.Main) {
                             activeTransfers = activeTransfers.map { tx ->
@@ -3781,10 +3780,15 @@ class TrustDropStore(
                                                 delay(if (wsAck.peerSupportsAck) 3L else 25L)
                                             }
                                             if (wsAck.peerSupportsAck && wsAck.highestAckedIndex < totalChunks - 1) {
-                                                val tailDeadline = System.currentTimeMillis() + 5_000L
+                                                var lastObservedAck = wsAck.highestAckedIndex
+                                                var tailDeadline = System.currentTimeMillis() + DriveConstants.PEER_SILENCE_TIMEOUT_MS
                                                 while (wsAck.highestAckedIndex < totalChunks - 1 &&
                                                     System.currentTimeMillis() < tailDeadline
                                                 ) {
+                                                    if (wsAck.highestAckedIndex > lastObservedAck) {
+                                                        lastObservedAck = wsAck.highestAckedIndex
+                                                        tailDeadline = System.currentTimeMillis() + DriveConstants.PEER_SILENCE_TIMEOUT_MS
+                                                    }
                                                     val cur = activeTransfers.firstOrNull { it.transferId == txId }
                                                     if (cur == null || cur.state == TransferState.CANCELLED) {
                                                         return@use "CANCELLED"

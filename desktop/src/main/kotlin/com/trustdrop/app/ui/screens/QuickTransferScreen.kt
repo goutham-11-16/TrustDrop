@@ -1,6 +1,10 @@
 package com.trustdrop.app.ui.screens
 
 import com.trustdrop.app.platform.DesktopFilePicker
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.background
@@ -80,6 +84,8 @@ fun QuickTransferScreen(
     var autoLaunchedPicker by remember { mutableStateOf(false) }
     var isStartingSend by remember { mutableStateOf(false) }
     var sendError by remember { mutableStateOf<String?>(null) }
+    var isPickerOpen by remember { mutableStateOf(false) }
+    val uiScope = rememberCoroutineScope()
 
     // Pressing Back inside a sub-mode goes back to the Quick Transfer Send/Receive chooser
     // when entered from the Home menu; when opened directly from an external Share Intent,
@@ -87,12 +93,25 @@ fun QuickTransferScreen(
 
 
     val launchFilePicker: () -> Unit = {
-        val pickedFiles = DesktopFilePicker.pickMultipleFiles("Select Files for Quick Drop")
-        if (pickedFiles.isNotEmpty()) {
-            val picked = store.pickFilesFromPaths(pickedFiles)
-            if (picked.isNotEmpty()) {
-                files = picked + files
-                sendError = null
+        if (!isPickerOpen) {
+            isPickerOpen = true
+            uiScope.launch {
+                try {
+                    val pickedFiles = withContext(Dispatchers.IO) {
+                        DesktopFilePicker.pickMultipleFiles("Select Files for Quick Drop")
+                    }
+                    if (pickedFiles.isNotEmpty()) {
+                        val picked = withContext(Dispatchers.IO) {
+                            store.pickFilesFromPaths(pickedFiles)
+                        }
+                        if (picked.isNotEmpty()) {
+                            files = picked + files
+                            sendError = null
+                        }
+                    }
+                } finally {
+                    isPickerOpen = false
+                }
             }
         }
     }

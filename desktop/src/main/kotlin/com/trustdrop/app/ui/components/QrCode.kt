@@ -27,7 +27,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -170,6 +174,8 @@ fun QrScannerPanel(
 ) {
     var manualCode by remember { mutableStateOf("") }
     var imageError by remember { mutableStateOf<String?>(null) }
+    var isPickerOpen by remember { mutableStateOf(false) }
+    val uiScope = rememberCoroutineScope()
 
     Column(
         modifier = modifier
@@ -206,15 +212,28 @@ fun QrScannerPanel(
         SecondaryCapsuleButton(
             label = "Scan QR from Image File",
             onClick = {
-                imageError = null
-                val picked = DesktopFilePicker.pickSingleFile(title = "Select QR Code Image")
-                if (picked != null) {
-                    val decoded = decodeQrFromImageFile(picked)
-                    if (decoded != null) {
-                        manualCode = decoded
-                        onPayloadDetected(decoded)
-                    } else {
-                        imageError = "No QR code detected in ${picked.name}"
+                if (!isPickerOpen) {
+                    isPickerOpen = true
+                    imageError = null
+                    uiScope.launch {
+                        try {
+                            val picked = withContext(Dispatchers.IO) {
+                                DesktopFilePicker.pickSingleFile(title = "Select QR Code Image")
+                            }
+                            if (picked != null) {
+                                val decoded = withContext(Dispatchers.IO) {
+                                    decodeQrFromImageFile(picked)
+                                }
+                                if (decoded != null) {
+                                    manualCode = decoded
+                                    onPayloadDetected(decoded)
+                                } else {
+                                    imageError = "No QR code detected in ${picked.name}"
+                                }
+                            }
+                        } finally {
+                            isPickerOpen = false
+                        }
                     }
                 }
             },

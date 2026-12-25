@@ -1875,7 +1875,7 @@ class TrustDropStore(
                         cachedIceServers = ice
                     }
                     val answered = rtc.handleRemoteOfferAndSendAnswer(sdp)
-                    if (answered && rtc.awaitChannelOpen(12_000L)) {
+                    if (answered && rtc.awaitChannelOpen(18_000L)) {
                         if (state.lanConnected.compareAndSet(false, true)) {
                             lanServer.unregisterTransferToken(state.transferId)
                             state.effectivePath = TransferPath.WEBRTC_P2P
@@ -3713,7 +3713,7 @@ class TrustDropStore(
 
         outgoingWebRtc[txId] = rtc
         return try {
-            val opened = rtc.startAsOffererAndAwaitOpen(9_000L)
+            val opened = rtc.startAsOffererAndAwaitOpen(15_000L)
             if (!opened) {
                 LanAttemptResult(LanAttemptStatus.HANDSHAKE_FAILED)
             } else {
@@ -3807,7 +3807,7 @@ class TrustDropStore(
                         .put("saltB64", e2eeSalt),
                 )
 
-                val acceptSignal = withTimeoutOrNull(45_000L) { acceptDeferred.await() }
+                val acceptSignal = withTimeoutOrNull(120_000L) { acceptDeferred.await() }
                     ?: AcceptSignal(OfferOutcome.TIMEOUT)
                 outgoingAcceptWaiters.remove(txId)
                 if (acceptSignal.outcome != OfferOutcome.ACCEPTED) {
@@ -3875,7 +3875,7 @@ class TrustDropStore(
                 )
                 if (attempt.status == LanAttemptStatus.DELIVERED) {
                     effectivePath = TransferPath.LAN_DIRECT
-                } else if (attempt.status == LanAttemptStatus.HANDSHAKE_FAILED) {
+                } else if (attempt.status != LanAttemptStatus.CANCELLED) {
                     attempt = trySendViaWebRtcP2P(
                         ctx = ctx,
                         txId = txId,
@@ -3894,8 +3894,7 @@ class TrustDropStore(
                 val streamError: String? = when (attempt.status) {
                     LanAttemptStatus.DELIVERED -> null
                     LanAttemptStatus.CANCELLED -> "CANCELLED"
-                    LanAttemptStatus.STREAM_FAILED -> attempt.errorMessage ?: "P2P transfer interrupted"
-                    LanAttemptStatus.HANDSHAKE_FAILED -> {
+                    LanAttemptStatus.HANDSHAKE_FAILED, LanAttemptStatus.STREAM_FAILED -> {
                         effectivePath = TransferPath.TURN_RELAY
                         withContext(Dispatchers.Main) {
                             activeTransfers = activeTransfers.map { tx ->
@@ -4018,12 +4017,17 @@ class TrustDropStore(
                                             idx += 1
                                             if (!wsFlow.receiverAcked) delay(15L)
                                         }
-                                        // If receiver uses ACKs, wait briefly for final contiguous chunk ACK so Sender A & Receiver B finish in lockstep
+                                        // If receiver uses ACKs, wait for final contiguous chunk ACK so Sender A & Receiver B finish in lockstep
                                         if (wsFlow.receiverAcked) {
-                                            val finalAckDeadline = System.currentTimeMillis() + 8_000L
+                                            var lastObservedAck = wsFlow.highestAckedChunk
+                                            var finalAckDeadline = System.currentTimeMillis() + DriveConstants.PEER_SILENCE_TIMEOUT_MS
                                             while (wsFlow.highestAckedChunk < totalChunks - 1 &&
                                                 System.currentTimeMillis() < finalAckDeadline
                                             ) {
+                                                if (wsFlow.highestAckedChunk > lastObservedAck) {
+                                                    lastObservedAck = wsFlow.highestAckedChunk
+                                                    finalAckDeadline = System.currentTimeMillis() + DriveConstants.PEER_SILENCE_TIMEOUT_MS
+                                                }
                                                 val cur = activeTransfers.firstOrNull { it.transferId == txId }
                                                 if (cur == null || cur.state == TransferState.CANCELLED) {
                                                     sendWsRelay("transfer:cancel", targetDevice.deviceId, txId)
